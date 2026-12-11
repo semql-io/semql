@@ -1,12 +1,10 @@
 """Distributive-mode federation now lifts where + segments.
 
-This module captures the v1 carryovers that moved raw_rows
-``_route_where_tree`` and segment routing up into the
-distributive path. The contract: a where-tree splits into
-per-partition clauses (applied inside the fragment) and a
-residual that lives in the merge SQL. A segment that touches
-multiple backends routes to whichever fragment owns the
-segment's cube; a cross-partition segment is refused loudly.
+Both execution modes share CNF decomposition. Only primary-only request
+clauses can filter the preserved fragment; foreign-only and mixed clauses
+remain post-join residuals. Residual dependencies survive projection and
+grouping so filtering precedes final merge aggregation. Named segments
+retain their owning cube's source-stage semantics.
 """
 
 from __future__ import annotations

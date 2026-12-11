@@ -125,6 +125,7 @@ from semql.spec import (
     Filter,
     InlineDerived,
     SemanticQuery,
+    TimeWindow,
 )
 
 MAX_UNGROUPED_ROWS = 1000
@@ -378,17 +379,16 @@ def _collect_derived_sources(
 
 
 def _empty_source_for(cube: Cube) -> exp.Subquery:
-    """Build a zero-row subquery aliased to ``cube.alias``.
+    """Preserve the mapped source schema while selecting no rows.
 
-    Used as a fallback when a cube with ``physical_sources`` has
-    no source that intersects the query's time range. The
-    outer query's predicates still apply, so the result is
-    empty by construction — no rows leak across the time
-    boundary, and the cube is still queryable (the rest of the
-    pipeline continues to run)."""
+    A columnless ``SELECT 1 WHERE FALSE`` cannot satisfy outer projections,
+    joins or authorization predicates. Retain one declared source's typed
+    projection below a constant-false filter, without selecting its data.
+    """
     inner = (
         exp.Select()
-        .select(exp.Literal.number(1), copy=False)
+        .select(exp.Star(), copy=False)
+        .from_(emit_physical_sources(cube, [cube.physical_sources[0]]), copy=False)
         .where(exp.Boolean(this=False), copy=False)
     )
     return exp.Subquery(
@@ -1306,6 +1306,23 @@ def _check_field_visibility(
             )
 
 
+def visible_query_catalog(
+    q: SemanticQuery,
+    catalog: dict[str, Cube],
+    viewer: AuthContext | None,
+    policy: PolicyFn | None,
+    views: dict[str, View] | None,
+) -> dict[str, Cube]:
+    """Gate visibility before a resolver can disclose field/value diagnostics."""
+    visible = (
+        {name: cube for name, cube in catalog.items() if viewer_sees(cube, viewer, policy)}
+        if viewer is not None
+        else catalog
+    )
+    _check_field_visibility(q, visible, viewer, views)
+    return visible
+
+
 def _walk_where_dims(node: BoolExpr | Filter) -> list[str]:
     """Walk a BoolExpr / Filter tree and collect every ``Filter.dimension`` ref."""
     out: list[str] = []
@@ -1370,11 +1387,17 @@ def _check_lifecycle(touched: list[Cube]) -> None:
     raise CompileError("Query touches deprecated cube(s): " + ", ".join(parts) + ".")
 
 
-def _check_required_filters(touched: list[Cube], q: SemanticQuery) -> None:
+def _check_required_filters(
+    touched: list[Cube], q: SemanticQuery, residual_refs: frozenset[str] = frozenset()
+) -> None:
     """Every ``Cube.required_filters`` must be referenced by a Filter
     on the query — refuse early so the compiler doesn't have to emit
-    a query the cube author marked as unsafe-without-scope."""
-    filter_dims = {f.dimension for f in q.filters}
+    a query the cube author marked as unsafe-without-scope.
+
+    ``residual_refs`` comes only from the original request's flat filters:
+    federation can enforce them after its joins without pretending that a
+    projected dependency alone satisfies the declaration."""
+    filter_dims = {f.dimension for f in q.filters} | residual_refs
     for cube in touched:
         for req in cube.required_filters:
             if f"{cube.name}.{req}" not in filter_dims:
@@ -1530,6 +1553,7 @@ class _CompileEnv:
         allow_unbounded_ungrouped: bool,
         plan: LogicalPlan | None = None,
         catalog_context: CatalogContext | None = None,
+        residual_filter_refs: frozenset[str] = frozenset(),
     ) -> None:
         # ``plan`` — a prebuilt :class:`LogicalPlan` the env must *trust*
         # verbatim instead of re-lowering ``q`` itself.  ``compile_plan``
@@ -1545,6 +1569,14 @@ class _CompileEnv:
         # reconstructs it from the plan to guarantee that.
         self._prebuilt_plan = plan
         self.catalog_context = catalog_context
+        # Federation may project predicate truth, never a masked raw value.
+        # These are compiler-owned synthetic dimensions, not user SQL inputs.
+        self.predicate_projections: dict[
+            str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]
+        ] = {}
+        # Physical scans use the declared source vocabulary, not synthetic
+        # fields introduced by federation above the source/UNION boundary.
+        self.physical_scan_catalog: dict[str, Cube] = {}
         _validate_query_invariants(q, allow_unbounded_ungrouped=allow_unbounded_ungrouped)
         require_query_capabilities(q)
 
@@ -1640,7 +1672,7 @@ class _CompileEnv:
         _check_lifecycle(self.touched)
         _check_viewer_authorization(self.touched, viewer, policy)
         _check_field_visibility(q, catalog, viewer, self.views_map)
-        _check_required_filters(self.touched, q)
+        _check_required_filters(self.touched, q, residual_filter_refs)
         _check_alias_uniqueness(self.touched)
 
         self.dialect = _pick_single_dialect(self.touched)
@@ -1983,9 +2015,10 @@ class _CompileEnv:
     def wrap_for_tenancy(self, cube: Cube, source: exp.Expression) -> exp.Expression:
         """Wrap a cube's FROM source in an isolation subquery.
 
-        Tenancy + ``security_sql`` + ScopeFn-injected predicates AND
-        compose *inside* the alias the outer query sees so a malformed
-        outer ``OR`` can't smuggle in rows the policy excludes."""
+        Tenancy + ``security_sql`` + ScopeFn predicates AND-compose inside
+        the alias: outer OR cannot add excluded rows to the returned bag.
+        This ordinary subquery is not a portable security barrier against
+        backend expression evaluation/reordering; catalog SQL is trusted."""
         predicates: list[exp.Expression] = []
 
         if cube.tenancy == "discriminator":
@@ -2188,7 +2221,9 @@ class _CompileEnv:
             # The outer query's predicates still apply, so the
             # result is empty by construction.
             source: exp.Expression = (
-                emit_physical_sources(root, matched) if matched else _empty_source_for(root)
+                emit_physical_sources(self.physical_scan_catalog.get(root.name, root), matched)
+                if matched
+                else _empty_source_for(self.physical_scan_catalog.get(root.name, root))
             )
         else:
             source = self.strategy.emit_source(root, self.visible_catalog, self.resolve_in_ctx)
@@ -2200,7 +2235,9 @@ class _CompileEnv:
             if tgt.physical_sources:
                 matched_t = self._matched_physical_sources_for(tgt)
                 target_source: exp.Expression = (
-                    emit_physical_sources(tgt, matched_t) if matched_t else _empty_source_for(tgt)
+                    emit_physical_sources(self.physical_scan_catalog.get(tgt.name, tgt), matched_t)
+                    if matched_t
+                    else _empty_source_for(self.physical_scan_catalog.get(tgt.name, tgt))
                 )
             else:
                 target_source = tgt_dialect.emit_source(
@@ -2235,6 +2272,13 @@ class _CompileEnv:
                 out.extend(self.physical_sources_matched.get(cube.name, ()))
         return tuple(out)
 
+    def dimension_expr(self, cube: Cube, field: Dimension) -> exp.Expression:
+        projection = self.predicate_projections.get(f"{cube.name}.{field.name}")
+        if projection is not None:
+            predicate, source = projection
+            return self.filter_term(predicate, source)
+        return self.parse(field.sql)
+
     def _projection_stage(self, sel: exp.Select, *, apply_aliases: bool = True) -> exp.Select:
         """Emit the SELECT list. Source: ``self.plan.project.columns`` —
         one ``ColumnRef`` per output column, carrying the resolved
@@ -2266,7 +2310,9 @@ class _CompileEnv:
             out_name = self.alias_map.get(col_name, col_name) if apply_aliases else col_name
             if col.kind == "dimension":
                 assert col.field is not None and isinstance(col.field, Dimension)
-                expr = self.masked_field_expr(col.field, self.parse(col.field.sql), col_name)
+                expr = self.masked_field_expr(
+                    col.field, self.dimension_expr(col.cube, col.field), col_name
+                )
             elif col.kind == "time":
                 assert col.field is not None and isinstance(col.field, TimeDimension)
                 assert self.plan.aggregate is not None
@@ -2314,10 +2360,12 @@ class _CompileEnv:
         and ``q.where``), named segments, and the time-window range
         bounds.
 
-        The plan's ``Predicate`` nodes are the single source of truth
-        for the user-supplied predicates — read from there so any
-        plan-level transform (CNF, pushdown) is reflected in
-        emission without a separate code path.
+        Request predicates stay at post-join, pre-aggregation WHERE, even
+        when CNF exposes independent conjuncts. A nullable right-side WHERE
+        predicate must not be absorbed into LEFT JOIN ON or its source:
+        either changes which unmatched rows survive. HAVING remains after
+        aggregation; authorization stays inside each owning cube source.
+        Read transformed predicates from the plan, not a second spec path.
         """
         where_terms: list[exp.Expression] = []
 
@@ -2439,7 +2487,8 @@ class _CompileEnv:
                     sel = sel.group_by(exp.column(self.dim_col_names[dim_idx]), copy=False)
                 else:
                     assert col.field is not None
-                    sel = sel.group_by(self.parse(col.field.sql), copy=False)
+                    assert isinstance(col.field, Dimension)
+                    sel = sel.group_by(self.dimension_expr(col.cube, col.field), copy=False)
                 dim_idx += 1
 
         if aggregate.time is not None and self.time_col_name is not None:
@@ -3689,10 +3738,8 @@ def compile_plan(
     Plan-driven entry point — the plan is the single source of truth for
     emission.  Used by:
 
-    - The federation split-point
-      (:func:`semql.federate.compile_federated_query` calls
-      :func:`partition_scans` to derive per-backend plans, then this
-      function compiles each).
+    - Privileged host plan transformations, including original-tree versus
+      normalized-predicate execution without a second lowering pass.
     - Callers that want the MCP ``explain``-then-emit flow
       (build a plan, inspect it, then compile to SQL).
     - Round-trip tests that precompute a plan and assert the
@@ -3722,10 +3769,10 @@ def compile_plan(
     # frozen and the schema is small; a structural rebuild keeps
     # the round-trip lossless and avoids a side channel for
     # "the spec was X but the plan lowered to Y" mismatches.
-    #
-    # Every field that flows query -> plan must be reconstructed here,
-    # because ``_CompileEnv`` re-plans this query: anything not copied
-    # back is silently dropped from the emitted SQL.  Measures /
+    # Every field that flows query -> plan must be reconstructed here for
+    # resolution and pre-flight checks. The supplied plan itself is emitted:
+    # its predicates are NOT normalized again, permitting an original-tree
+    # versus CNF execution comparison through this boundary. Measures /
     # dimensions come from the ``Aggregate``
     # node verbatim (``group_by`` / ``measures`` are ``list(q.*)``);
     # an ungrouped row-listing has no aggregate, so its dimensions are
@@ -3746,11 +3793,9 @@ def compile_plan(
         measure_refs = []
         derived_measures = []
 
-    # Predicates: ``plan.filters`` merged ``q.filters`` (flat ``Filter``
-    # leaves) and ``q.where`` (a ``BoolExpr`` tree, always last) through
-    # the CNF pre-pass.  Split them back by type — ``to_cnf`` is
-    # idempotent on CNF input, so re-planning rebuilds an identical
-    # ``plan.filters`` list and the WHERE clause is byte-identical.
+    # Recover request predicates for resolution/pre-flight only. Preserve the
+    # actual plan.filters tree for emission, including non-CNF host input;
+    # rebuilding a query here must not silently run the transform under test.
     flat_filters: list[Filter] = []
     where_terms: list[BoolExpr | Filter] = []
     for pred in plan.filters:
@@ -3805,7 +3850,15 @@ def compile_plan(
     # tenancy=None to bypass scope predicates. We preserve physical table
     # changes (legitimate rollup/partition rewrites change .table) but
     # overwrite the fields that gate authorization and row-level security.
-    _SECURITY_FIELDS = ("tenancy", "tenancy_columns", "security_sql", "scope", "required_roles")
+    _SECURITY_FIELDS = (
+        "tenancy",
+        "tenancy_columns",
+        "security_sql",
+        "security_ctx_keys",
+        "scope",
+        "required_roles",
+        "base_predicate",
+    )
 
     def _restore_security(cube: Cube) -> Cube:
         trusted = catalog.get(cube.name)
@@ -3927,6 +3980,71 @@ def compile_plan(
         plan=plan,
         catalog_context=catalog_context,
     )
+    return env.emit()
+
+
+def compile_federated_fragment(
+    q: SemanticQuery,
+    catalog: dict[str, Cube],
+    predicate_projections: dict[str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]],
+    *,
+    context: dict[str, str] | None,
+    group_by_alias: bool,
+    having_alias: bool,
+    dialects: dict[Dialect, DialectStrategy] | None,
+    viewer: AuthContext | None,
+    policy: PolicyFn | None,
+    scope_fns: dict[str, ScopeFn] | None,
+    catalog_context: CatalogContext | None,
+    required_filter_refs: frozenset[str],
+    source_catalog: dict[str, Cube],
+    source_time_window: TimeWindow | None,
+    _allow_unbounded_ungrouped: bool = False,
+) -> CompiledQuery:
+    """Compile private residual-truth columns with ordinary typed value binds.
+
+    Projection and GROUP BY share the same predicate AST recipe. No raw
+    masked value crosses the backend boundary, and no value is interpolated
+    into catalog SQL. Authorization still runs on the owning source.
+
+    The source catalog predates synthetic truth/time/raw-row dimensions.
+    Keep those computations above each physical-source union; the declared
+    fields below it retain their original column mappings and dependencies.
+    """
+    env = _CompileEnv(
+        q,
+        catalog,
+        context=context,
+        group_by_alias=group_by_alias,
+        having_alias=having_alias,
+        dialects=dialects,
+        views=None,
+        viewer=viewer,
+        policy=policy,
+        scope_fns=scope_fns,
+        allow_unbounded_ungrouped=_allow_unbounded_ungrouped,
+        catalog_context=catalog_context,
+        residual_filter_refs=required_filter_refs,
+    )
+    env.predicate_projections = predicate_projections
+    env.physical_scan_catalog = source_catalog
+    for scan in env.plan.scans:
+        source_cube = source_catalog.get(scan.cube.name, scan.cube)
+        if source_cube.physical_sources:
+            # Raw-row fragments express time bounds as ordinary filters.
+            # Retain the original owning window for physical pruning only;
+            # it must not prune an unrelated cube's routing dimension.
+            window = (
+                source_time_window
+                if source_time_window is not None
+                and source_cube.time_partition is not None
+                and source_time_window.dimension
+                == f"{source_cube.name}.{source_cube.time_partition.time_dimension}"
+                else None
+            )
+            env.physical_sources_matched[source_cube.name] = tuple(
+                source.name for source in select_physical_sources(source_cube, window)
+            )
     return env.emit()
 
 

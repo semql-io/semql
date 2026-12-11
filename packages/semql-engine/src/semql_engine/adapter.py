@@ -50,11 +50,34 @@ class AdapterResult:
     column_types: Sequence[str | None] | None = None
 
 
-def _dbapi_column_types(description: Sequence[Any]) -> list[str | None]:
+_POSTGRES_REGTYPE_ALIASES = {
+    "bytea": "BLOB",
+    "character": "VARCHAR",
+    "character varying": "VARCHAR",
+    "double precision": "DOUBLE",
+    "text": "VARCHAR",
+    "time without time zone": "TIME",
+    "timestamp without time zone": "TIMESTAMP",
+    "timestamp with time zone": "TIMESTAMPTZ",
+}
+
+
+def _dbapi_column_types(description: Sequence[Any], connection: object) -> list[str | None]:
     types: list[str | None] = []
+    # Psycopg exposes integer OIDs in cursor descriptions and their names
+    # in the connection's registry. Never assume other drivers share OIDs.
+    registry = getattr(getattr(connection, "adapters", None), "types", None)
+    lookup = getattr(registry, "get", None)
     for column in description:
         type_code = column[1] if len(column) > 1 else None
         type_name = getattr(type_code, "name", None) or getattr(type_code, "__name__", None)
+        if type_name is None and isinstance(type_code, int) and callable(lookup):
+            type_info = lookup(type_code)
+            # PostgreSQL int8 is BIGINT, unlike ClickHouse's 8-bit Int8.
+            # The registry's SQL spelling keeps that distinction explicit.
+            registry_name = getattr(type_info, "regtype", None) or getattr(type_info, "name", None)
+            if isinstance(registry_name, str):
+                type_name = _POSTGRES_REGTYPE_ALIASES.get(registry_name.lower(), registry_name)
         if type_name is None and type_code is not None and not isinstance(type_code, int):
             type_name = str(type_code)
 
@@ -128,7 +151,7 @@ class DBAPIAdapter:
                 cursor.execute(sql)
             description: list[Any] = list(cursor.description or [])
             columns: list[str] = [str(d[0]) for d in description]
-            column_types = _dbapi_column_types(description)
+            column_types = _dbapi_column_types(description, self._conn)
             rows = list(cursor.fetchall())
         finally:
             cursor.close()
@@ -254,7 +277,7 @@ class AsyncDBAPIAdapter:
                 cursor.execute(sql)
             description: list[Any] = list(cursor.description or [])
             columns: list[str] = [str(d[0]) for d in description]
-            column_types = _dbapi_column_types(description)
+            column_types = _dbapi_column_types(description, self._conn)
             rows = list(cursor.fetchall())
         finally:
             cursor.close()

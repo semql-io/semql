@@ -18,6 +18,15 @@ Two functions:
   synthetic catalog produces SQL against the rollup table without
   any awareness that re-routing happened.
 
+Rewrite premises: the programmer-maintained table contains the declared
+aggregate states at its declared grain over the same qualifying population.
+Stored counts re-sum counts; finalized AVG/distinct/percentile values cannot
+in general be reaggregated as raw rows. Filtering must use stored keys at
+the correct stage; source-row predicates must not become aggregate filters.
+Authorization/base predicates must remain meaningful on the routed schema.
+The compiler trusts these declarations; it does not probe table contents,
+freshness or uniqueness, and routing cannot establish those facts.
+
 The integration point in ``compile_query`` calls these two functions
 inside ``_CompileEnv.__init__`` so every downstream stage sees the
 rewritten catalog uniformly. The applied rollup name is surfaced on

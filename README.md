@@ -99,6 +99,15 @@ scope predicate inside the alias, so no outer `OR` can reach a row
 the viewer isn't authorised to see. Identity and context values
 always bind as parameters — never SQL literals.
 
+This is **returned-row containment**, not a portable database security
+barrier. Backends may flatten ordinary subqueries and reorder expression
+evaluation. SemQL does not promise evaluation-order/error isolation for
+volatile functions, unsafe casts, or other arbitrary catalog SQL. If your
+deployment requires protection from leaky expression evaluation, assess the
+backend's RLS/security-barrier facilities, execution roles and permitted
+functions. This is a deployment/threat-model distinction, not a claimed
+SemQL exploit or a new universal SQL workaround.
+
 ## Top grouped rows per partition
 
 Select the top three sales reps in each region, using the catalog above:

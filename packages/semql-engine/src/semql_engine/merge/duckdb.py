@@ -18,6 +18,7 @@ never inlined — the same bind-never-inline invariant the fragments hold.
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 
 from semql.federate import (
     DimensionOutput,
@@ -26,6 +27,7 @@ from semql.federate import (
     MergeSpec,
 )
 from semql.refs import field_of, local_name
+from semql.spec import DecimalLiteral
 from sqlglot import exp
 
 # Structural mirror of ``semql.federate``'s resolved cross-partition
@@ -61,7 +63,7 @@ class _Binder:
 
     def placeholder(self, value: object) -> exp.Placeholder:
         name = f"m{len(self.params)}"
-        self.params[name] = value
+        self.params[name] = Decimal(value.value) if isinstance(value, DecimalLiteral) else value
         return exp.Placeholder(this=name)
 
 
@@ -200,9 +202,9 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     """Render ``spec`` into ``(duckdb_sql, params)``.
 
     Fragments are aliased ``f0``, ``f1``, …; the primary fragment is the
-    FROM target and bridges become ordered joins, each honouring its
-    ``join_kind`` (``left`` lookup, ``inner`` filter-restriction). The SELECT
-    list is
+    FROM target and bridges become ordered joins, each honouring the physical
+    ``join_kind``. Request predicates apply after those joins, before aggregation.
+    The SELECT list is
     dimensions (the time bucket among them), then measures — so the
     positional GROUP BY lines up. An all-passthrough spec (the degenerate
     single-backend plan) renders as a plain projection with no GROUP BY.

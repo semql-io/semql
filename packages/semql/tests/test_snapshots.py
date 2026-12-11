@@ -23,7 +23,6 @@ from semql import (
     SemanticQuery,
     TimeDimension,
     TimeWindow,
-    compile_federated_query,
 )
 from syrupy.assertion import SnapshotAssertion
 
@@ -312,42 +311,3 @@ def test_snap_symmetric_three_fact_mixed_agg(
         context=context,
     )
     assert out.sql == snapshot
-
-
-# ---------------------------------------------------------------------------
-# Federation — a cross-backend query whose foreign cube enters only via a
-# filter. Snapshot every fragment's SQL so a routing regression surfaces.
-# ---------------------------------------------------------------------------
-
-
-def test_snap_federation_filter_only_fragments(snapshot: SnapshotAssertion) -> None:
-    orders = Cube(
-        name="orders",
-        dialect=Dialect.CLICKHOUSE,
-        table="{schema}.orders",
-        alias="o",
-        measures=[Measure(name="count", sql="*", agg="count", unit="count")],
-        dimensions=[Dimension(name="user_id", sql="{o}.user_id", type="number")],
-        joins=[Join(to="users", relationship="many_to_one", on="{o}.user_id = {u}.id")],
-    )
-    users = Cube(
-        name="users",
-        dialect=Dialect.POSTGRES,
-        table="{schema}.users",
-        alias="u",
-        primary_key="id",
-        dimensions=[
-            Dimension(name="id", sql="{u}.id", type="number"),
-            Dimension(name="name", sql="{u}.name", type="string"),
-        ],
-    )
-    plan = compile_federated_query(
-        SemanticQuery(
-            measures=["orders.count"],
-            filters=[Filter(dimension="users.name", op="eq", values=["Nikhil"])],
-        ),
-        {c.name: c for c in (orders, users)},
-        context={"schema": "prod"},
-    )
-    rendered = "\n---\n".join(f"[{f.dialect.value}] {f.sql}" for f in plan.fragments)
-    assert rendered == snapshot

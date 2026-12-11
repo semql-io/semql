@@ -394,10 +394,10 @@ def to_logical_plan(
             )
         )
 
-    # 3. Filters — carry the spec tree, not a SQL string. Apply the
-    # CNF pre-pass so every downstream consumer (federation, segment
-    # routing, pushdown) sees a top-level AND of OR-clauses. The
-    # pass is pure: a tree already in CNF is rebuilt equal to itself.
+    # 3. Filters — normalise truth structure, not placement. CNF exposes
+    # conjuncts but grants no movement across scope, outer joins or
+    # aggregation; consumers must preserve those premises (see cnf.py).
+    # A tree already in CNF is rebuilt structurally equal to itself.
     filters: list[Predicate] = [Predicate(expr=to_cnf(f)) for f in query.filters]
     if query.where is not None:
         filters.append(Predicate(expr=to_cnf(query.where)))
@@ -562,7 +562,14 @@ def _detect_symmetric_agg(
     only non-fact cube; dimensions (if any) are on the bridge; no time
     breakdown, no where-tree, derived measures, segments, having,
     compare, or ungrouped. Every excluded shape stays a refusal so the
-    emitter never has to handle a half-supported query."""
+    emitter never has to handle a half-supported query.
+
+    Rewrite premises: declared many-to-one keys/cardinality are trusted,
+    not runtime uniqueness evidence. Each fact retains its own filtered,
+    authorized row bag before aggregation; facts are not value-deduplicated.
+    The population is keys observed in at least one fact and admitted by the
+    bridge, not the entire bridge universe. Never move a fact predicate
+    after its aggregation or turn a bridge predicate into a fact filter."""
     if (
         query.ungrouped
         or query.where is not None
@@ -1066,11 +1073,10 @@ def partition_scans(plan: LogicalPlan) -> dict[Dialect, LogicalPlan]:
     A single-backend plan returns a one-entry dict whose value is
     the input plan (no rewrap needed for the common case).
 
-    This is the federation split-point helper.  ``compile_federated_query``
-    can use it to derive the per-partition fragments that each
-    backend's ``compile_query(sub_query, scoped_catalog)`` compiles
-    independently, replacing the ad-hoc ``_build_partition_sub_query``
-    path that duplicates join-graph + filter logic today.
+    This helper partitions source topology only. Filters, projections and
+    aggregate state are not routed, so its multi-backend outputs are not
+    independently executable fragments. The federation builder separately
+    owns predicate assignment, residual dependencies and merge semantics.
     """
     by_dialect: dict[Dialect, list[Scan]] = {}
     for scan in plan.scans:
@@ -1090,10 +1096,10 @@ def partition_scans(plan: LogicalPlan) -> dict[Dialect, LogicalPlan]:
         kept_joins = [
             j for j in plan.joins if j.left.name in scanned_names and j.right.name in scanned_names
         ]
-        # Filters stay with the partition whose scans own the
-        # touched cube.  A full predicate-router is a future pass;
-        # for now the helper's job is to give each backend the
-        # minimum surface to compile against.
+        # This helper partitions source topology only: filters and projections
+        # are deliberately unchanged. It is not an executable fragment router.
+        # The federation builder must separately assign predicates/dependencies
+        # and preserve join null extension and aggregation stage.
         out[dialect] = replace(plan, scans=scans, joins=kept_joins)
     return out
 

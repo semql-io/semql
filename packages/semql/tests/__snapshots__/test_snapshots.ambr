@@ -8,13 +8,6 @@
 # name: test_snap_count_distinct_non_additive_measure
   "SELECT s.app_name AS app_name, COUNT(DISTINCT s.user_id) AS unique_users FROM sessions AS s WHERE s.event_type = 'active' GROUP BY app_name"
 # ---
-# name: test_snap_federation_filter_only_fragments
-  '''
-  [clickhouse] SELECT o.user_id AS user_id, COUNT(*) AS count FROM prod.orders AS o GROUP BY user_id
-  ---
-  [postgres] SELECT DISTINCT u.id AS id FROM prod.users AS u WHERE u.name = %(p0)s GROUP BY id
-  '''
-# ---
 # name: test_snap_filtered_aggregation
   'SELECT o.region AS region, SUM(o.amount) AS revenue FROM prod.orders AS o WHERE o.deleted_at IS NULL AND o.status IN (%(p0)s, %(p1)s) GROUP BY region'
 # ---

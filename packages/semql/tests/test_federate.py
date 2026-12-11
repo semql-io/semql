@@ -228,20 +228,6 @@ def test_filter_on_fact_routes_to_fact_fragment() -> None:
     assert "paid" not in plan.fragments[1].params.values()
 
 
-def test_filter_on_dim_routes_to_dim_fragment() -> None:
-    catalog = _federated_catalog()
-    plan = compile_federated_query(
-        SemanticQuery(
-            measures=["orders.revenue"],
-            dimensions=["customers.region"],
-            filters=[Filter(dimension="customers.tier", op="eq", values=["gold"])],
-        ),
-        catalog,
-    )
-    assert "gold" in plan.fragments[1].params.values()
-    assert "gold" not in plan.fragments[0].params.values()
-
-
 def test_filter_only_foreign_cube_engages_federation() -> None:
     """A cross-backend query whose foreign cube is referenced *only* by a
     filter (no grouping dimension) must still engage federation.
@@ -253,7 +239,7 @@ def test_filter_only_foreign_cube_engages_federation() -> None:
     a single (Postgres) backend, falls to single-backend compile, and the
     BigQuery ``customers`` bridge gets pulled onto the join path —
     invalid/cross-dialect SQL. Federation must split it into two
-    fragments and route the filter to the customers fragment."""
+    fragments and retain the filter as a post-join merge restriction."""
     catalog = _federated_catalog()
     plan = compile_federated_query(
         SemanticQuery(
@@ -263,12 +249,12 @@ def test_filter_only_foreign_cube_engages_federation() -> None:
         catalog,
     )
     assert len(plan.fragments) == 2
-    # The filter value lands in the customers (BigQuery) fragment, not the
-    # orders (Postgres) measure fragment.
+    # The lookup must expose the residual dependency without filtering away
+    # rows before the LEFT join's null extension.
     bq_idx = next(i for i, f in enumerate(plan.fragments) if f.dialect is Dialect.BIGQUERY)
-    pg_idx = next(i for i, f in enumerate(plan.fragments) if f.dialect is Dialect.POSTGRES)
-    assert "gold" in plan.fragments[bq_idx].params.values()
-    assert "gold" not in plan.fragments[pg_idx].params.values()
+    assert "tier" in plan.fragments[bq_idx].columns
+    (clause,) = plan.merge_spec.cross_partition_clauses
+    assert clause == ((False, bq_idx, "tier", "eq", ("gold",)),)
     # And the merge still bridges the two fragments on the join key.
     assert plan.merge_spec.bridges
 
@@ -779,9 +765,8 @@ def test_raw_rows_cross_partition_or_lifted_to_merge() -> None:
 
 
 def test_raw_rows_cross_partition_and_splits_by_cnf() -> None:
-    """``A AND B`` where A is on one partition and B on another should
-    route A to its partition and B to its partition — neither lives
-    in the merge SQL."""
+    """CNF splits A (preserved primary) from B (nullable lookup):
+    only A can filter its fragment; B remains a post-join restriction."""
     from semql.spec import BoolExpr
 
     catalog = _federated_catalog()
@@ -799,11 +784,10 @@ def test_raw_rows_cross_partition_and_splits_by_cnf() -> None:
     plan = compile_federated_query(q, catalog, mode="raw_rows")
     primary = plan.fragments[0]
     satellite = plan.fragments[1]
-    # Each conjunct lives in its own fragment.
     assert "paid" in str(primary.params.values())
-    assert "gold" in str(satellite.params.values())
-    # Merge stays free of cross-partition predicates.
-    assert plan.merge_spec.cross_partition_clauses == ()
+    assert "tier" in satellite.columns
+    (clause,) = plan.merge_spec.cross_partition_clauses
+    assert clause == ((False, 1, "tier", "eq", ("gold",)),)
 
 
 def test_raw_rows_where_tree_with_not_routes_correctly() -> None:

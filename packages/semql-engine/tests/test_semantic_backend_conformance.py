@@ -15,6 +15,7 @@ import os
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from decimal import Decimal
 from typing import Any, LiteralString, cast
 
@@ -35,6 +36,7 @@ from semql import (
     Join,
     Measure,
     Rollup,
+    ScopePredicate,
     SemanticQuery,
     TimeDimension,
     TimeWindow,
@@ -50,10 +52,11 @@ from semql.cohort import (
     CohortQuery,
     compile_cohort_query,
 )
-from semql.compile import CompiledQuery
+from semql.compile import CompiledQuery, CompileError, compile_plan
+from semql.logical import Predicate, to_logical_plan
 from semql.model import DimTypeLiteral
 from semql.parse import parse_sql_statement
-from semql.spec import PartitionRank, RankOrder
+from semql.spec import DecimalLiteral, PartitionRank, RankOrder
 from semql.unparse import query_to_sql
 from semql_engine import AdapterResult, DBAPIAdapter, DuckDBAdapter, DuckDBMergeEngine, Engine
 from semql_engine.adapter import Adapter
@@ -1401,3 +1404,1396 @@ def test_cohort_cross_backend_selection_and_measurement(
         assert float(by_store["A"]["current.rate"]) == pytest.approx(0.2)
         assert float(by_store["C"]["comparison.delta"]) == pytest.approx(-0.2)
         assert by_store["E"]["current.observations"] is None
+
+
+@pytest.fixture(scope="module")
+def predicate_catalog(backend: _Backend) -> dict[str, Cube]:
+    """Adversarial bags, provisioned through the existing real-backend fixture."""
+    rows_table = f"{backend.prefix}rewrite_rows"
+    lookup_table = f"{backend.prefix}rewrite_lookup"
+    if backend.dialect == Dialect.CLICKHOUSE:
+        backend.setup(
+            f"CREATE TABLE {rows_table} (id Int32, x Nullable(Int32), y Nullable(Int32)) "
+            "ENGINE=Memory"
+        )
+        backend.setup(f"CREATE TABLE {lookup_table} (id Int32, flag Nullable(Int32)) ENGINE=Memory")
+    else:
+        backend.setup(f"CREATE TABLE {rows_table} (id INTEGER, x INTEGER, y INTEGER)")
+        backend.setup(f"CREATE TABLE {lookup_table} (id INTEGER, flag INTEGER)")
+    backend.setup(
+        f"INSERT INTO {rows_table} VALUES "
+        "(1,1,NULL),(1,1,NULL),(2,2,1),(3,NULL,1),(4,NULL,NULL),(5,0,2),(6,3,0)"
+    )
+    backend.setup(f"INSERT INTO {lookup_table} VALUES (1,1),(2,0),(3,NULL),(5,1)")
+    rows = Cube(
+        name="rewrite_rows",
+        table=rows_table,
+        alias="l",
+        dialect=backend.dialect,
+        dimensions=[
+            Dimension(name="id", sql="{l}.id", type="number"),
+            Dimension(name="x", sql="{l}.x", type="number"),
+            Dimension(name="y", sql="{l}.y", type="number"),
+        ],
+        joins=[Join(to="rewrite_lookup", on="{l}.id = {r}.id", relationship="many_to_one")],
+    )
+    lookup = Cube(
+        name="rewrite_lookup",
+        table=lookup_table,
+        alias="r",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{r}.id", type="number"),
+            Dimension(name="flag", sql="{r}.flag", type="number"),
+        ],
+    )
+    return {rows.name: rows, lookup.name: lookup}
+
+
+@pytest.mark.parametrize(
+    ("predicate", "expected"),
+    [
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    BoolExpr(
+                        op="and",
+                        children=[
+                            Filter(dimension="rewrite_rows.x", op="eq", values=[1]),
+                            Filter(dimension="rewrite_rows.y", op="is_null"),
+                        ],
+                    ),
+                    BoolExpr(
+                        op="and",
+                        children=[
+                            Filter(dimension="rewrite_rows.x", op="gt", values=[1]),
+                            BoolExpr(
+                                op="not",
+                                children=[
+                                    BoolExpr(
+                                        op="or",
+                                        children=[
+                                            Filter(dimension="rewrite_rows.y", op="eq", values=[0]),
+                                            Filter(dimension="rewrite_rows.x", op="is_null"),
+                                        ],
+                                    )
+                                ],
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            [1, 1, 2],
+        ),
+        (
+            BoolExpr(
+                op="not",
+                children=[
+                    BoolExpr(
+                        op="and",
+                        children=[
+                            BoolExpr(
+                                op="or",
+                                children=[
+                                    Filter(dimension="rewrite_rows.x", op="gt", values=[1]),
+                                    Filter(dimension="rewrite_rows.y", op="eq", values=[1]),
+                                ],
+                            ),
+                            BoolExpr(
+                                op="not",
+                                children=[Filter(dimension="rewrite_rows.y", op="is_null")],
+                            ),
+                        ],
+                    )
+                ],
+            ),
+            [1, 1, 4, 5],
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="rewrite_rows.x", op="eq", values=[1]),
+                    BoolExpr(
+                        op="not",
+                        children=[Filter(dimension="rewrite_rows.x", op="eq", values=[1])],
+                    ),
+                ],
+            ),
+            [1, 1, 2, 5, 6],
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    BoolExpr(
+                        op="not",
+                        children=[
+                            BoolExpr(
+                                op="and",
+                                children=[
+                                    Filter(dimension="rewrite_rows.x", op="gt", values=[1]),
+                                    Filter(dimension="rewrite_rows.y", op="eq", values=[1]),
+                                ],
+                            )
+                        ],
+                    ),
+                    Filter(dimension="rewrite_rows.x", op="is_null"),
+                ],
+            ),
+            [1, 1, 3, 4, 5, 6],
+        ),
+    ],
+    ids=["distribution-null-bag", "nested-not-null", "excluded-middle-unknown", "de-morgan"],
+)
+def test_cnf_original_and_normalized_execute_same_expected_bag(
+    backend: _Backend,
+    predicate_catalog: dict[str, Cube],
+    predicate: BoolExpr,
+    expected: list[int],
+) -> None:
+    query = SemanticQuery(
+        dimensions=["rewrite_rows.id"], where=predicate, ungrouped=True, limit=100
+    )
+    normalized = to_logical_plan(query, predicate_catalog)
+    # compile_plan emits the supplied tree verbatim: do not use compile_query
+    # for the original, since that would run CNF on both sides of the test.
+    original = dataclasses.replace(normalized, filters=[Predicate(expr=predicate)])
+    original_rows = backend.rows(compile_plan(original, predicate_catalog))
+    normalized_rows = backend.rows(compile_plan(normalized, predicate_catalog))
+    expected_bag = Counter(expected)
+    assert Counter(int(row["id"]) for row in original_rows) == expected_bag
+    assert Counter(int(row["id"]) for row in normalized_rows) == expected_bag
+
+
+@pytest.mark.parametrize(
+    ("on_flag", "predicate", "expected", "oracle_where"),
+    [
+        (
+            False,
+            Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+            [1, 1, 5],
+            "r.flag = 1",
+        ),
+        (
+            True,
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="rewrite_lookup.id", op="is_null"),
+                    Filter(dimension="rewrite_lookup.id", op="not_null"),
+                ],
+            ),
+            [1, 1, 2, 3, 4, 5, 6],
+            "r.id IS NULL OR r.id IS NOT NULL",
+        ),
+        (False, Filter(dimension="rewrite_lookup.flag", op="is_null"), [3, 4, 6], "r.flag IS NULL"),
+        (
+            True,
+            Filter(dimension="rewrite_lookup.flag", op="is_null"),
+            [2, 3, 4, 6],
+            "r.flag IS NULL",
+        ),
+        (
+            False,
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="rewrite_lookup.flag", op="is_null"),
+                    BoolExpr(
+                        op="and",
+                        children=[
+                            Filter(dimension="rewrite_rows.x", op="eq", values=[1]),
+                            Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+                        ],
+                    ),
+                ],
+            ),
+            [1, 1, 3, 4, 6],
+            "r.flag IS NULL OR (l.x = 1 AND r.flag = 1)",
+        ),
+    ],
+    ids=["where-restricts", "on-preserves", "where-null", "on-null", "outer-or"],
+)
+def test_cnf_preserves_left_join_on_versus_where(
+    backend: _Backend,
+    predicate_catalog: dict[str, Cube],
+    on_flag: bool,
+    predicate: BoolExpr | Filter,
+    expected: list[int],
+    oracle_where: str,
+) -> None:
+    catalog = dict(predicate_catalog)
+    if on_flag:
+        rows = catalog["rewrite_rows"]
+        catalog[rows.name] = rows.model_copy(
+            update={
+                "joins": [
+                    Join(
+                        to="rewrite_lookup",
+                        on="{l}.id = {r}.id AND {r}.flag = 1",
+                        relationship="many_to_one",
+                    )
+                ]
+            }
+        )
+    query = SemanticQuery(
+        dimensions=["rewrite_rows.id"],
+        filters=[predicate] if isinstance(predicate, Filter) else [],
+        where=predicate if isinstance(predicate, BoolExpr) else None,
+        left_joins=["rewrite_lookup"],
+        ungrouped=True,
+        limit=100,
+    )
+    normalized = to_logical_plan(query, catalog)
+    original = dataclasses.replace(normalized, filters=[Predicate(expr=predicate)])
+    expected_bag = Counter(expected)
+    for plan in (original, normalized):
+        assert (
+            Counter(int(row["id"]) for row in backend.rows(compile_plan(plan, catalog)))
+            == expected_bag
+        )
+    # Independent SQL bypasses logical lowering and CNF altogether.
+    oracle = backend.adapter.execute(
+        f"SELECT l.id FROM {backend.prefix}rewrite_rows l "
+        f"LEFT JOIN {backend.prefix}rewrite_lookup r ON l.id = r.id"
+        + (" AND r.flag = 1" if on_flag else "")
+        + f" WHERE {oracle_where}",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == expected_bag
+
+
+def test_left_join_projection_refuses_unsupported_shape(
+    backend: _Backend, predicate_catalog: dict[str, Cube]
+) -> None:
+    with pytest.raises(CompileError, match="appear.*dimensions"):
+        compile_query(
+            SemanticQuery(
+                dimensions=["rewrite_rows.id", "rewrite_lookup.flag"],
+                left_joins=["rewrite_lookup"],
+                limit=100,
+            ),
+            predicate_catalog,
+        )
+
+
+def test_scope_composition_and_plan_restoration_execute_under_outer_or(backend: _Backend) -> None:
+    table = f"{backend.prefix}rewrite_scoped"
+    if backend.dialect == Dialect.CLICKHOUSE:
+        backend.setup(
+            f"CREATE TABLE {table} (id Int32, tenant String, owner String, "
+            "region String, visible Int32, active Int32) ENGINE=Memory"
+        )
+    else:
+        backend.setup(
+            f"CREATE TABLE {table} (id INTEGER, tenant VARCHAR, owner VARCHAR, "
+            "region VARCHAR, visible INTEGER, active INTEGER)"
+        )
+    backend.setup(
+        f"INSERT INTO {table} VALUES "
+        "(1,'acme','alice','east',1,1),(1,'acme','alice','east',1,1),"
+        "(2,'acme','bob','west',1,1),(3,'other','alice','west',1,1),"
+        "(4,'acme','alice','east',0,1),(5,'acme','alice','west',1,0),"
+        "(6,'acme','bob','east',0,1),(7,'acme','carol','west',1,1)"
+    )
+    cube = Cube(
+        name="scoped_rows",
+        table=table,
+        alias="s",
+        dialect=backend.dialect,
+        tenancy="discriminator",
+        tenancy_columns=["tenant"],
+        security_sql="{s}.visible = 1 OR {s}.owner = {ctx.delegate}",
+        security_ctx_keys=["delegate"],
+        scope="owned",
+        base_predicate="{s}.active = 1",
+        dimensions=[
+            Dimension(name="id", sql="{s}.id", type="number"),
+            Dimension(name="region", sql="{s}.region", type="string"),
+        ],
+    )
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(
+            sql="{s}.owner = {ctx.viewer_id} OR {s}.owner = {ctx.delegate}",
+            ctx_keys=["ctx.viewer_id", "ctx.delegate"],
+        )
+
+    catalog = {cube.name: cube}
+    viewer = AuthContext(viewer_id="alice", tenant="acme")
+    context = {"ctx.delegate": "bob"}
+    predicate = BoolExpr(
+        op="or",
+        children=[
+            Filter(dimension="scoped_rows.id", op="gt", values=[0]),
+            BoolExpr(
+                op="and",
+                children=[
+                    Filter(dimension="scoped_rows.region", op="eq", values=["west"]),
+                    Filter(dimension="scoped_rows.id", op="lt", values=[0]),
+                ],
+            ),
+        ],
+    )
+    query = SemanticQuery(dimensions=["scoped_rows.id"], where=predicate, ungrouped=True, limit=100)
+    normalized = to_logical_plan(query, catalog)
+    original = dataclasses.replace(normalized, filters=[Predicate(expr=predicate)])
+    stripped = cube.model_copy(
+        update={
+            "tenancy": "none",
+            "tenancy_columns": [],
+            "security_sql": None,
+            "security_ctx_keys": [],
+            "scope": None,
+            "base_predicate": None,
+        }
+    )
+    transformed = dataclasses.replace(
+        original, scans=[dataclasses.replace(scan, cube=stripped) for scan in original.scans]
+    )
+    expected = Counter([1, 1, 2, 6])
+    for plan in (original, normalized, transformed):
+        compiled = compile_plan(
+            plan, catalog, viewer=viewer, context=context, scope_fns={"owned": owned}
+        )
+        assert Counter(int(row["id"]) for row in backend.rows(compiled)) == expected
+    direct = compile_query(
+        query, catalog, viewer=viewer, context=context, scope_fns={"owned": owned}
+    )
+    assert Counter(int(row["id"]) for row in backend.rows(direct)) == expected
+    with pytest.raises(CompileError, match="registered ScopeFn"):
+        compile_plan(transformed, catalog, viewer=viewer, context=context)
+    with pytest.raises(CompileError, match="security_sql declares security_ctx_keys"):
+        compile_plan(transformed, catalog, viewer=viewer, scope_fns={"owned": owned})
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("predicate", "flat", "expected_ids", "expected_mean", "oracle_where"),
+    [
+        (
+            Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+            False,
+            [1, 1, 5],
+            2 / 3,
+            "r.flag = 1",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.flag", op="eq", values=[DecimalLiteral(value="1")]),
+            True,
+            [1, 1, 5],
+            2 / 3,
+            "r.flag = 1",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+            True,
+            [1, 1, 5],
+            2 / 3,
+            "r.flag = 1",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.flag", op="is_null"),
+            False,
+            [3, 4, 6],
+            3.0,
+            "r.flag IS NULL",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.flag", op="is_null"),
+            True,
+            [3, 4, 6],
+            3.0,
+            "r.flag IS NULL",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.id", op="is_null"),
+            True,
+            [4, 6],
+            3.0,
+            "r.id IS NULL",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.flag", op="neq", values=[1]),
+            False,
+            [2],
+            2.0,
+            "r.flag <> 1",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="rewrite_rows.x", op="eq", values=[2]),
+                    Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+                ],
+            ),
+            False,
+            [1, 1, 2, 5],
+            1.0,
+            "l.x = 2 OR r.flag = 1",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="rewrite_lookup.flag", op="is_null"),
+                    BoolExpr(
+                        op="and",
+                        children=[
+                            Filter(dimension="rewrite_rows.x", op="eq", values=[1]),
+                            Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+                        ],
+                    ),
+                ],
+            ),
+            False,
+            [1, 1, 3, 4, 6],
+            5 / 3,
+            "r.flag IS NULL OR (l.x = 1 AND r.flag = 1)",
+        ),
+        (
+            BoolExpr(
+                op="not",
+                children=[
+                    BoolExpr(
+                        op="or",
+                        children=[
+                            Filter(dimension="rewrite_lookup.flag", op="eq", values=[1]),
+                            Filter(dimension="rewrite_rows.x", op="eq", values=[0]),
+                        ],
+                    )
+                ],
+            ),
+            False,
+            [2],
+            2.0,
+            "NOT (r.flag = 1 OR l.x = 0)",
+        ),
+        (
+            BoolExpr(
+                op="and",
+                children=[
+                    Filter(dimension="rewrite_lookup.flag", op="is_null"),
+                    Filter(dimension="rewrite_lookup.id", op="not_null"),
+                ],
+            ),
+            False,
+            [3],
+            None,
+            "r.flag IS NULL AND r.id IS NOT NULL",
+        ),
+        (
+            Filter(dimension="rewrite_lookup.flag", op="eq", values=[42]),
+            True,
+            [],
+            None,
+            "r.flag = 42",
+        ),
+    ],
+    ids=[
+        "where-foreign-equality",
+        "flat-exact-decimal",
+        "flat-foreign-equality",
+        "where-foreign-null",
+        "flat-foreign-null",
+        "unmatched-key",
+        "foreign-inequality",
+        "mixed-or",
+        "mixed-null-or",
+        "mixed-not",
+        "all-null-aggregate-input",
+        "empty-population",
+    ],
+)
+def test_federation_predicates_preserve_post_join_bag_before_aggregation(
+    backend: _Backend,
+    predicate_catalog: dict[str, Cube],
+    mode: str,
+    predicate: BoolExpr | Filter,
+    flat: bool,
+    expected_ids: list[int],
+    expected_mean: float | None,
+    oracle_where: str,
+) -> None:
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("federation needs a real external source and DuckDB lookup/merge")
+    from semql.federate import FederationMode
+
+    fact = predicate_catalog["rewrite_rows"].model_copy(
+        update={
+            "measures": [
+                Measure(name="amount", sql="{l}.id", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+                Measure(name="mean", sql="{l}.x", agg="avg"),
+            ],
+            "dimensions": [
+                *predicate_catalog["rewrite_rows"].dimensions,
+                Dimension(name="bucket", sql="'all'", type="string"),
+            ],
+        }
+    )
+    lookup = predicate_catalog["rewrite_lookup"].model_copy(
+        update={"dialect": Dialect.DUCKDB, "table": "rewrite_lookup"}
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE rewrite_lookup (id INTEGER, flag INTEGER)")
+        connection.execute("INSERT INTO rewrite_lookup VALUES (1,1),(2,0),(3,NULL),(5,1)")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        for group in ("id", "bucket"):
+            query = SemanticQuery(
+                dimensions=[f"rewrite_rows.{group}"],
+                measures=["rewrite_rows.amount", "rewrite_rows.n", "rewrite_rows.mean"],
+                filters=[predicate] if flat and isinstance(predicate, Filter) else [],
+                where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+            )
+            plan = compile_federated_query(
+                query, {fact.name: fact, lookup.name: lookup}, mode=cast(FederationMode, mode)
+            )
+            result = engine.run(plan)
+            rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+            assert sum(int(row["n"]) for row in rows) == len(expected_ids)
+            assert sum(int(row["amount"]) for row in rows) == sum(expected_ids)
+            if group == "id":
+                assert Counter({int(row["id"]): int(row["n"]) for row in rows}) == Counter(
+                    expected_ids
+                )
+            elif not expected_ids:
+                assert rows == []
+            else:
+                assert len(rows) == 1
+                if expected_mean is None:
+                    assert rows[0]["mean"] is None
+                else:
+                    assert float(rows[0]["mean"]) == pytest.approx(expected_mean)
+    # Independent original-tree SQL on the real source backend, not another
+    # compile_query call that would normalize the reference as well.
+    oracle = backend.adapter.execute(
+        f"SELECT l.id FROM {backend.prefix}rewrite_rows l "
+        f"LEFT JOIN {backend.prefix}rewrite_lookup r ON l.id = r.id WHERE {oracle_where}",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == Counter(expected_ids)
+
+
+def test_federation_refuses_explicit_left_join_shape(
+    backend: _Backend, predicate_catalog: dict[str, Cube]
+) -> None:
+    from semql.errors import FederationError
+
+    foreign = predicate_catalog["rewrite_lookup"].model_copy(
+        update={
+            "dialect": Dialect.POSTGRES if backend.dialect == Dialect.DUCKDB else Dialect.DUCKDB
+        }
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["rewrite_rows.id"],
+                filters=[Filter(dimension="rewrite_lookup.id", op="is_null")],
+                left_joins=["rewrite_lookup"],
+            ),
+            {"rewrite_rows": predicate_catalog["rewrite_rows"], "rewrite_lookup": foreign},
+        )
+    assert error.value.reason == "left_joins_in_federation"
+
+
+@pytest.mark.parametrize("flat", [False, True])
+@pytest.mark.parametrize("values", [[], ["not-a-number"]])
+def test_federation_residual_retains_typed_filter_refusals(
+    backend: _Backend,
+    predicate_catalog: dict[str, Cube],
+    flat: bool,
+    values: list[str],
+) -> None:
+    from semql.errors import FilterTypeError
+
+    foreign = predicate_catalog["rewrite_lookup"].model_copy(
+        update={
+            "dialect": Dialect.POSTGRES if backend.dialect == Dialect.DUCKDB else Dialect.DUCKDB
+        }
+    )
+    predicate = Filter(dimension="rewrite_lookup.flag", op="eq", values=values)
+    with pytest.raises(FilterTypeError) as error:
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["rewrite_rows.id"],
+                filters=[predicate] if flat else [],
+                where=(
+                    BoolExpr(
+                        op="or",
+                        children=[
+                            predicate,
+                            Filter(dimension="rewrite_rows.id", op="eq", values=[1]),
+                        ],
+                    )
+                    if not flat
+                    else None
+                ),
+            ),
+            {"rewrite_rows": predicate_catalog["rewrite_rows"], "rewrite_lookup": foreign},
+        )
+    assert error.value.dimension == "rewrite_lookup.flag"
+    assert error.value.op == "eq"
+    # Existing resolver payloads include flat-filter values; WHERE source
+    # diagnostics deliberately retain the established value=None contract.
+    assert error.value.value == (values[0] if flat and values else None)
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize("denial", ["field", "cube", "policy"])
+def test_federation_hidden_residual_field_refuses_before_value_type_disclosure(
+    backend: _Backend,
+    predicate_catalog: dict[str, Cube],
+    through_view: bool,
+    denial: str,
+) -> None:
+    from semql.errors import UnknownIdentifierError
+    from semql.model import View
+
+    lookup = predicate_catalog["rewrite_lookup"]
+    hidden = lookup.model_copy(
+        update={
+            "dialect": Dialect.POSTGRES if backend.dialect == Dialect.DUCKDB else Dialect.DUCKDB,
+            "required_roles": ["admin"] if denial == "cube" else [],
+            "dimensions": [
+                dimension.model_copy(update={"required_roles": ["admin"]})
+                if dimension.name == "flag" and denial == "field"
+                else dimension
+                for dimension in lookup.dimensions
+            ],
+        }
+    )
+    views = {"public": View(name="public", fields={"flag": "rewrite_lookup.flag"})}
+    ref = "public.flag" if through_view else "rewrite_lookup.flag"
+
+    def policy(cube: Cube, _viewer: AuthContext) -> bool:
+        return denial != "policy" or cube.name != "rewrite_lookup"
+
+    with pytest.raises(UnknownIdentifierError):
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["rewrite_rows.id"],
+                filters=[Filter(dimension=ref, op="eq", values=["not-a-number"])],
+            ),
+            {"rewrite_rows": predicate_catalog["rewrite_rows"], "rewrite_lookup": hidden},
+            viewer=AuthContext(viewer_id="reader"),
+            views=views if through_view else None,
+            policy=policy,
+        )
+
+
+@pytest.fixture(scope="module")
+def residual_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Engine]]:
+    """Native foreign fragments plus a DuckDB primary/merge; no dialect stand-ins."""
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("these cells need a native PostgreSQL/ClickHouse foreign fragment")
+    prefix = backend.prefix
+    if backend.dialect == Dialect.CLICKHOUSE:
+        backend.setup(
+            f"CREATE TABLE {prefix}residual_facts "
+            "(id Int32, customer_id Int32, amount Float64) ENGINE=Memory"
+        )
+        backend.setup(
+            f"CREATE TABLE {prefix}residual_customers "
+            "(id Int32, company_id Int32, region String, tier Nullable(String), "
+            "created_at Nullable(DateTime)) ENGINE=Memory"
+        )
+        backend.setup(
+            f"CREATE TABLE {prefix}residual_companies (id Int32, region String) ENGINE=Memory"
+        )
+    else:
+        backend.setup(
+            f"CREATE TABLE {prefix}residual_facts "
+            "(id INTEGER, customer_id INTEGER, amount DOUBLE PRECISION)"
+        )
+        backend.setup(
+            f"CREATE TABLE {prefix}residual_customers "
+            "(id INTEGER, company_id INTEGER, region VARCHAR, tier VARCHAR, created_at TIMESTAMP)"
+        )
+        backend.setup(f"CREATE TABLE {prefix}residual_companies (id INTEGER, region VARCHAR)")
+    fact_values = "(1,10,5),(1,10,5),(2,11,20),(3,12,30),(4,13,40),(5,99,50)"
+    backend.setup(f"INSERT INTO {prefix}residual_facts VALUES {fact_values}")
+    backend.setup(
+        f"INSERT INTO {prefix}residual_customers VALUES "
+        "(10,100,'Shared','gold','2026-01-01 12:00:00'),"
+        "(11,101,'Shared','silver','2025-12-31 23:59:59'),"
+        "(12,100,'Shared',NULL,NULL),"
+        "(13,101,'Other','gold','2026-02-01 00:00:00')"
+    )
+    backend.setup(f"INSERT INTO {prefix}residual_companies VALUES (100,'A'),(101,'B')")
+    facts = Cube(
+        name="residual_facts",
+        table="residual_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[
+            Dimension(name="id", sql="{f}.id", type="number"),
+            Dimension(name="customer_id", sql="{f}.customer_id", type="number"),
+        ],
+        measures=[
+            Measure(name="amount", sql="{f}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        joins=[Join(to="customers", on="{f}.customer_id = {c}.id", relationship="many_to_one")],
+    )
+    customers = Cube(
+        name="customers",
+        table=f"{prefix}residual_customers",
+        alias="c",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{c}.id", type="number"),
+            Dimension(name="company_id", sql="{c}.company_id", type="number"),
+            Dimension(name="region", sql="{c}.region", type="string"),
+            Dimension(
+                name="tier",
+                sql="{c}.tier",
+                type="string",
+                required_roles=["reader"],
+                mask_roles=["reader"],
+            ),
+        ],
+        time_dimensions=[TimeDimension(name="created_at", sql="{c}.created_at")],
+        joins=[Join(to="companies", on="{c}.company_id = {b}.id", relationship="many_to_one")],
+    )
+    companies = Cube(
+        name="companies",
+        table=f"{prefix}residual_companies",
+        alias="b",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{b}.id", type="number"),
+            Dimension(name="region", sql="{b}.region", type="string"),
+        ],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE residual_facts (id INTEGER, customer_id INTEGER, amount DOUBLE)"
+        )
+        connection.execute(f"INSERT INTO residual_facts VALUES {fact_values}")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        engine.register(backend.dialect, backend.adapter)
+        yield {cube.name: cube for cube in (facts, customers, companies)}, engine
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("group_by_alias", [False, True])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize(
+    ("predicate", "expected_ids", "expected_groups", "oracle_where"),
+    [
+        (
+            Filter(dimension="customers.tier", op="eq", values=["gold"]),
+            [1, 1, 4],
+            [("Shared", 10, 2), ("Other", 40, 1)],
+            "c.tier = 'gold'",
+        ),
+        (
+            Filter(dimension="customers.tier", op="is_null"),
+            [3, 5],
+            [("Shared", 30, 1), (None, 50, 1)],
+            "c.tier IS NULL",
+        ),
+        (
+            Filter(dimension="customers.tier", op="not_null"),
+            [1, 1, 2, 4],
+            [("Shared", 30, 3), ("Other", 40, 1)],
+            "c.tier IS NOT NULL",
+        ),
+        (
+            BoolExpr(
+                op="not",
+                children=[Filter(dimension="customers.tier", op="eq", values=["gold"])],
+            ),
+            [2],
+            [("Shared", 20, 1)],
+            "NOT (c.tier = 'gold')",
+        ),
+        (
+            BoolExpr(
+                op="not",
+                children=[Filter(dimension="customers.tier", op="not_null")],
+            ),
+            [3, 5],
+            [("Shared", 30, 1), (None, 50, 1)],
+            "NOT (c.tier IS NOT NULL)",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                    Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                ],
+            ),
+            [1, 1, 3, 4],
+            [("Shared", 40, 3), ("Other", 40, 1)],
+            "c.tier = 'gold' OR f.id = 3",
+        ),
+        (
+            Filter(dimension="customers.tier", op="eq", values=["gold' OR 1=1 --"]),
+            [],
+            [],
+            "c.tier = 'gold'' OR 1=1 --'",
+        ),
+    ],
+    ids=["equality", "null", "not-null", "not-equality", "not-not-null", "mixed-or", "bound-value"],
+)
+def test_masked_foreign_predicates_keep_underlying_truth_without_raw_value_exports(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    group_by_alias: bool,
+    mask_value: str | None,
+    predicate: BoolExpr | Filter,
+    expected_ids: list[int],
+    expected_groups: list[tuple[str | None, int, int]],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"mask_value": mask_value})
+                if dimension.name == "tier"
+                else dimension
+                for dimension in customers.dimensions
+            ],
+            "required_filters": ["tier"] if isinstance(predicate, Filter) else [],
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["customers.region", "customers.tier"],
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[predicate] if isinstance(predicate, Filter) else [],
+        where=predicate if isinstance(predicate, BoolExpr) else None,
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+        group_by_alias=group_by_alias,
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    assert "gold" not in foreign.sql and "silver" not in foreign.sql
+    artifact = backend.adapter.execute(foreign.sql, foreign.params)
+    assert all(value not in ("gold", "silver") for row in artifact.rows for value in row)
+    tier_index = artifact.columns.index("tier")
+    assert all(row[tier_index] == ("REDACTED" if mask_value else None) for row in artifact.rows)
+    result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    assert Counter((row["region"], int(row["amount"]), int(row["n"])) for row in rows) == Counter(
+        expected_groups
+    )
+    assert all(
+        row["tier"] == ("REDACTED" if mask_value and row["region"] is not None else None)
+        for row in rows
+    )
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}residual_facts f "
+        f"LEFT JOIN {backend.prefix}residual_customers c ON f.customer_id = c.id "
+        f"WHERE {oracle_where}",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("predicate", "expected_ids", "expected_total", "oracle_where"),
+    [
+        (
+            Filter(dimension="customers.created_at", op="gte", values=["2026-01-01T12:00:00"]),
+            [1, 1, 4],
+            50,
+            "c.created_at >= '2026-01-01 12:00:00'",
+        ),
+        (
+            BoolExpr(
+                op="and",
+                children=[
+                    Filter(
+                        dimension="customers.created_at",
+                        op="gte",
+                        values=["2026-01-01T12:00:00"],
+                    ),
+                    Filter(
+                        dimension="customers.created_at", op="lt", values=["2026-02-01T00:00:00"]
+                    ),
+                ],
+            ),
+            [1, 1],
+            10,
+            "c.created_at >= '2026-01-01 12:00:00' AND c.created_at < '2026-02-01 00:00:00'",
+        ),
+        (
+            Filter(dimension="customers.created_at", op="is_null"),
+            [3, 5],
+            80,
+            "c.created_at IS NULL",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(
+                        dimension="customers.created_at",
+                        op="gte",
+                        values=["2026-01-01T12:00:00"],
+                    ),
+                    Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                ],
+            ),
+            [1, 1, 3, 4],
+            80,
+            "c.created_at >= '2026-01-01 12:00:00' OR f.id = 3",
+        ),
+    ],
+    ids=["unbucketed-cutpoint", "two-bounds-one-time-field", "null-and-absent", "mixed-or"],
+)
+def test_foreign_time_predicates_project_typed_unbucketed_dependencies(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    predicate: BoolExpr | Filter,
+    expected_ids: list[int],
+    expected_total: int,
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    if isinstance(predicate, Filter):
+        catalog["customers"] = catalog["customers"].model_copy(
+            update={"required_filters": ["created_at"]}
+        )
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["residual_facts.id"],
+            measures=["residual_facts.amount", "residual_facts.n"],
+            filters=[predicate] if isinstance(predicate, Filter) else [],
+            where=predicate if isinstance(predicate, BoolExpr) else None,
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    assert Counter({int(row["id"]): int(row["n"]) for row in rows}) == Counter(expected_ids)
+    assert sum(int(row["amount"]) for row in rows) == expected_total
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}residual_facts f "
+        f"LEFT JOIN {backend.prefix}residual_customers c ON f.customer_id = c.id "
+        f"WHERE {oracle_where}",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("predicate", "expected"),
+    [
+        (
+            Filter(dimension="companies.id", op="eq", values=[100]),
+            [("Shared", "A", 40, 3)],
+        ),
+        (
+            Filter(dimension="companies.id", op="eq", values=[101]),
+            [("Shared", "B", 20, 1), ("Other", "B", 40, 1)],
+        ),
+        (
+            Filter(dimension="companies.id", op="is_null"),
+            [(None, None, 50, 1)],
+        ),
+    ],
+    ids=["first-company", "second-company", "unmatched-company"],
+)
+def test_residual_bridge_and_output_coordinates_follow_final_collision_aliases(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    predicate: Filter,
+    expected: list[tuple[str | None, str | None, int, int]],
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    catalog["companies"] = catalog["companies"].model_copy(update={"required_filters": ["id"]})
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["customers.region", "companies.region"],
+            measures=["residual_facts.amount", "residual_facts.n"],
+            filters=[predicate],
+            aliases={"area": "customers.region", "company_area": "companies.region"},
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    assert Counter(
+        (row["area"], row["company_area"], int(row["amount"]), int(row["n"])) for row in rows
+    ) == Counter(expected)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_residual_projection_does_not_waive_a_missing_required_filter(
+    residual_sources: tuple[dict[str, Cube], Engine], mode: str
+) -> None:
+    from semql.federate import FederationMode
+
+    original, _engine = residual_sources
+    catalog = dict(original)
+    catalog["customers"] = catalog["customers"].model_copy(update={"required_filters": ["tier"]})
+    with pytest.raises(CompileError, match="requires a filter on 'tier'"):
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["customers.region"],
+                measures=["residual_facts.amount"],
+            ),
+            catalog,
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=cast(FederationMode, mode),
+        )
+
+
+@pytest.fixture(scope="module")
+def physical_residual_sources(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+) -> tuple[dict[str, Cube], Engine]:
+    from semql.model import TimePartition, TimePartitionedSource
+
+    original, engine = residual_sources
+    sources: list[TimePartitionedSource] = []
+    for name, column_prefix, values in (
+        (
+            "archive",
+            "a",
+            "(11,101,'Shared','silver','2025-12-31 23:59:59','acme','reader',1),"
+            "(16,100,'Hidden','gold','2025-12-30 12:00:00','other','reader',1)",
+        ),
+        (
+            "current",
+            "b",
+            "(10,100,'Shared','gold','2026-01-01 12:00:00','acme','reader',1),"
+            "(12,100,'Shared',NULL,'2026-01-10 12:00:00','acme','blocked',1),"
+            "(13,101,'Other','gold','2026-01-20 12:00:00','acme','reader',0),"
+            "(15,100,'Hidden','gold','2026-01-15 12:00:00','other','reader',1)",
+        ),
+    ):
+        table = f"{backend.prefix}residual_{name}"
+        logical_names = (
+            "id",
+            "company_id",
+            "region",
+            "tier",
+            "created_at",
+            "tenant",
+            "owner",
+            "active",
+        )
+        renames = {logical: f"{column_prefix}_{logical}" for logical in logical_names}
+        if backend.dialect == Dialect.CLICKHOUSE:
+            types = (
+                "Int32",
+                "Int32",
+                "String",
+                "Nullable(String)",
+                "DateTime",
+                "String",
+                "String",
+                "Int32",
+            )
+            suffix = " ENGINE=Memory"
+        else:
+            types = (
+                "INTEGER",
+                "INTEGER",
+                "VARCHAR",
+                "VARCHAR",
+                "TIMESTAMP",
+                "VARCHAR",
+                "VARCHAR",
+                "INTEGER",
+            )
+            suffix = ""
+        columns = ", ".join(
+            f"{renames[logical]} {kind}" for logical, kind in zip(logical_names, types, strict=True)
+        )
+        backend.setup(f"CREATE TABLE {table} ({columns}){suffix}")
+        backend.setup(f"INSERT INTO {table} VALUES {values}")
+        sources.append(
+            TimePartitionedSource(
+                name=name,
+                table=table,
+                range_start=None if name == "archive" else "2026-01-01",
+                range_end="2026-01-01" if name == "archive" else None,
+                column_renames=renames,
+            )
+        )
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "table": "",
+            "source": None,
+            "physical_sources": sources,
+            "time_partition": TimePartition(time_dimension="created_at"),
+            "tenancy": "discriminator",
+            "tenancy_columns": ["tenant"],
+            "scope": "owned",
+            "security_sql": "{c}.active = 1",
+            "dimensions": [
+                *customers.dimensions,
+                Dimension(name="tenant", sql="{c}.tenant", type="string"),
+                Dimension(name="owner", sql="{c}.owner", type="string"),
+                Dimension(name="active", sql="{c}.active", type="number"),
+            ],
+        }
+    )
+    return catalog, engine
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("bounded", [False, True])
+@pytest.mark.parametrize(
+    ("predicate", "unbounded_ids", "bounded_ids", "oracle_where"),
+    [
+        (
+            Filter(dimension="customers.tier", op="eq", values=["gold"]),
+            [1, 1],
+            [1, 1],
+            "c.tier = 'gold'",
+        ),
+        (
+            Filter(dimension="customers.tier", op="is_null"),
+            [3, 4, 5],
+            [2, 3, 4, 5],
+            "c.tier IS NULL",
+        ),
+        (
+            Filter(
+                dimension="customers.created_at",
+                op="gte",
+                values=["2026-01-01T12:00:00"],
+            ),
+            [1, 1],
+            [1, 1],
+            "c.created_at >= '2026-01-01 12:00:00'",
+        ),
+        (
+            Filter(dimension="customers.created_at", op="is_null"),
+            [3, 4, 5],
+            [2, 3, 4, 5],
+            "c.created_at IS NULL",
+        ),
+    ],
+    ids=["masked-equality", "masked-null", "temporal-cutpoint", "temporal-null"],
+)
+def test_physical_sources_keep_residual_computations_above_mapped_authorized_scans(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    bounded: bool,
+    predicate: Filter,
+    unbounded_ids: list[int],
+    bounded_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    catalog, engine = physical_residual_sources
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    query = SemanticQuery(
+        dimensions=["residual_facts.id", "customers.tier"],
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[predicate],
+        time_dimension=(
+            TimeWindow(
+                dimension="customers.created_at",
+                granularity="day",
+                range=("2026-01-01", "2026-02-01"),
+            )
+            if bounded
+            else None
+        ),
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", tenant="acme", roles=["reader"]),
+        scope_fns={"owned": owned},
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    assert set(foreign.physical_sources_hit) == ({"current"} if bounded else {"archive", "current"})
+    artifact = backend.adapter.execute(foreign.sql, foreign.params)
+    id_index = artifact.columns.index("id")
+    assert {int(row[id_index]) for row in artifact.rows} == ({10} if bounded else {10, 11})
+    assert all(value not in ("gold", "silver") for row in artifact.rows for value in row)
+    assert all(row[artifact.columns.index("tier")] is None for row in artifact.rows)
+    assert "gold" not in foreign.sql
+    result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    expected_ids = bounded_ids if bounded else unbounded_ids
+    assert Counter({int(row["id"]): int(row["n"]) for row in rows}) == Counter(expected_ids)
+    amounts = {1: 5, 2: 20, 3: 30, 4: 40, 5: 50}
+    assert sum(int(row["amount"]) for row in rows) == sum(
+        amounts[member] for member in expected_ids
+    )
+    assert all(row["tier"] is None for row in rows)
+    # Independent SQL uses only original physical names. The owning time
+    # window and authorization constrain the right source before LEFT JOIN;
+    # the request residual remains WHERE after null extension.
+    arms: list[str] = []
+    for name, column_prefix in (("archive", "a"), ("current", "b")):
+        time = f"{column_prefix}_created_at"
+        arms.append(
+            f"SELECT {column_prefix}_id AS id, {column_prefix}_tier AS tier, "
+            f"{time} AS created_at FROM {backend.prefix}residual_{name} "
+            f"WHERE {column_prefix}_tenant = 'acme' "
+            f"AND {column_prefix}_owner = 'reader' AND {column_prefix}_active = 1"
+            + (
+                f" AND {time} >= '2026-01-01 00:00:00' AND {time} < '2026-02-01 00:00:00'"
+                if bounded
+                else ""
+            )
+        )
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}residual_facts f LEFT JOIN ("
+        + " UNION ALL ".join(arms)
+        + f") c ON f.customer_id = c.id WHERE {oracle_where}",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("field", ["tier", "created_at"])
+def test_fully_pruned_foreign_sources_preserve_schema_and_unmatched_rows(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    field: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = physical_residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "physical_sources": [
+                source.model_copy(
+                    update={
+                        "range_start": "2025-01-01" if source.name == "archive" else "2026-01-01",
+                        "range_end": "2026-01-01" if source.name == "archive" else "2027-01-01",
+                    }
+                )
+                for source in customers.physical_sources
+            ],
+        }
+    )
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["residual_facts.id", "customers.tier"],
+            measures=["residual_facts.amount", "residual_facts.n"],
+            filters=[Filter(dimension=f"customers.{field}", op="is_null")],
+            time_dimension=TimeWindow(
+                dimension="customers.created_at",
+                granularity="day",
+                range=("2028-01-01", "2028-02-01"),
+            ),
+        ),
+        catalog,
+        viewer=AuthContext(viewer_id="reader", tenant="acme", roles=["reader"]),
+        scope_fns={"owned": owned},
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    assert foreign.physical_sources_hit == ()
+    assert backend.adapter.execute(foreign.sql, foreign.params).rows == []
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    assert Counter({int(row["id"]): int(row["n"]) for row in rows}) == Counter([1, 1, 2, 3, 4, 5])
+    assert sum(int(row["amount"]) for row in rows) == 150
+    assert all(row["tier"] is None for row in rows)
+
+
+@pytest.mark.parametrize("backend", [Dialect.POSTGRES], indirect=True)
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_postgres_bigint_bridge_survives_native_metadata_materialization(
+    backend: _Backend,
+    mode: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    table = f"{backend.prefix}wide_bridge_{mode}"
+    backend.setup(f"CREATE TABLE {table} (lookup_id BIGINT, amount INTEGER)")
+    backend.setup(f"INSERT INTO {table} VALUES (1000,7)")
+    lookup = Cube(
+        name="wide_lookup",
+        table="wide_lookup",
+        alias="wl",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{wl}.id", type="number"),
+            Dimension(name="category", sql="{wl}.category", type="string"),
+        ],
+    )
+    facts = Cube(
+        name="wide_facts",
+        table=table,
+        alias="wf",
+        dialect=Dialect.POSTGRES,
+        dimensions=[Dimension(name="lookup_id", sql="{wf}.lookup_id", type="number")],
+        measures=[
+            Measure(name="amount", sql="{wf}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        joins=[Join(to="wide_lookup", on="{wf}.lookup_id = {wl}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE wide_lookup (id BIGINT, category VARCHAR)")
+        connection.execute("INSERT INTO wide_lookup VALUES (1000,'wide')")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(Dialect.POSTGRES, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        plan = compile_federated_query(
+            SemanticQuery(
+                dimensions=["wide_lookup.category"],
+                measures=["wide_facts.amount", "wide_facts.n"],
+            ),
+            {facts.name: facts, lookup.name: lookup},
+            mode=cast(FederationMode, mode),
+        )
+        result = engine.run(plan)
+        assert list(result.rows) == [("wide", 7, 1)]

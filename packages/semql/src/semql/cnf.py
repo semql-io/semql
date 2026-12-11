@@ -6,13 +6,22 @@ CNF shape: top-level AND, every clause an OR of literals. Each
 filters (``eq`` ↔ ``neq``, ``in`` ↔ ``not_in``, ``is_null`` ↔
 ``not_null``).
 
-Pure function: no I/O, no globals, deterministic. ``compile_query``
-invokes :func:`to_cnf` on the plan's ``Predicate`` nodes so every
-downstream consumer (federation, segment routing, pushdown) sees a
-shape where each clause is independently movable.
+Pure function: no I/O, no globals, deterministic. Logical lowering invokes
+:func:`to_cnf` on request predicates. Distribution, de Morgan, double
+negation, flattening and idempotence preserve SQL three-valued truth for
+deterministic, side-effect-free leaves, including UNKNOWN; they do not
+deduplicate result rows or replace UNKNOWN with FALSE.
 
-Algorithm: recursive distribution + de-Morgan + dedup. See
-``tests/test_cnf.py`` for the contract.
+CNF exposes conjuncts; it does NOT authorize moving them. Placement must
+preserve the owning scope, all field dependencies, outer-join null extension
+and the pre/post-aggregation stage. In particular, a right-side WHERE
+predicate is not interchangeable with a LEFT JOIN's ON predicate.
+Distribution/deduplication may change evaluation count/order: arbitrary
+volatile functions, unsafe casts and error-producing raw catalog SQL have
+no evaluation-order or error-equivalence guarantee.
+
+Algorithm: recursive distribution + de-Morgan + structural deduplication.
+See ``tests/test_cnf.py`` and the engine's real-backend conformance tests.
 """
 
 from __future__ import annotations
@@ -192,8 +201,8 @@ def to_cnf(node: _Literal) -> _Literal:
     Returns:
         A CNF ``BoolExpr`` (top-level AND, every clause an OR of
         literals) or a single ``Filter`` if the input collapsed
-        to a single literal. Identity is preserved when the input
-        is already in CNF and idempotent under rebuild.
+        to a single literal. Structural equality (not object identity)
+        is preserved on CNF input; normalisation is idempotent.
 
     >>> from semql.spec import Filter, BoolExpr
     >>> a = Filter(dimension="o.x", op="eq", values=[1])

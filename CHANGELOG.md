@@ -7,6 +7,39 @@ packages version in lockstep. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+
+- Document existing predicate normalization/placement and physical rewrite
+  premises: CNF alone does not permit movement across authorization scopes,
+  outer joins or aggregation stages. Clarify returned-row authorization
+  containment versus backend evaluation-order security barriers.
+
+### Fixed
+
+- Restore catalog base predicates and security context requirements when
+  compiling a host-transformed logical plan.
+- Preserve foreign-only and mixed Boolean request predicates after federated
+  LEFT lookup joins and before final aggregation, including flat filters and
+  NULL tests; retain residual field dependencies in both execution modes.
+  Explicit multi-backend `left_joins` now refuse rather than being ignored.
+- Preserve masked-field predicate truth without exporting protected raw
+  values, project temporal residuals without bucketing, and resolve all
+  merge coordinates after dependency-driven alias collisions.
+- Keep generated residual/raw-row projections above physical-source unions,
+  retaining declared scan columns, per-source mappings, authorization and
+  owning-window pruning in both federation modes.
+- Apply viewer/policy cube and field visibility (including view aliases)
+  before federation's value-validating resolution.
+- Preserve mapped schemas when every physical partition is pruned and render
+  multi-source unions as valid subqueries.
+- Resolve PostgreSQL DB-API physical types through the driver's registry,
+  preserving BIGINT width and empty/all-NULL fragment schemas at merge.
+
+### Added
+
+- Real-backend original-tree/CNF execution coverage with independent bag and
+  membership oracles for duplicates, NULLs, LEFT JOIN placement and viewer scope.
+
 ## [0.14.0] - 2026-10-23
 
 ### Added

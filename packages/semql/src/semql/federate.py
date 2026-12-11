@@ -25,8 +25,8 @@ v1 restrictions, refused with :class:`FederationError`:
   pair, with both sides declared as ``Dimension``\\s on their cubes
   (the federation layer cannot project columns the catalog hasn't
   named).
-- ``q.where`` (the boolean predicate tree) and ``q.compare`` are not
-  supported in cross-source v1.
+- ``q.compare`` and explicit ``q.left_joins`` are not supported across
+  backends. Lookup bridges preserve primary rows via LEFT joins.
 - Aggregations: ``sum`` / ``count`` distribute (sum-of-sums at merge);
   ``avg`` is decomposed into ``(sum, count)`` in the primary fragment
   and recomposed at the merge step. ``count_distinct`` / ``min`` /
@@ -38,6 +38,19 @@ Single-backend queries should call :func:`compile_query` directly.
 :func:`compile_federated_query` will also succeed on single-backend
 queries (returning a degenerate one-fragment plan), but the simpler
 type is preferred whenever federation isn't needed.
+
+Predicate placement contract: CNF is a truth-preserving decomposition, not
+a pushdown license. Only clauses wholly owned by the preserved primary
+partition can filter its fragment. All other request clauses stay after
+merge joins (including foreign-only clauses), before merge aggregation;
+their field dependencies must survive fragment projection/grouping.
+Otherwise a right-side WHERE can silently become ON, retaining unmatched
+host rows or manufacturing NULL matches from filtered-out right rows.
+Authorization stays inside each owning fragment. Distributive refinement
+of the primary grain must retain residual dependencies and recompose the
+supported aggregate states; raw_rows retains the full source bag. Trusted
+catalog key/cardinality premises still apply; no runtime probes or arbitrary
+volatile/unsafe SQL evaluation-order guarantee is implied.
 """
 
 from __future__ import annotations
@@ -46,9 +59,10 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from itertools import chain
+from typing import TYPE_CHECKING, Literal, Protocol, cast, final
 
-from semql._resolve import _ResolvedFields, resolve_query_fields
+from semql._resolve import _ResolvedFields, resolve_field, resolve_query_fields
 from semql.analysis import (
     CatalogContext,
     SemanticAnalysis,
@@ -60,12 +74,14 @@ from semql.cnf import to_cnf as core_to_cnf
 from semql.compile import (
     ColumnMeta,
     CompiledQuery,
+    compile_federated_fragment,
     compile_query,
+    visible_query_catalog,
 )
 from semql.errors import FederationError
 from semql.logical import output_alias, output_column_collisions, to_logical_plan
-from semql.model import Cube, Dialect, Dimension, Join, Measure
-from semql.refs import cube_of, field_of, is_qualified, parse_qualified_ref
+from semql.model import Cube, Dialect, Dimension, Join, Measure, Segment, TimeDimension
+from semql.refs import cube_of, field_of, is_qualified
 from semql.spec import BoolExpr, Filter, SemanticQuery, TimeWindow
 
 FederationMode = Literal["distributive", "raw_rows"]
@@ -105,11 +121,9 @@ class FragmentColumn:
 class BridgeJoin:
     left: FragmentColumn
     right: FragmentColumn
-    # ``left`` preserves all host rows (the foreign side is a pure lookup that
-    # only contributes attributes). ``inner`` *restricts* the host to rows with
-    # a match — required when the foreign side carries a filter, so non-matching
-    # facts are dropped instead of leaking through (Gap C). ``full_outer`` is
-    # reserved for symmetric aggregation.
+    # ``left`` preserves host rows; request WHERE predicates remain post-join
+    # residuals, never a reason to promote a lookup join. ``inner`` and
+    # ``full_outer`` remain representable for explicit physical merge plans.
     join_kind: Literal["left", "inner", "full_outer"] = "left"
 
 
@@ -514,6 +528,7 @@ def _decompose_avg_measure(m: Measure) -> tuple[Measure, Measure]:
     return sum_m, count_m
 
 
+@final
 @dataclass
 class _PartitionPlan:
     """The per-backend sub-query we'll compile into a fragment.
@@ -540,6 +555,11 @@ class _PartitionPlan:
     # fragment output). Keyed by the dim ref ("orders.customer_id")
     # so the merge step can wire them up.
     bridge_columns: dict[str, str]
+    predicate_projections: dict[
+        str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]
+    ] = field(
+        default_factory=dict[str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]]
+    )
 
 
 def _build_partition_sub_query(
@@ -556,14 +576,14 @@ def _build_partition_sub_query(
     - Dimensions this partition owns (from ``q.dimensions``).
     - Time dimension if it resolves to a cube in this partition.
     - Measures (only on the primary partition).
-    - Filters whose dimension belongs to a cube in this partition.
+    - Request predicates are routed after partition construction.
     - Extra "bridge" dimensions for every join key on a bridge that
       touches a cube in this partition — so the merge step can join
       fragments on those columns.
     - Segments whose cube lives in this partition.
 
     The where-tree is routed separately, after all partitions are
-    built (``_route_where_distributive``), because a cross-partition
+    built (``_route_predicates``), because a cross-partition
     clause has to force-project columns across several fragments at
     once.  Refuses queries with measures on non-primary partitions.
     """
@@ -639,13 +659,6 @@ def _build_partition_sub_query(
                 td_col = td_name
             dim_columns[q.time_dimension.dimension] = td_col
 
-    # Filters whose dimension lives on this partition.
-    sub_filters: list[Filter] = []
-    for f in q.filters:
-        owner = _resolve_field_to_cube(f.dimension, catalog)
-        if owner.name in partition_names:
-            sub_filters.append(f)
-
     # Segments route to the partition owning the segment's cube. A
     # segment's SQL references a single cube's alias, so it always
     # belongs to exactly one partition — the compiler applies it
@@ -683,10 +696,9 @@ def _build_partition_sub_query(
         measures=sub_measures,
         dimensions=sub_dimensions,
         time_dimension=sub_time_dim,
-        filters=sub_filters,
         segments=sub_segments,
         # ``where`` is routed after partition construction
-        # (``_route_where_distributive``); HAVING stays a merge-only
+        # (``_route_predicates``); HAVING stays a merge-only
         # concern (``MergeSpec.having``) — fragments never see it in
         # multi-backend plans.
         order=[],
@@ -740,7 +752,6 @@ def _build_merge_joins(
     partitions: Sequence[_MergePartition],
     bridges: list[_Bridge],
     primary_idx: int,
-    restricting_cubes: frozenset[str] = frozenset(),
 ) -> list[BridgeJoin]:
     """Resolve the bridge graph into an ordered list of merge joins.
 
@@ -749,10 +760,8 @@ def _build_merge_joins(
     is added — the renderer joins them in this order. Raises if the
     partitions don't form a connected graph.
 
-    A bridge onto a partition that owns a cube in ``restricting_cubes`` is an
-    ``inner`` join: that partition's fragment carries a filter, so it holds only
-    matching keys and the host must be restricted to them (Gap C). Otherwise the
-    join is ``left`` — a pure attribute lookup that preserves host rows.
+    Request filters never change join kind. In particular IS NULL must see
+    genuine unmatched rows, not rows made unmatched by filtering the lookup.
     """
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     bridge_joins: list[BridgeJoin] = []
@@ -778,12 +787,12 @@ def _build_merge_joins(
                 n_cube, n_dim = b.left_cube.name, b.left_dim
             host_col = partitions[host_idx].bridge_columns[f"{h_cube}.{h_dim}"]
             new_col = partitions[new_idx].bridge_columns[f"{n_cube}.{n_dim}"]
-            new_is_restricting = any(c.name in restricting_cubes for c in partitions[new_idx].cubes)
+            # Filtering is a merge-WHERE concern, after null extension.
             bridge_joins.append(
                 BridgeJoin(
                     left=FragmentColumn(host_idx, host_col),
                     right=FragmentColumn(new_idx, new_col),
-                    join_kind="inner" if new_is_restricting else "left",
+                    join_kind="left",
                 )
             )
             joined.add(new_idx)
@@ -878,13 +887,8 @@ def _build_merge_spec(
             )
         )
 
-    # A foreign partition that carries a flat (pure-AND) filter on one of its
-    # cubes must INNER-JOIN at the merge so non-matching host rows are dropped
-    # (Gap C). Scoped to ``q.filters`` only — ``q.where`` may carry OR/NOT whose
-    # cross-partition rows are handled by the merge WHERE, not a join promotion.
-    restricting_cubes = frozenset(f.dimension.split(".", 1)[0] for f in q.filters)
-    bridge_joins = _build_merge_joins(partitions, bridges, primary_idx, restricting_cubes)
-    resolved_cross = _resolve_cross_clauses(cross_partition_clauses or [], cube_to_idx)
+    bridge_joins = _build_merge_joins(partitions, bridges, primary_idx)
+    resolved_cross = _resolve_cross_clauses(cross_partition_clauses or [], cube_to_idx, partitions)
     key_requirements: list[MergeKeyRequirement] = []
     for bridge in bridges:
         unique_sides: list[tuple[Cube, str]] = []
@@ -987,24 +991,21 @@ def _build_distributive_spec(
 def _resolve_cross_clauses(
     clauses: _Cnf,
     cube_to_idx: dict[str, int],
+    partitions: Sequence[_MergePartition],
 ) -> tuple[_ResolvedCrossClause, ...]:
     """Resolve a cross-partition CNF clause list to fragment coordinates.
 
-    Each ``Filter.dimension`` (``cube.dim``) becomes
-    ``(negated, fragment_index, column_name, op, values)``. The column
-    name is the unqualified dimension — the where-router force-projects
-    such a dimension under that bare name (see ``_route_where_clauses``),
-    so the merge can reference ``f{idx}.{column_name}`` directly. Hashable
-    so :class:`MergeSpec` stays frozen, and self-describing so a renderer
-    needs neither the catalog nor the cube→index map.
+    Resolve against final collision-aware fragment aliases, never bare field
+    names guessed before residual dependencies changed the projection.
     """
     out: list[_ResolvedCrossClause] = []
     for clause in clauses:
         resolved: list[_ResolvedCrossLiteral] = []
         for neg, f in clause:
-            parsed = parse_qualified_ref(f.dimension)
-            cube_name, dim_name = parsed.cube, parsed.field
-            resolved.append((neg, cube_to_idx[cube_name], dim_name, f.op, tuple(f.values)))
+            cube_name = cube_of(f.dimension)
+            idx = cube_to_idx[cube_name]
+            col = partitions[idx].dim_columns[f.dimension]
+            resolved.append((neg, idx, col, f.op, tuple(f.values)))
         out.append(tuple(resolved))
     return tuple(out)
 
@@ -1023,6 +1024,7 @@ def _raw_measure_col(measure_name: str) -> str:
     return _RAW_MEASURE_PREFIX + measure_name
 
 
+@final
 @dataclass
 class _RawRowPartitionPlan:
     """Per-backend sub-query for raw-row federation."""
@@ -1037,6 +1039,11 @@ class _RawRowPartitionPlan:
     time_col: str | None = None
     time_grain: str | None = None
     time_dim_ref: str | None = None
+    predicate_projections: dict[
+        str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]
+    ] = field(
+        default_factory=dict[str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1112,31 +1119,24 @@ def _clauses_to_boolexpr(clauses: _Cnf) -> BoolExpr | Filter:
     return BoolExpr(op="and", children=branches)
 
 
+def _query_predicate(q: SemanticQuery) -> BoolExpr | Filter | None:
+    """Combine both request predicate surfaces before placement."""
+    terms: list[BoolExpr | Filter] = list(q.filters)
+    if q.where is not None:
+        terms.append(q.where)
+    if not terms:
+        return None
+    return terms[0] if len(terms) == 1 else BoolExpr(op="and", children=terms)
+
+
 def _route_where_clauses(
     where: BoolExpr | Filter,
     cube_to_idx: dict[str, int],
-    dim_columns_per_partition: list[dict[str, str]],
-) -> tuple[dict[int, _Cnf], _Cnf, dict[int, list[str]]]:
-    """Split a where-tree into per-partition CNF clauses + a cross-
-    partition residual.
-
-    A clause whose literals all resolve to one partition is applied
-    inside that fragment (``per_partition``); a clause spanning
-    partitions becomes a residual the merge step applies post-join
-    (``cross``), and every dimension such a clause references that the
-    fragment doesn't already project is force-projected
-    (``extra_dims``) so the merge SELECT can see it.
-
-    Pure computation shared by the distributive and raw_rows routing —
-    neither plan dataclass leaks in, only the per-partition
-    ``dim_columns`` maps and the cube→partition index.
-    """
-    cnf = _to_cnf(where)
+) -> tuple[dict[int, _Cnf], _Cnf]:
+    """Only primary-only clauses can precede the merge's LEFT joins."""
     per_partition: dict[int, _Cnf] = {}
     cross: _Cnf = []
-    extra_dims: dict[int, list[str]] = {}
-
-    for clause in cnf:
+    for clause in _to_cnf(where):
         idxs: set[int] = set()
         for _negated, lit in clause:
             owner_idx = _partition_for_dim(lit.dimension, cube_to_idx)
@@ -1146,127 +1146,197 @@ def _route_where_clauses(
                     reason="where_references_untouched_cube",
                 )
             idxs.add(owner_idx)
-        if len(idxs) == 1:
-            (idx,) = tuple(idxs)
-            per_partition.setdefault(idx, []).append(clause)
+        if idxs == {0}:
+            per_partition.setdefault(0, []).append(clause)
         else:
             cross.append(clause)
-            for _negated, lit in clause:
-                idx = cube_to_idx[cube_of(lit.dimension)]
-                already = dim_columns_per_partition[idx]
-                pending = extra_dims.setdefault(idx, [])
-                if lit.dimension not in already and lit.dimension not in pending:
-                    pending.append(lit.dimension)
-    return per_partition, cross, extra_dims
+    return per_partition, cross
 
 
-def _route_where_tree(
+def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
     where: BoolExpr | Filter,
-    partitions: list[_RawRowPartitionPlan],
-) -> tuple[list[_RawRowPartitionPlan], _Cnf]:
-    cube_to_idx: dict[str, int] = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
-    per_partition, cross, extra_dims = _route_where_clauses(
-        where, cube_to_idx, [p.dim_columns for p in partitions]
-    )
+    partitions: list[Partition],
+    viewer: AuthContext | None,
+) -> tuple[list[Partition], _Cnf]:
+    """Retain post-join truth without exporting masked source values.
 
-    out: list[_RawRowPartitionPlan] = []
-    for idx, p in enumerate(partitions):
-        clauses_for_p = per_partition.get(idx)
-        dims_for_p = extra_dims.get(idx, [])
-        if not clauses_for_p and not dims_for_p:
-            out.append(p)
-            continue
-        sub_q = p.sub_query
-        sub_q_updates: dict[str, object] = {}
-        if clauses_for_p:
-            new_where: BoolExpr | Filter = _clauses_to_boolexpr(clauses_for_p)
-            if sub_q.where is not None:
-                new_where = BoolExpr(op="and", children=[sub_q.where, new_where])
-            if isinstance(new_where, Filter):
-                sub_q_updates["filters"] = [*sub_q.filters, new_where]
-            else:
-                sub_q_updates["where"] = new_where
-        new_dim_columns = dict(p.dim_columns)
-        if dims_for_p:
-            existing_dims = list(sub_q.dimensions)
-            to_add = [d for d in dims_for_p if d not in existing_dims]
-            sub_q_updates["dimensions"] = existing_dims + to_add
-            for d in to_add:
-                new_dim_columns[d] = field_of(d)
-        new_sub_q = sub_q.model_copy(update=sub_q_updates)
-        out.append(
-            _RawRowPartitionPlan(
-                dialect=p.dialect,
-                cubes=p.cubes,
-                sub_query=new_sub_q,
-                raw_measure_columns=p.raw_measure_columns,
-                ratio_measure_columns=p.ratio_measure_columns,
-                dim_columns=new_dim_columns,
-                bridge_columns=p.bridge_columns,
-                time_col=p.time_col,
-                time_grain=p.time_grain,
-                time_dim_ref=p.time_dim_ref,
-            )
-        )
-    return out, cross
-
-
-def _route_where_distributive(
-    where: BoolExpr | Filter,
-    partitions: list[_PartitionPlan],
-) -> tuple[list[_PartitionPlan], _Cnf]:
-    """Distributive analogue of :func:`_route_where_tree`.
-
-    Single-partition clauses AND into the owning fragment's ``where``;
-    a cross-partition clause stays as a residual the merge applies
-    post-join.  Dimensions a cross clause references but the fragment
-    doesn't already project are added to the fragment's GROUP BY (and
-    its ``dim_columns`` map) so the merge SELECT can reference them —
-    correct for the distributive sum/count aggs, since grouping by an
-    extra key and re-summing at merge is exact.
+    Ordinary dimensions retain their source values. Time dependencies use
+    typed, unbucketed synthetic dimensions. Masked fields project only the
+    underlying leaf's three-valued truth, bound by the fragment compiler.
+    NULL tests need an explicit absent-row truth: a missing projected
+    IS NULL is TRUE, while a missing projected IS NOT NULL is FALSE.
+    Both modes refine their fragment grain before final merge aggregation.
     """
-    cube_to_idx: dict[str, int] = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
-    per_partition, cross, extra_dims = _route_where_clauses(
-        where, cube_to_idx, [p.dim_columns for p in partitions]
-    )
-
-    out: list[_PartitionPlan] = []
+    p: Partition
+    cube: Cube
+    cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
+    per_partition, cross = _route_where_clauses(where, cube_to_idx)
+    leaves: dict[int, dict[str, Filter]] = {}
+    for clause in cross:
+        for _negated, filt in clause:
+            leaves.setdefault(cube_to_idx[cube_of(filt.dimension)], {})[filt.model_dump_json()] = (
+                filt
+            )
+    replacements: dict[str, BoolExpr | Filter] = {}
+    out: list[Partition] = []
     for idx, p in enumerate(partitions):
-        clauses_for_p = per_partition.get(idx)
-        dims_for_p = extra_dims.get(idx, [])
-        if not clauses_for_p and not dims_for_p:
-            out.append(p)
-            continue
-        sub_q = p.sub_query
-        sub_q_updates: dict[str, object] = {}
-        if clauses_for_p:
-            new_where: BoolExpr | Filter = _clauses_to_boolexpr(clauses_for_p)
-            if sub_q.where is not None:
-                new_where = BoolExpr(op="and", children=[sub_q.where, new_where])
-            if isinstance(new_where, Filter):
-                sub_q_updates["filters"] = [*sub_q.filters, new_where]
+        cubes = list(p.cubes)
+        cube_indices = {cube.name: i for i, cube in enumerate(cubes)}
+        source_catalog = {cube.name: cube for cube in p.cubes}
+        names = {
+            fld.name
+            for cube in cubes
+            for fld in chain(cube.dimensions, cube.time_dimensions, cube.measures, cube.segments)
+        }
+        dimensions = list(p.sub_query.dimensions)
+        dim_columns = dict(p.dim_columns)
+        projections = dict(p.predicate_projections)
+        temporal_refs: dict[str, str] = {}
+        for key, filt in leaves.get(idx, {}).items():
+            cube_idx = cube_indices[cube_of(filt.dimension)]
+            cube = cubes[cube_idx]
+            _owner, fld = resolve_field(filt.dimension, source_catalog)
+            masked = (
+                viewer is not None
+                and isinstance(fld, (Dimension, Measure))
+                and any(role in viewer.roles for role in fld.mask_roles)
+            )
+            if isinstance(fld, TimeDimension) and filt.dimension in temporal_refs:
+                replacements[key] = filt.model_copy(
+                    update={"dimension": temporal_refs[filt.dimension]}
+                )
+                continue
+            if masked or not isinstance(fld, Dimension):
+                name = f"__where_{len(names)}"
+                while name in names:
+                    name += "_"
+                names.add(name)
+                temporal = isinstance(fld, TimeDimension)
+                synthetic = Dimension(
+                    name=name,
+                    sql=fld.sql,
+                    type=fld.type if isinstance(fld, TimeDimension) else "bool",
+                    required_roles=fld.required_roles,
+                )
+                ref = f"{cube.name}.{name}"
+                cubes[cube_idx] = cube.model_copy(
+                    update={"dimensions": [*cube.dimensions, synthetic]}
+                )
+                if temporal:
+                    temporal_refs[filt.dimension] = ref
+                    replacements[key] = filt.model_copy(update={"dimension": ref})
+                else:
+                    projections[ref] = (filt, fld)
+                    truth = Filter(dimension=ref, op="eq", values=[True])
+                    if filt.op == "is_null":
+                        replacements[key] = BoolExpr(
+                            op="or",
+                            children=[truth, Filter(dimension=ref, op="is_null")],
+                        )
+                    elif filt.op == "not_null":
+                        replacements[key] = BoolExpr(
+                            op="and",
+                            children=[truth, Filter(dimension=ref, op="not_null")],
+                        )
+                    else:
+                        replacements[key] = truth
             else:
-                sub_q_updates["where"] = new_where
-        new_dim_columns = dict(p.dim_columns)
-        if dims_for_p:
-            existing_dims = list(sub_q.dimensions)
-            to_add = [d for d in dims_for_p if d not in existing_dims]
-            sub_q_updates["dimensions"] = existing_dims + to_add
-            for d in to_add:
-                new_dim_columns[d] = field_of(d)
-        new_sub_q = sub_q.model_copy(update=sub_q_updates)
+                ref = filt.dimension
+            if ref not in dimensions:
+                dimensions.append(ref)
+            dim_columns[ref] = field_of(ref)
+        updates: dict[str, object] = {"dimensions": dimensions}
+        clauses = per_partition.get(idx)
+        if clauses:
+            local = _clauses_to_boolexpr(clauses)
+            if p.sub_query.where is not None:
+                local = BoolExpr(op="and", children=[p.sub_query.where, local])
+            if isinstance(local, Filter):
+                updates["filters"] = [*p.sub_query.filters, local]
+            else:
+                updates["where"] = local
         out.append(
-            _PartitionPlan(
-                dialect=p.dialect,
-                cubes=p.cubes,
-                sub_query=new_sub_q,
-                measure_columns=p.measure_columns,
-                avg_columns=p.avg_columns,
-                dim_columns=new_dim_columns,
-                bridge_columns=p.bridge_columns,
+            dc_replace(
+                p,
+                cubes=cubes,
+                sub_query=p.sub_query.model_copy(update=updates),
+                dim_columns=dim_columns,
+                predicate_projections=projections,
             )
         )
-    return out, cross
+    if not replacements:
+        return out, cross
+    branches: list[BoolExpr | Filter] = []
+    for clause in cross:
+        literals: list[BoolExpr | Filter] = []
+        for negated, filt in clause:
+            expr = replacements.get(filt.model_dump_json(), filt)
+            literals.append(BoolExpr(op="not", children=[expr]) if negated else expr)
+        branches.append(literals[0] if len(literals) == 1 else BoolExpr(op="or", children=literals))
+    combined = branches[0] if len(branches) == 1 else BoolExpr(op="and", children=branches)
+    return out, _to_cnf(combined)
+
+
+def _finalize_partition_columns[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
+    partitions: list[Partition], fragments: list[CompiledQuery]
+) -> list[Partition]:
+    """Resolve every coordinate from emitted columns, after all dependencies exist."""
+    out: list[Partition] = []
+    for p, fragment in zip(partitions, fragments, strict=True):
+        n_dims = len(p.sub_query.dimensions)
+        aliases = dict(zip(p.sub_query.dimensions, fragment.columns[:n_dims], strict=True))
+        dim_columns = {**p.dim_columns, **aliases}
+        n_time = len(fragment.columns) - n_dims - len(p.sub_query.measures)
+        if p.sub_query.time_dimension is not None and n_time:
+            dim_columns[p.sub_query.time_dimension.dimension] = fragment.columns[n_dims]
+        bridge_columns = {ref: aliases[ref] for ref in p.bridge_columns}
+        if isinstance(p, _PartitionPlan):
+            offset = n_dims + n_time
+            measure_aliases = dict(
+                zip(p.sub_query.measures, fragment.columns[offset:], strict=True)
+            )
+            out.append(
+                dc_replace(
+                    p,
+                    dim_columns=dim_columns,
+                    bridge_columns=bridge_columns,
+                    measure_columns={ref: measure_aliases[ref] for ref in p.measure_columns},
+                    avg_columns={
+                        ref: (
+                            measure_aliases[f"{cube_of(ref)}.{sum_col}"],
+                            measure_aliases[f"{cube_of(ref)}.{count_col}"],
+                        )
+                        for ref, (sum_col, count_col) in p.avg_columns.items()
+                    },
+                )
+            )
+        else:
+            out.append(
+                dc_replace(
+                    p,
+                    dim_columns=dim_columns,
+                    bridge_columns=bridge_columns,
+                    raw_measure_columns={
+                        ref: (aliases[f"{cube_of(ref)}.{col}"] if col else "", agg)
+                        for ref, (col, agg) in p.raw_measure_columns.items()
+                    },
+                    ratio_measure_columns={
+                        ref: (
+                            aliases[f"{cube_of(ref)}.{num}"] if num else "",
+                            num_agg,
+                            aliases[f"{cube_of(ref)}.{den}"] if den else "",
+                            den_agg,
+                        )
+                        for ref, (num, num_agg, den, den_agg) in p.ratio_measure_columns.items()
+                    },
+                    time_col=(
+                        aliases[f"{cube_of(p.time_dim_ref)}.{p.time_col}"]
+                        if p.time_col is not None and p.time_dim_ref is not None
+                        else p.time_col
+                    ),
+                )
+            )
+    return out
 
 
 _RAW_TIME_PREFIX = "__rt_"
@@ -1376,9 +1446,7 @@ def _build_partition_sub_query_raw_rows(
                     update={"dimensions": [*cube.dimensions, *extra]}
                 )
 
-    sub_filters: list[Filter] = [
-        f for f in q.filters if _resolve_field_to_cube(f.dimension, catalog).name in partition_names
-    ] + extra_filters
+    sub_filters = extra_filters
     sub_segments = [s for s in q.segments if cube_of(s) in partition_names]
     bridge_columns: dict[str, str] = {}
     for b in bridges:
@@ -1592,13 +1660,16 @@ def _compile_raw_rows(
         for b in backend_order
     ]
     cross_partition_clauses: _Cnf = []
-    if q.where is not None:
-        partitions, cross_partition_clauses = _route_where_tree(q.where, partitions)
+    predicate = _query_predicate(q)
+    if predicate is not None:
+        partitions, cross_partition_clauses = _route_predicates(predicate, partitions, viewer)
 
+    required_filter_refs = frozenset(f.dimension for f in q.filters)
     fragments = [
-        compile_query(
+        compile_federated_fragment(
             p.sub_query,
             _scoped_catalog(p.cubes),
+            p.predicate_projections,
             context=context,
             group_by_alias=group_by_alias,
             having_alias=having_alias,
@@ -1608,9 +1679,13 @@ def _compile_raw_rows(
             scope_fns=scope_fns,
             _allow_unbounded_ungrouped=True,
             catalog_context=catalog_context,
+            required_filter_refs=required_filter_refs,
+            source_catalog=catalog,
+            source_time_window=q.time_dimension,
         )
         for p in partitions
     ]
+    partitions = _finalize_partition_columns(partitions, fragments)
 
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
@@ -2170,6 +2245,7 @@ def compile_federated_query(
             "Federated compare-mode is not supported in v1.",
             reason="compare_in_federated",
         )
+    catalog = visible_query_catalog(q, catalog, viewer, policy, views)
     resolved = resolve_query_fields(q, catalog, views or {})
     touched = list(resolved.touched)
     if not touched:
@@ -2184,6 +2260,11 @@ def compile_federated_query(
         raise FederationError(
             "Inline-derived measures are not supported across multiple backends.",
             reason="inline_derived_multibackend",
+        )
+    if len(backends_seen) > 1 and q.left_joins:
+        raise FederationError(
+            "Explicit left_joins are not supported across multiple backends.",
+            reason="left_joins_in_federation",
         )
     if len(backends_seen) > 1:
         _validate_federated_aliases(q, resolved)
@@ -2500,15 +2581,18 @@ def compile_federated_query(
         _build_partition_sub_query(q, catalog, list(grouped[b]), primary_partition, bridges)
         for b in backend_order
     ]
-    # Route the where-tree: per-partition clauses fold into each
-    # fragment, the cross-partition residual rides into the merge SQL.
+    # Both flat filters and Boolean trees obey the same placement rules.
+    # Partition 0 is the preserved primary (backend_order above).
     cross_partition_clauses: _Cnf = []
-    if q.where is not None:
-        partitions, cross_partition_clauses = _route_where_distributive(q.where, partitions)
+    predicate = _query_predicate(q)
+    if predicate is not None:
+        partitions, cross_partition_clauses = _route_predicates(predicate, partitions, viewer)
+    required_filter_refs = frozenset(f.dimension for f in q.filters)
     fragments = [
-        compile_query(
+        compile_federated_fragment(
             p.sub_query,
             _scoped_catalog(p.cubes),
+            p.predicate_projections,
             context=context,
             group_by_alias=group_by_alias,
             having_alias=having_alias,
@@ -2517,9 +2601,13 @@ def compile_federated_query(
             policy=policy,
             scope_fns=scope_fns,
             catalog_context=catalog_context,
+            required_filter_refs=required_filter_refs,
+            source_catalog=catalog,
+            source_time_window=q.time_dimension,
         )
         for p in partitions
     ]
+    partitions = _finalize_partition_columns(partitions, fragments)
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
     if q.time_dimension:

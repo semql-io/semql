@@ -22,6 +22,14 @@ Two functions:
   union as a whole, the same way they apply to a single physical
   source.
 
+Rewrite premises: declared time ranges describe the physical rows, and
+column mappings preserve their logical types/meaning. These are programmer
+premises, not compiler I/O checks. Pruning must retain every intersecting
+half-open range; the final row-level time predicate still applies.
+``UNION ALL`` preserves source multiplicity, including overlap duplicates;
+it never establishes unique entity identity or deduplicates overlapping
+sources. Authorization applies to the combined source, not just one arm.
+
 The integration point in ``compile_query`` calls
 :func:`select_physical_sources` and stashes the matches on the
 ``_CompileEnv``; ``_from_clause_stage`` then dispatches the dialect's
@@ -181,8 +189,8 @@ def emit_physical_sources(
     Emits ``(<union>) AS <cube.alias>`` — a single aliased subquery
     the outer query treats as the cube's row source. The
     auth / tenancy / scope wrappers in ``wrap_for_tenancy`` apply
-    to this subquery as a whole, preserving the
-    bypass-proof-by-isolation contract.
+    to this subquery as a whole, preserving returned-row containment
+    against outer OR (not backend evaluation-order isolation).
 
     A single matched source is emitted as a single subquery, not
     a one-armed ``UNION ALL`` — the outer query sees a
@@ -197,14 +205,10 @@ def emit_physical_sources(
             f"cube {cube.name!r}; this is a bug in the compile path."
         )
 
-    if len(matched) == 1:
-        sel = _per_source_subquery(cube, matched[0])
-    else:
-        parts: list[exp.Query] = [_per_source_subquery(cube, src) for src in matched]
-        union: exp.Query = parts[0]
-        for p in parts[1:]:
-            union = exp.Union(this=union, expression=p, distinct=False)
-        sel = exp.Select().from_(union).select(exp.Star())
+    sources = iter(matched)
+    sel: exp.Query = _per_source_subquery(cube, next(sources))
+    for source in sources:
+        sel = exp.Union(this=sel, expression=_per_source_subquery(cube, source), distinct=False)
 
     return exp.Subquery(
         this=sel,
