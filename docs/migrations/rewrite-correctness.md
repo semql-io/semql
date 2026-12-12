@@ -154,6 +154,13 @@ empty inputs, without fetching protected inputs solely to produce a mask.
 Ranking, ordering and limits apply after regrouping. This does not add
 non-additive symmetric aggregation or change existing AVG fallback behavior.
 
+Symmetric bridge dimensions accept their declared input synonyms, including an
+already-selected bridge key. Fragment coordinates remain canonical while public
+output aliases, ordering, metadata and analysis retain the requested labels.
+Existing masking populations are unchanged: native symmetric queries group raw
+bridge values before masking displayed labels; federation may group already
+masked bridge outputs. These are not asserted as equivalent result grains.
+
 ## Predicate and authorization contracts
 
 Viewer-bound diagnostics use visible submitted names, including view-local

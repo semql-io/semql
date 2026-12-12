@@ -12,7 +12,7 @@ import json
 from typing import Literal
 
 import pytest
-from semql.compile import compile_query
+from semql.compile import CompileError, compile_query
 from semql.errors import FederationError
 from semql.federate import (
     FederatedPlan,
@@ -1181,8 +1181,15 @@ def _employees_bridge(dialect: Dialect = Dialect.POSTGRES) -> Cube:
         alias="e",
         primary_key="id",
         dimensions=[
-            Dimension(name="id", sql="{e}.id", type="number"),
+            Dimension(name="id", sql="{e}.id", type="number", aliases=["badge"]),
             Dimension(name="name", sql="{e}.name", type="string"),
+            Dimension(
+                name="region",
+                sql="{e}.region",
+                type="string",
+                aliases=["territory"],
+                display_name="Territory",
+            ),
         ],
     )
 
@@ -1193,8 +1200,9 @@ def _symmetric_catalog() -> dict[str, Cube]:
 
 @pytest.mark.parametrize("owner", ["activity", "worklog", "employees"])
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("selected_key", [False, True])
 def test_symmetric_fragments_refuse_masked_keys_even_on_shared_backend(
-    owner: str, mode: Literal["distributive", "raw_rows"]
+    owner: str, mode: Literal["distributive", "raw_rows"], selected_key: bool
 ) -> None:
     catalog = _symmetric_catalog()
     cube = catalog[owner]
@@ -1214,7 +1222,8 @@ def test_symmetric_fragments_refuse_masked_keys_even_on_shared_backend(
     with pytest.raises(FederationError) as error:
         compile_federated_query(
             SemanticQuery(
-                measures=["activity.active_secs", "worklog.hours"], dimensions=["employees.name"]
+                measures=["activity.active_secs", "worklog.hours"],
+                dimensions=["employees.badge"] if selected_key else ["employees.name"],
             ),
             catalog,
             viewer=AuthContext(viewer_id="reader", roles=["reader"]),
@@ -1284,6 +1293,89 @@ def test_cross_backend_symmetric_compiles_to_bridge_plus_facts() -> None:
     assert [d.output_name for d in spec.dimensions] == ["name"]
     assert spec.dimensions[0].sources == [plan.merge_spec.dimensions[0].sources[0]]
     assert plan.columns == ["name", "active_secs", "hours"]
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("synonyms", [False, True])
+@pytest.mark.parametrize("alias_style", ["default", "plain", "qualified"])
+def test_symmetric_bridge_coordinates_are_canonical_but_outputs_are_selected(
+    mode: Literal["distributive", "raw_rows"], synonyms: bool, alias_style: str
+) -> None:
+    dimensions = (
+        ["employees.territory", "employees.badge"]
+        if synonyms
+        else ["employees.region", "employees.id"]
+    )
+    names = (
+        ["region", "id", "active_secs", "hours"]
+        if alias_style == "default"
+        else ["area", "employee", "active_secs", "hours"]
+        if alias_style == "plain"
+        else ["worklog.hours", "employees.region", "active_secs", "hours"]
+    )
+    aliases = dict(zip(names[:2], dimensions, strict=True)) if alias_style != "default" else {}
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=dimensions,
+            measures=["activity.active_secs", "worklog.hours"],
+            aliases=aliases,
+            having=[Filter(dimension="hours", op="gte", values=[1])],
+            order=[(names[0] if aliases else "employees.territory", "desc")],
+        ),
+        _symmetric_catalog(),
+        mode=mode,
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    assert restored.columns == names
+    assert restored.fragments[0].columns == ["region", "id"]
+    assert [meta.name for meta in restored.fragments[0].column_meta] == ["region", "id"]
+    assert [
+        (dimension.output_name, [(s.fragment_index, s.column_name) for s in dimension.sources])
+        for dimension in restored.merge_spec.dimensions
+    ] == [(names[0], [(0, "region")]), (names[1], [(0, "id")])]
+    assert all(bridge.left.column_name == "id" for bridge in restored.merge_spec.bridges)
+    assert restored.merge_spec.merge_key_requirements == (
+        MergeKeyRequirement(fragment_index=0, columns=("id",)),
+    )
+    assert [meta.name for meta in restored.column_meta] == names
+    assert restored.column_meta[0].display_name == "Territory"
+    assert [output.sql_alias for output in restored.analysis.outputs] == names
+    nodes = {node.node_id: node for node in restored.analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in restored.analysis.outputs] == [
+        "employees.region",
+        "employees.id",
+        "activity.active_secs",
+        "worklog.hours",
+    ]
+    assert restored.merge_spec.order_by == [(names[0], "desc")]
+    assert restored.merge_spec.having[0].dimension == "hours"
+    assert restored.analysis.result is not None
+    ((ordered_id, direction),) = restored.analysis.result.order
+    assert (nodes[ordered_id].catalog_ref, direction) == ("employees.region", "desc")
+    derivations = {
+        node_id: derivation
+        for derivation in restored.analysis.derivations
+        if derivation.recipe == "federated_projection"
+        for node_id in derivation.logical_node_ids
+    }
+    assert [
+        derivations[output.node_id].physical_refs for output in restored.analysis.outputs[:2]
+    ] == [("fragment:0.region",), ("fragment:0.id",)]
+
+
+@pytest.mark.parametrize("owner", ["employees", "activity", "worklog"])
+def test_symmetric_bridge_synonyms_do_not_bypass_required_scope(owner: str) -> None:
+    catalog = _symmetric_catalog()
+    catalog[owner] = catalog[owner].model_copy(update={"scope": "required_scope"})
+    with pytest.raises(CompileError, match="requires registered ScopeFn"):
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["employees.territory", "employees.badge"],
+                measures=["activity.active_secs", "worklog.hours"],
+            ),
+            catalog,
+            viewer=AuthContext(viewer_id="reader"),
+        )
 
 
 def test_cross_backend_symmetric_requires_a_bridge_dimension() -> None:

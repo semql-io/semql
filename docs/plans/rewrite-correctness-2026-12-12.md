@@ -623,3 +623,24 @@ passed for seven affected files, and Python API comparison found no breaks.
 Direct Large source review cleared the visibility/discovery closure and its
 direct callers. Symmetric bridge-coordinate and native ClickHouse normalized
 time-binding findings still require closure before integrated publication.
+
+### Post-closure symmetric bridge coordinates
+
+Resolve requested bridge dimensions to canonical declarations before fragment
+metadata lookup and automatic key inclusion. Accepted synonyms no longer cause
+StopIteration or duplicate an already-selected bridge key. Output aliases and
+order remain separate from source coordinates; masks, authorization, analysis
+lineage and discovery-only namespace delegation retain their contracts.
+
+Independent full-bag SUM/COUNT fixtures cover unequal fact multiplicities,
+one-sided and NULL populations, scopes, selected-key synonyms and qualified
+output labels. Native masked-grain expectations group raw coordinates before
+masking; federated expectations retain their existing masked-output grouping.
+Neither full-bag oracle is weakened to require the two contracts to coincide.
+
+Final checks passed 1,089 compiler/engine-caller tests and 48 native cases,
+with 24 inapplicable native matrix cells skipped. Ruff, mypy and Pyright passed
+for four affected files; Python API comparison found no breaks. Scoped Large
+source review cleared the coordinate repair and both regression-oracle
+corrections. Native ClickHouse normalized time binding remains the final known
+integration failure before final verification/publication.

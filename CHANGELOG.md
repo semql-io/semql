@@ -126,6 +126,8 @@ packages version in lockstep. Format loosely follows
 - Match comparison groups before masking their public dimension values, avoiding
   cross-products between groups with identical displayed masks. Keep HAVING
   bindings aligned with emitted metrics and semantic analysis.
+- Resolve symmetric bridge-field synonyms to canonical fragment coordinates
+  while retaining requested output aliases; reuse an already-selected bridge key.
 - Regroup native symmetric SUM/COUNT states at the requested bridge grain,
   including one global result without dimensions. Preserve absent-fact NULLs,
   apply final masks after grouping and rank/limit the regrouped results.

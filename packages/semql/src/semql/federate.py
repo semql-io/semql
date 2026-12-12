@@ -2351,7 +2351,11 @@ def _compile_cross_backend_symmetric(
     # Fragment 0 (primary): the bridge, projecting requested dims + the
     # conformed key (needed for the join, not necessarily output).
     bridge_key_ref = f"{sym.bridge.name}.{sym.bridge_key_dim}"
-    bridge_dims = list(q.dimensions)
+    # Fragment coordinates belong to declarations, not input synonyms or
+    # outer output aliases. Canonicalize before deciding whether the key
+    # needs a hidden projection, so a selected key synonym is reused.
+    bridge_columns = [(ref, resolve_field(ref, catalog)[1].name) for ref in q.dimensions]
+    bridge_dims = [f"{sym.bridge.name}.{name}" for _, name in bridge_columns]
     if bridge_key_ref not in bridge_dims:
         bridge_dims.append(bridge_key_ref)
     bridge_filters = [f for f in q.filters if cube_of(f.dimension) == sym.bridge.name]
@@ -2402,9 +2406,8 @@ def _compile_cross_backend_symmetric(
             )
 
     dimension_outputs: list[DimensionOutput] = []
-    for ref in q.dimensions:
+    for ref, source_name in bridge_columns:
         alias = _output_name(q, ref)
-        source_name = field_of(ref)
         meta = _output_meta(
             next(m for m in bridge_frag.column_meta if m.name == source_name), alias
         )

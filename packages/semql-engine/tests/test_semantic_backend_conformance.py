@@ -1804,6 +1804,292 @@ def test_symmetric_having_and_order_resolve_collisions_without_rewriting_analysi
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("selected_key", [False, True])
+@pytest.mark.parametrize("alias_style", ["default", "plain", "qualified"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_native_symmetric_bridge_synonyms_keep_coordinates_and_authorized_bags(
+    backend: _Backend, mode: str, selected_key: bool, alias_style: str, masked: bool
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("native fact plus DuckDB bridge requires distinct backends")
+    table = backend.prefix + "symmetric_coordinates_" + uuid.uuid4().hex
+    backend.setup(
+        f"CREATE TABLE {table} (region String, hours Nullable(Float64)) ENGINE=Memory"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else f"CREATE TABLE {table} (region VARCHAR, hours DOUBLE PRECISION)"
+    )
+    try:
+        backend.setup(f"INSERT INTO {table} VALUES ('A',2),('A',6),('C',NULL),('Hidden',99)")
+        with duckdb.connect(":memory:") as local:
+            local.execute("CREATE TABLE bridge_coordinates (id VARCHAR, label VARCHAR)")
+            local.execute(
+                "INSERT INTO bridge_coordinates VALUES "
+                "('A','Shared'),('B','Shared'),('Z','Null'),"
+                "('C','Other'),('Absent','Absent'),('Hidden','Hidden')"
+            )
+            local.execute("CREATE TABLE work_coordinates (region VARCHAR, hours DOUBLE)")
+            local.execute(
+                "INSERT INTO work_coordinates VALUES ('A',2),('A',6),('C',NULL),('Hidden',99)"
+            )
+            regions = Cube(
+                name="regions",
+                table="bridge_coordinates",
+                alias="r",
+                dialect=Dialect.DUCKDB,
+                primary_key="id",
+                security_sql="{r}.id <> {ctx.hidden_region}",
+                security_ctx_keys=["hidden_region"],
+                dimensions=[
+                    Dimension(name="id", sql="{r}.id", type="string", aliases=["badge"]),
+                    Dimension(
+                        name="label",
+                        sql="{r}.label",
+                        type="string",
+                        aliases=["territory"],
+                        display_name="Territory",
+                        required_roles=["reader"],
+                        mask_roles=["reader"] if masked else [],
+                        mask_value="'MASK'",
+                    ),
+                ],
+            )
+            events = Cube(
+                name="events",
+                table=f"{backend.prefix}events",
+                alias="e",
+                dialect=backend.dialect,
+                scope="visible_events",
+                dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+                measures=[
+                    Measure(name="amount", sql="{e}.amount", agg="sum", unit="currency"),
+                    Measure(name="n", sql="*", agg="count", unit="count"),
+                ],
+                joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+            )
+            worklog = Cube(
+                name="worklog",
+                table="work_coordinates",
+                alias="w",
+                dialect=Dialect.DUCKDB,
+                security_sql="{w}.region <> {ctx.hidden_region}",
+                security_ctx_keys=["hidden_region"],
+                dimensions=[Dimension(name="region", sql="{w}.region", type="string")],
+                measures=[
+                    Measure(name="hours", sql="{w}.hours", agg="sum", unit="hours"),
+                    Measure(name="n", sql="*", agg="count", unit="count"),
+                ],
+                joins=[Join(to="regions", on="{w}.region = {r}.id", relationship="many_to_one")],
+            )
+            dimensions = ["regions.territory"] + (["regions.badge"] if selected_key else [])
+            canonical_dimensions = ["regions.label"] + (["regions.id"] if selected_key else [])
+            dimension_names = (
+                ["label", "id"]
+                if alias_style == "default"
+                else ["area", "employee"]
+                if alias_style == "plain"
+                else ["worklog.hours", "regions.label"]
+            )[: len(dimensions)]
+            aliases = (
+                dict(zip(dimension_names, dimensions, strict=True))
+                if alias_style != "default"
+                else {}
+            )
+            query = SemanticQuery(
+                dimensions=dimensions,
+                measures=["events.amount", "worklog.n", "events.n", "worklog.hours"],
+                aliases=aliases,
+            )
+            viewer = AuthContext(viewer_id="coordinate-reader", roles=["reader"])
+            context = {"ctx.hidden_region": "Hidden"}
+
+            def visible_events(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+                return ScopePredicate(sql="{e}.id <> 1")
+
+            catalog = {cube.name: cube for cube in (regions, events, worklog)}
+            plan = compile_federated_query(
+                query,
+                catalog,
+                context=context,
+                viewer=viewer,
+                scope_fns={"visible_events": visible_events},
+                mode=cast(FederationMode, mode),
+            )
+            restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+            engine = Engine(merge_engine=DuckDBMergeEngine())
+            engine.register(backend.dialect, backend.adapter)
+            engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+            result = engine.run(restored)
+            # Independent raw-population oracle: scope removes event id=1,
+            # policy removes Hidden, and each fact bag groups independently.
+            bridge_rows = [("A", "Shared"), ("B", "Shared"), ("Z", "Null"), ("C", "Other")]
+            event_rows = [("A", 20), ("A", 30), ("B", 90), ("Z", None)]
+            work_rows = [("A", 2), ("A", 6), ("C", None)]
+            bags: dict[tuple[str, ...], list[list[int | None]]] = {}
+            native_bags: dict[tuple[str, ...], list[list[int | None]]] = {}
+            for key, label in bridge_rows:
+                raw_coordinate = (label,) + ((key,) if selected_key else ())
+                coordinate = (("MASK" if masked else label),) + ((key,) if selected_key else ())
+                event_values = [value for owner, value in event_rows if owner == key]
+                work_values = [value for owner, value in work_rows if owner == key]
+                if not event_values and not work_values:
+                    continue
+                grouped = bags.setdefault(coordinate, [[], []])
+                grouped[0].extend(event_values)
+                grouped[1].extend(work_values)
+                native_grouped = native_bags.setdefault(raw_coordinate, [[], []])
+                native_grouped[0].extend(event_values)
+                native_grouped[1].extend(work_values)
+            expected: list[tuple[object, ...]] = []
+            for coordinate, (event_values, work_values) in bags.items():
+                event_nonnull = [value for value in event_values if value is not None]
+                work_nonnull = [value for value in work_values if value is not None]
+                expected.append(
+                    (
+                        *coordinate,
+                        sum(event_nonnull) if event_nonnull else None,
+                        len(work_values) if work_values else None,
+                        len(event_values) if event_values else None,
+                        sum(work_nonnull) if work_nonnull else None,
+                    )
+                )
+            assert Counter(result.rows) == Counter(expected)
+            # Native symmetric aggregation groups raw bridge coordinates and
+            # masks completed groups. Federation groups the public bridge
+            # projection instead; identical masked labels can therefore fold
+            # there while remaining separate rows in the native result bag.
+            native_expected: list[tuple[object, ...]] = []
+            for coordinate, (event_values, work_values) in native_bags.items():
+                public_coordinate = ("MASK", *coordinate[1:]) if masked else coordinate
+                event_nonnull = [value for value in event_values if value is not None]
+                work_nonnull = [value for value in work_values if value is not None]
+                native_expected.append(
+                    (
+                        *public_coordinate,
+                        sum(event_nonnull) if event_nonnull else None,
+                        len(work_values) if work_values else None,
+                        len(event_values) if event_values else None,
+                        sum(work_nonnull) if work_nonnull else None,
+                    )
+                )
+            canonical_query = query.model_copy(
+                update={
+                    "dimensions": canonical_dimensions,
+                    "aliases": dict(zip(dimension_names, canonical_dimensions, strict=True))
+                    if aliases
+                    else {},
+                }
+            )
+            control = compile_federated_query(
+                canonical_query,
+                catalog,
+                context=context,
+                viewer=viewer,
+                scope_fns={"visible_events": visible_events},
+                mode=cast(FederationMode, mode),
+            )
+            assert Counter(engine.run(control).rows) == Counter(expected)
+            native_catalog = {
+                "events": events,
+                "regions": regions.model_copy(
+                    update={
+                        "table": f"{backend.prefix}regions",
+                        "dialect": backend.dialect,
+                    }
+                ),
+                "worklog": worklog.model_copy(
+                    update={
+                        "table": table,
+                        "dialect": backend.dialect,
+                    }
+                ),
+            }
+            native = compile_query(
+                canonical_query,
+                native_catalog,
+                context=context,
+                viewer=viewer,
+                scope_fns={"visible_events": visible_events},
+            )
+            assert Counter(tuple(row.values()) for row in backend.rows(native)) == Counter(
+                native_expected
+            )
+            names = dimension_names + ["amount", "worklog_n", "events_n", "hours"]
+            assert result.columns == native.columns == names
+            assert [meta.name for meta in native.column_meta] == names
+            assert [output.sql_alias for output in native.analysis.outputs] == names
+            assert [meta.name for meta in result.column_meta] == names
+            assert [meta.masked for meta in result.column_meta] == [masked] + [False] * (
+                len(names) - 1
+            )
+            assert result.column_meta[0].display_name == "Territory"
+            assert [meta.unit for meta in result.column_meta[len(dimensions) :]] == [
+                "currency",
+                "count",
+                "count",
+                "hours",
+            ]
+            assert restored.fragments[0].columns == ["label", "id"]
+            assert [output.sql_alias for output in result.analysis.outputs] == names
+            nodes = {node.node_id: node for node in result.analysis.nodes}
+            assert [nodes[output.node_id].catalog_ref for output in result.analysis.outputs] == (
+                ["regions.label"]
+                + (["regions.id"] if selected_key else [])
+                + ["events.amount", "worklog.n", "events.n", "worklog.hours"]
+            )
+            assert result.analysis.coverage.status == "complete"
+            assert all(bridge.join_kind == "left" for bridge in restored.merge_spec.bridges)
+            # Exercise clauses after proving the untruncated full bags. A
+            # qualified-looking dimension alias must not address worklog.hours.
+            order: list[tuple[str, Literal["asc", "desc"]]] = [
+                (dimension_names[0] if aliases else "regions.territory", "desc")
+            ]
+            if selected_key:
+                order.append((dimension_names[1] if aliases else "regions.badge", "asc"))
+            ordered_query = query.model_copy(
+                update={
+                    "having": [Filter(dimension="events.n", op="gte", values=[1])],
+                    "order": order,
+                    "limit": 2,
+                }
+            )
+            ordered = compile_federated_query(
+                ordered_query,
+                catalog,
+                context=context,
+                viewer=viewer,
+                scope_fns={"visible_events": visible_events},
+                mode=cast(FederationMode, mode),
+            )
+            ordered_result = engine.run(ordered)
+            eligible = [row for row in expected if row[len(dimensions) + 2] is not None]
+            # A selected key supplies a deterministic tie-break for repeated
+            # labels, including a masked label shared by every entity.
+            expected_order = (
+                sorted(eligible, key=lambda row: str(row[1])) if selected_key else eligible
+            )
+            assert (
+                ordered_result.rows
+                == sorted(expected_order, key=lambda row: str(row[0]), reverse=True)[:2]
+            )
+            assert ordered.merge_spec.order_by == [(dimension_names[0], "desc")] + (
+                [(dimension_names[1], "asc")] if selected_key else []
+            )
+            assert ordered.merge_spec.having[0].dimension == "events_n"
+            assert ordered.analysis.result is not None
+            order_nodes = {node.node_id: node for node in ordered.analysis.nodes}
+            assert [
+                (order_nodes[node_id].catalog_ref, direction)
+                for node_id, direction in ordered.analysis.result.order
+            ] == [("regions.label", "desc")] + ([("regions.id", "asc")] if selected_key else [])
+            (predicate_id,) = ordered.analysis.result.predicate_ids
+            assert order_nodes[predicate_id].catalog_ref == "events.n"
+    finally:
+        backend.setup(f"DROP TABLE {table}")
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
 @pytest.mark.parametrize("custom_aliases", [False, True])
 @pytest.mark.parametrize("clause", ["having", "order", "both"])
 def test_interleaved_symmetric_measures_preserve_identity_rows_metadata_and_clauses(
