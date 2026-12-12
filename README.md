@@ -54,6 +54,7 @@ from semql import (
 orders = Cube(
     name="orders",
     dialect=Dialect.POSTGRES,
+    timezone="UTC",
     table="orders",
     alias="o",
     measures=[Measure(name="revenue", sql="{o}.amount", agg="sum", unit="currency")],
@@ -94,7 +95,7 @@ compiled = catalog.compile(
 )
 
 sql = compiled.sql       # parameterised SQL with spine + scope wrap
-params = compiled.params  # {'p0': 'EMEA-East', 'p1': '2026-01-01', ...}
+params = compiled.params  # bound scope and time-window values
 ```
 
 The emitted SQL wraps `orders` in a subquery that AND-composes the

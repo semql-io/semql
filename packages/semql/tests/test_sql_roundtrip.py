@@ -24,11 +24,13 @@ measure once emitted the raw column (``ORDER BY o.amount``) instead of
 its aggregate, and ``NOT IN`` / ``IS NOT NULL`` / ``MEDIAN(...)`` were
 silently dropped. The snapshot is what catches a regression of those.
 
-Comparison uses seeded DuckDB execution to assert independent numeric,
-NULL-group, and alias expectations instead of repinning rendered SQL wording.
+Aliased grouping and comparison use seeded DuckDB execution to assert independent
+numeric, NULL-group, and alias expectations instead of repinning rendered SQL wording.
 """
 
 from __future__ import annotations
+
+import collections
 
 import duckdb
 import pytest
@@ -163,7 +165,6 @@ CASES: list[str] = [
     "SELECT region, status FROM orders",
     # --- SELECT aliases relabel the output column (measure + dimension) ---
     "SELECT region, SUM(revenue) AS rev FROM orders GROUP BY region",
-    "SELECT region AS r, SUM(revenue) AS rev FROM orders GROUP BY region",
     # --- aggregate families: each measure's catalog agg drives rendering ---
     "SELECT region, AVG(avg_amount) AS avg_amt FROM orders GROUP BY region",
     "SELECT region, MIN(min_amount), MAX(max_amount) FROM orders GROUP BY region",
@@ -278,7 +279,11 @@ def test_sql_fixture_compiles_to_snapshot(sql: str, snapshot: SnapshotAssertion)
     assert out.sql == snapshot
 
 
-def test_comparison_sql_alias_preserves_null_group_identity_and_numeric_outputs() -> None:
+@pytest.mark.parametrize("comparison", [False, True])
+@pytest.mark.parametrize("dimension_alias", [False, True])
+def test_sql_alias_preserves_null_group_identity_and_numeric_outputs(
+    comparison: bool, dimension_alias: bool
+) -> None:
     catalog = Catalog(
         [
             Cube(
@@ -292,8 +297,10 @@ def test_comparison_sql_alias_preserves_null_group_identity_and_numeric_outputs(
             )
         ]
     )
+    hint = "/*+ COMPARE prior_period */ " if comparison else ""
+    dimension = "region AS r" if dimension_alias else "region"
     decision = parse_sql_statement(
-        "SELECT /*+ COMPARE prior_period */ region, SUM(revenue) AS rev FROM orders "
+        f"SELECT {hint}{dimension}, SUM(revenue) AS rev FROM orders "
         "WHERE created_at BETWEEN '2026-01-01' AND '2026-03-31' GROUP BY region",
         catalog.as_dict(),
         strict=True,
@@ -305,14 +312,31 @@ def test_comparison_sql_alias_preserves_null_group_identity_and_numeric_outputs(
         )
         connection.executemany(
             "INSERT INTO orders VALUES (?, ?, ?)",
-            [(None, 5, "2026-01-10"), (None, 2, "2025-12-15")],
+            [
+                (None, 5, "2026-01-10"),
+                (None, 2, "2025-12-15"),
+                ("East", 3, "2026-01-10"),
+                ("East", 4, "2026-01-10"),
+                ("East", 1, "2025-12-15"),
+            ],
         )
         cursor = connection.execute(compiled.sql, compiled.params)
-        assert [column[0] for column in cursor.description] == [
-            "region",
-            "rev_current",
-            "rev_prior",
-            "rev_delta",
-            "rev_pct_change",
-        ]
-        assert cursor.fetchall() == [(None, 5, 2, 3, 150.0)]
+        dimension_name = "r" if dimension_alias else "region"
+        if comparison:
+            expected_columns = [
+                dimension_name,
+                "rev_current",
+                "rev_prior",
+                "rev_delta",
+                "rev_pct_change",
+            ]
+            expected_rows: list[tuple[object, ...]] = [
+                (None, 5, 2, 3, 150.0),
+                ("East", 7, 1, 6, 600.0),
+            ]
+        else:
+            expected_columns = [dimension_name, "rev"]
+            expected_rows = [(None, 5), ("East", 7)]
+        assert [column[0] for column in cursor.description] == expected_columns
+        assert compiled.columns == expected_columns
+        assert collections.Counter(cursor.fetchall()) == collections.Counter(expected_rows)

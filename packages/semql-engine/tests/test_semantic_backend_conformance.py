@@ -10835,7 +10835,8 @@ def postgres_unicode_sources(
     if backend.dialect != Dialect.POSTGRES:
         pytest.skip("actual PostgreSQL/DuckDB Unicode ILIKE semantics")
     table = backend.prefix + "unicode_lookup"
-    backend.setup(f"CREATE TABLE {table} (id INTEGER, label VARCHAR, visible BOOLEAN)")
+    # Keep the PostgreSQL/DuckDB counterexample independent of the database locale.
+    backend.setup(f'CREATE TABLE {table} (id INTEGER, label VARCHAR COLLATE "C", visible BOOLEAN)')
     labels = [
         (1, "ı", True),
         (2, "i", True),

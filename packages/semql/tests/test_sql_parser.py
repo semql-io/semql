@@ -666,22 +666,6 @@ def test_order_by_unprojected_measure_emits_aggregate(catalog: dict) -> None:
     assert "ORDER BY SUM(" in sql, sql
 
 
-def test_compare_with_measure_alias_compiles_consistently(catalog: dict) -> None:
-    """COMPARE-mode CTEs project canonical column names; a SELECT alias
-    must not leave the outer ``current.<measure>`` refs dangling."""
-    out = parse_sql_statement(
-        "SELECT /*+ COMPARE prior_period */ region, SUM(revenue) AS rev FROM orders "
-        "WHERE created_at BETWEEN '2026-01-01' AND '2026-03-31' GROUP BY region",
-        catalog=catalog,
-    )
-    sql = compile_query(out.query, catalog, context=CONTEXT).sql
-    # Outer references the canonical measure column; the CTE projects it.
-    assert "current.revenue" in sql
-    assert "SUM(o.amount) AS revenue" in sql
-    # The user alias is NOT applied to the CTE column (would dangle).
-    assert "AS rev " not in sql and not sql.endswith("AS rev")
-
-
 def _sql_truth_not(value: bool | None) -> bool | None:
     return None if value is None else not value
 
