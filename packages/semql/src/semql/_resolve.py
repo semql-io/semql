@@ -15,6 +15,7 @@ without raising.
 from __future__ import annotations
 
 import difflib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from dataclasses import field as dc_field
@@ -24,6 +25,7 @@ from semql.errors import (
     CompileError,
     Diagnostic,
     FilterTypeError,
+    PlaceholderError,
     QueryLocation,
     ResolveError,
     UnknownIdentifierError,
@@ -31,10 +33,60 @@ from semql.errors import (
 )
 from semql.model import Cube, Dimension, Measure, Segment, TimeDimension, View
 from semql.refs import is_qualified, parse_qualified_ref
+from semql.safe import SAFE_SQL_IDENTIFIER_RE
 from semql.spec import BoolExpr, Filter, SemanticQuery
 
 if TYPE_CHECKING:
     pass
+
+
+_IDENTIFIER_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+# Security/scope emission binds these values. Dependency discovery replaces
+# the same tokens without looking up values or registering execution binds.
+CONTEXT_PLACEHOLDER_RE = re.compile(r"\{ctx\.([a-z_][a-z0-9_]*)\}")
+
+
+def resolve_sql(
+    sql: str,
+    cube_aliases: dict[str, str],
+    context: dict[str, str],
+) -> str:
+    """Resolve catalog aliases and safe identifier-context substitutions.
+
+    Cube names and aliases take precedence over context. Typed ClickHouse
+    parameters and ``{ctx.X}`` value placeholders are left untouched; their
+    owners handle them separately rather than interpolating values as SQL.
+    """
+    alias_lookup: dict[str, str] = {}
+    for cube_name, alias in cube_aliases.items():
+        alias_lookup[alias] = alias
+        alias_lookup[cube_name] = alias
+    known = sorted({*alias_lookup, *context})
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in alias_lookup:
+            return alias_lookup[name]
+        if name in context:
+            value = context[name]
+            if SAFE_SQL_IDENTIFIER_RE.fullmatch(value) is None:
+                raise PlaceholderError(
+                    f"Context value for placeholder {{{name}}} is not a safe "
+                    f"SQL identifier: {value!r}. Interpolated (non-bound) "
+                    "placeholders must match a [A-Za-z_][A-Za-z0-9_]* "
+                    "identifier (optionally dot-qualified); refusing to "
+                    "splice it raw into the query.",
+                    placeholder=name,
+                    known=known,
+                )
+            return value
+        raise PlaceholderError(
+            f"Unknown placeholder {{{name}}} in catalog SQL. Known: {known}.",
+            placeholder=name,
+            known=known,
+        )
+
+    return _IDENTIFIER_PLACEHOLDER_RE.sub(replace, sql)
 
 
 def split(qualified: str) -> tuple[str, str]:

@@ -177,10 +177,10 @@ def _aliased_source(cube: Cube, resolve_sql: SqlResolver) -> exp.Expression:
     ``Subquery`` wrapping the resolved SQL (``(<sql>) AS alias``). Both
     flow through the same ``resolve_sql`` placeholder substitution.
 
-    Cubes with ``physical_sources`` are handled by
-    :func:`semql.partition.emit_physical_sources` via the dialect
-    ``emit_source`` method — they have no single ``CubeSource`` to
-    resolve here."""
+    Cubes with ``physical_sources`` are handled by the compiler's
+    physical-source path, which passes its canonical SQL resolver to
+    :func:`semql.partition.emit_physical_sources`. They have no single
+    ``CubeSource`` to resolve here."""
     src = cube.resolved_source
     if isinstance(src, DerivedTable):
         return _aliased_derived(cube, src, resolve_sql)

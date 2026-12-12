@@ -62,10 +62,12 @@ from sqlglot.errors import ParseError
 # import graph (no top-level package import).
 import semql.logical as _logical_mod
 from semql._resolve import (
-    resolve_field as _resolve_field_raw,
+    CONTEXT_PLACEHOLDER_RE,
+    resolve_query_fields,
+    resolve_sql,
 )
 from semql._resolve import (
-    resolve_query_fields,
+    resolve_field as _resolve_field_raw,
 )
 from semql.analysis import CatalogContext, SemanticAnalysis, build_analysis
 from semql.backend import DialectStrategy, dialect_for
@@ -117,7 +119,6 @@ from semql.model import (
 from semql.partition import emit_physical_sources, select_physical_sources
 from semql.refs import field_of, is_qualified
 from semql.rollup import apply_rollup, pick_rollup
-from semql.safe import SAFE_SQL_IDENTIFIER_RE
 from semql.spec import (
     BoolExpr,
     CompareWindow,
@@ -378,7 +379,12 @@ def _collect_derived_sources(
     return out
 
 
-def _empty_source_for(cube: Cube) -> exp.Subquery:
+def _empty_source_for(
+    cube: Cube,
+    resolve_sql: Callable[[str], str],
+    *,
+    resolve_dependency_sql: Callable[[str], str] | None = None,
+) -> exp.Subquery:
     """Preserve the mapped source schema while selecting no rows.
 
     A columnless ``SELECT 1 WHERE FALSE`` cannot satisfy outer projections,
@@ -388,7 +394,15 @@ def _empty_source_for(cube: Cube) -> exp.Subquery:
     inner = (
         exp.Select()
         .select(exp.Star(), copy=False)
-        .from_(emit_physical_sources(cube, [cube.physical_sources[0]]), copy=False)
+        .from_(
+            emit_physical_sources(
+                cube,
+                [cube.physical_sources[0]],
+                resolve_sql,
+                resolve_dependency_sql=resolve_dependency_sql,
+            ),
+            copy=False,
+        )
         .where(exp.Boolean(this=False), copy=False)
     )
     return exp.Subquery(
@@ -594,80 +608,6 @@ def _build_column_meta(
     for c in columns:
         out.append(by_name.get(c) or ColumnMeta(name=c, kind="computed", display_name=_humanize(c)))
     return out
-
-
-# ---------------------------------------------------------------------------
-# Placeholder substitution — `{key}` in SQL fragments resolved from
-# `cube_aliases` (alias → alias, cube_name → alias) and `context`.
-# ---------------------------------------------------------------------------
-
-
-_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
-# ``{ctx.X}`` — caller-context placeholders inside ``security_sql``.
-# Substituted with a bound parameter so the value never appears as a
-# SQL literal.
-_CTX_PLACEHOLDER_RE = re.compile(r"\{ctx\.([a-z_][a-z0-9_]*)\}")
-# A context-sourced ``{key}`` substitution (e.g. ``{tenant_schema}``) lands
-# in an *identifier* position — a schema / table name — where SQL has no
-# bind-parameter form (you cannot parameterise an identifier). Splicing the
-# raw value is therefore an injection vector: a request-controlled
-# ``tenant_schema`` of ``public; DROP TABLE users; --`` would be emitted
-# verbatim, and under schema-tenancy it is also a cross-tenant read. Restrict
-# such values to a safe, optionally dot-qualified SQL identifier and refuse
-# anything else. Cube aliases bypass this — they are compiler-internal and
-# already validated. The regex is shared from ``semql.safe`` so the lookup
-# enricher's ``table`` template validates identically.
-_SAFE_SUBST_RE = SAFE_SQL_IDENTIFIER_RE
-
-
-def _resolve_sql(
-    sql: str,
-    cube_aliases: dict[str, str],
-    context: dict[str, str],
-) -> str:
-    """Resolve ``{key}`` placeholders in a SQL fragment.
-
-    Priority: cube aliases (both alias and cube name map to alias), then
-    caller-supplied ``context``. ClickHouse typed param placeholders like
-    ``{p0:String}`` are left untouched — the inner regex requires a plain
-    identifier (no ``:Type`` suffix). Unknown placeholders raise
-    ``PlaceholderError``.
-
-    Context values are interpolated, not bound (they name schemas / tables),
-    so each is validated against :data:`_SAFE_SUBST_RE` before substitution
-    — an unsafe value raises ``PlaceholderError`` rather than reaching the
-    driver. Cube aliases are compiler-internal and trusted."""
-    alias_lookup: dict[str, str] = {}
-    for cube_name, alias in cube_aliases.items():
-        alias_lookup[alias] = alias
-        alias_lookup[cube_name] = alias
-    known = sorted({*alias_lookup, *context})
-
-    def _repl(m: re.Match[str]) -> str:
-        name = m.group(1)
-        # Cube aliases win over context, matching the prior lookup order.
-        if name in alias_lookup:
-            return alias_lookup[name]
-        if name in context:
-            value = context[name]
-            if _SAFE_SUBST_RE.fullmatch(value) is None:
-                raise PlaceholderError(
-                    f"Context value for placeholder {{{name}}} is not a safe "
-                    f"SQL identifier: {value!r}. Interpolated (non-bound) "
-                    "placeholders must match a [A-Za-z_][A-Za-z0-9_]* "
-                    "identifier (optionally dot-qualified); refusing to "
-                    "splice it raw into the query.",
-                    placeholder=name,
-                    known=known,
-                )
-            return value
-        raise PlaceholderError(
-            f"Unknown placeholder {{{name}}} in catalog SQL. Known: {known}.",
-            placeholder=name,
-            known=known,
-        )
-
-    return _PLACEHOLDER_RE.sub(_repl, sql)
 
 
 # ---------------------------------------------------------------------------
@@ -1972,16 +1912,14 @@ class _CompileEnv:
 
     def resolve_in_ctx(self, sql: str) -> str:
         """Apply ``{alias}`` / ``{ctx.X}`` substitution to a raw SQL fragment."""
-        return _resolve_sql(sql, self.cube_aliases, self.ctx)
+        return resolve_sql(sql, self.cube_aliases, self.ctx)
 
     def parse(self, sql: str) -> exp.Expression:
         """Resolve + parse a SQL fragment in the env's dialect."""
         return _parse_fragment(self.resolve_in_ctx(sql), self.sqlglot_dialect)
 
     def _resolve_security_sql(self, cube: Cube, raw: str) -> str:
-        """Substitute ``{alias}`` and ``{ctx.X}`` in a ``security_sql``
-        fragment; ``{ctx.X}`` values bind as parameters so they never
-        appear as SQL literals."""
+        """Resolve aliases and bind security/scope context values."""
         resolved = self.resolve_in_ctx(raw)
 
         def _ctx_repl(m: re.Match[str]) -> str:
@@ -1996,7 +1934,7 @@ class _CompileEnv:
                 dialect=self.sqlglot_dialect, normalize_functions=False
             )
 
-        return _CTX_PLACEHOLDER_RE.sub(_ctx_repl, resolved)
+        return CONTEXT_PLACEHOLDER_RE.sub(_ctx_repl, resolved)
 
     def _resolve_tenant_value(self, cube: Cube, col: str) -> str:
         """Resolve the bind value for a discriminator tenancy column.
@@ -2080,7 +2018,8 @@ class _CompileEnv:
                     )
                     predicates.append(
                         _parse_fragment(
-                            self._resolve_security_sql(cube, pred.sql), self.sqlglot_dialect
+                            self._resolve_security_sql(cube, pred.sql),
+                            self.sqlglot_dialect,
                         )
                     )
 
@@ -2228,16 +2167,7 @@ class _CompileEnv:
         root = plan_scans[0].cube
 
         if root.physical_sources:
-            matched = self._matched_physical_sources_for(root)
-            # Query range outside every source — emit a
-            # zero-row subquery aliased to the cube's alias.
-            # The outer query's predicates still apply, so the
-            # result is empty by construction.
-            source: exp.Expression = (
-                emit_physical_sources(self.physical_scan_catalog.get(root.name, root), matched)
-                if matched
-                else _empty_source_for(self.physical_scan_catalog.get(root.name, root))
-            )
+            source: exp.Expression = self._physical_source_for(root)
         else:
             source = self.strategy.emit_source(root, self.visible_catalog, self.resolve_in_ctx)
         sel = sel.from_(self.wrap_for_tenancy(root, source), copy=False)
@@ -2246,12 +2176,7 @@ class _CompileEnv:
             j = plan_join.model
             tgt_dialect = dialect_for(tgt.dialect, self.dialects)
             if tgt.physical_sources:
-                matched_t = self._matched_physical_sources_for(tgt)
-                target_source: exp.Expression = (
-                    emit_physical_sources(self.physical_scan_catalog.get(tgt.name, tgt), matched_t)
-                    if matched_t
-                    else _empty_source_for(self.physical_scan_catalog.get(tgt.name, tgt))
-                )
+                target_source: exp.Expression = self._physical_source_for(tgt)
             else:
                 target_source = tgt_dialect.emit_source(
                     tgt, self.visible_catalog, self.resolve_in_ctx
@@ -2263,6 +2188,56 @@ class _CompileEnv:
                 copy=False,
             )
         return sel
+
+    def _physical_source_for(self, cube: Cube) -> exp.Subquery:
+        """Resolve source dependencies without changing active join resolution."""
+        physical_cube = self.physical_scan_catalog.get(cube.name, cube)
+        matched = self._matched_physical_sources_for(cube)
+        # Inactive cubes may share aliases with this source. Give their names
+        # nonlocal discovery-only qualifiers instead of impersonating a local
+        # column. Active aliases and identifier context keep normal precedence.
+        precedence = {*self.cube_aliases, *self.cube_aliases.values(), *self.ctx}
+        reserved = {
+            key.casefold()
+            for key in chain(
+                precedence, self.catalog, (known.alias for known in self.catalog.values())
+            )
+        }
+        aliases: dict[str, str] = {}
+        for index, (name, known) in enumerate(self.catalog.items()):
+            if name in self.cube_aliases:
+                continue
+            qualifier = f"_semql_foreign_{index}"
+            while qualifier.casefold() in reserved:
+                qualifier += "_"
+            reserved.add(qualifier.casefold())
+            for key in (name, known.alias):
+                if key not in precedence:
+                    aliases[key] = qualifier
+        aliases.update(self.cube_aliases)
+
+        def resolve_dependency_sql(sql: str) -> str:
+            return resolve_sql(sql, aliases, self.ctx)
+
+        def resolve_table_sql(sql: str) -> str:
+            # Physical table templates contain identifier-context slots, not
+            # semantic cube references. Even active aliases cannot supply or
+            # override the tenant schema.
+            return resolve_sql(sql, {}, self.ctx)
+
+        if matched:
+            return emit_physical_sources(
+                physical_cube,
+                matched,
+                resolve_table_sql,
+                resolve_dependency_sql=resolve_dependency_sql,
+            )
+        # Retain the mapped schema even when routing admits no source rows.
+        return _empty_source_for(
+            physical_cube,
+            resolve_table_sql,
+            resolve_dependency_sql=resolve_dependency_sql,
+        )
 
     def _matched_physical_sources_for(self, cube: Cube) -> list[TimePartitionedSource]:
         """Return the list of ``TimePartitionedSource`` objects that

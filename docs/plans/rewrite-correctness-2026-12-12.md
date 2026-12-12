@@ -149,3 +149,13 @@ Raise the engine package's CI floor from 83% to 85%. Re-evaluating the retained 
 The optional-provider path used by the prior main-branch coverage job passed 362 tests but skipped 552 and reached only 83.89%, correctly failing the new 85% threshold. Require the same native providers in the existing engine coverage job on every workflow trigger, not only PRs. This preserves the measured native-provider path and fail-closed preflight without adding jobs, changing tests or lowering the floor. The PR run at `19fa311473` already passed the 85% gate and all other applicable jobs; the trigger correction receives its own workflow validation.
 
 Actionlint and zizmor both passed for the updated workflow.
+
+## Review repairs
+
+Address the eight inline findings on PR #25 with public-API execution regressions. Repair partition dependency resolution and logical-field mappings, including computed fields, shared inputs and segment-only columns. Restore safe foreign pushdown without losing post-join residuals or allowing null-accepting predicates to manufacture qualifying unmatched rows. Require backend-local enforcement of `required_filters`; remove the dead population lookup and distinguish configuration preflight from provider-startup failure. Implement and review serially, commit verified slices locally and update this single PR after integrated proof; retain the 85% engine floor.
+
+### Partition repair proof
+
+Canonical alias/identifier-context resolution is shared from `_resolve.py`. Physical table templates use validated identifier context only; dependency discovery separately recognizes inactive foreign references without expanding active joins, requiring unused context values or allocating discarded bindings. Raw-input mappings honor computed single-input fields, explicit/default shared-input mappings, segment inputs, SQL query scopes and dialect-specific identifier identity while preserving original spelling. Ambiguous or conflicting explicit declarations have typed remediation; the two-argument emitter API remains supported.
+
+Focused partition/security/backend/scope/injection/tenancy modules passed 404 tests. Native physical-source, empty-source and skewed-mean callers passed 54 cases with 24 explicitly inapplicable cells skipped. Ruff, mypy and Pyright passed for eight affected files, and API comparison against main found no breaking changes. Large scoped reviews cleared the mapping, scope, binding and tenant-namespace repairs before commit.

@@ -87,7 +87,7 @@ def _validate_context_values(context: dict[str, str]) -> None:
 def _resolve_placeholders(sql: str, lookup: dict[str, str]) -> str:
     """Substitute ``{key}`` placeholders the same way the compiler does.
 
-    Mirrors ``semql.compile._resolve_sql``'s behaviour: ``{alias}`` and
+    Mirrors ``semql._resolve.resolve_sql``'s behaviour: ``{alias}`` and
     ``{cube_name}`` resolve to the alias; ``{ctx_key}`` resolves from
     the caller-supplied ``context``. Unknown placeholders are left
     in place — the resulting query will fail at the database and that

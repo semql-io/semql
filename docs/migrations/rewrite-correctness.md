@@ -103,6 +103,52 @@ measure FILTER and COUNT(*) above the UNION. Decomposed AVG merges SUM plus
 does not average fragment averages or use COUNT(*). Existing unsupported
 rollups/aggregates remain refusals.
 
+### Physical-source column mappings
+
+`semql.partition.emit_physical_sources` retains its two-argument form, resolving
+the local cube name and alias for dependencies only. Its default table resolver
+has no identifier context and refuses unresolved table placeholders. An optional
+`resolve_sql` callback supplies emitted table identifier context. The compiler
+treats `TimePartitionedSource.table` placeholders as validated **identifier context
+only**, not semantic cube references. Neither active nor inactive cube names
+or aliases can supply or override `{tenant_schema}`; missing or unsafe context
+is refused, including when routing selects no source rows. A separate optional
+`resolve_dependency_sql` callback can recognize inactive foreign
+qualifiers during discovery only; those names must not override active aliases
+or identifier context, or impersonate local inputs when inactive aliases are
+shared. Discovery does not look up or bind security-context values; only emitted
+authorization predicates validate and register those parameters.
+
+`TimePartitionedSource.column_renames` keys remain **declared logical field
+names**, not arbitrary raw column names. A mapping targets the field's single
+local raw input, including inside computed SQL. For example, with
+`region.sql="UPPER({o}.region_code)"`, `{"region": "legacy_region_code"}`
+projects `legacy_region_code AS region_code`; UPPER still runs once above the
+UNION. Unmapped inputs retain their SQL identifier spelling and quoting, not
+necessarily their logical field names. Catalog placeholders use the normal
+compiler resolver, including cube names, aliases, identifier context and bound
+security context. Dependency discovery does not allocate bindings for discarded
+expressions; only emitted authorization predicates register context parameters.
+
+When several fields consume the same raw input, one explicit mapping applies
+to all of them and supersedes implicit defaults, independent of field order.
+For `amount.sql="{o}.amount"` and `revenue.sql="{o}.amount"`,
+`{"revenue": "amt"}` supplies both fields. Two explicit mappings for that input
+must identify the same physical column; otherwise compilation raises
+`ContractError(reason="physical_source_rename_conflict")`. Remove one mapping
+or make them agree.
+
+A mapping on a field with zero or multiple local raw inputs raises
+`ContractError(reason="physical_source_rename_ambiguous")`: a single physical
+column cannot identify which input to replace. Declare the raw inputs as cube
+fields and map those **logical field names** instead, removing the computed
+field's mapping. Computed fields with a single local input remain supported;
+references to other joined cubes are not local inputs. Segment predicates,
+measure FILTER and source policies also contribute raw dependencies to each
+arm, even when their columns are not exposed as dimensions. Nested-query local
+columns are not partition inputs; correlated references to the owning cube
+remain inputs unless an inner source shadows that cube's alias.
+
 Primary keys, relationships and cardinalities remain trusted catalog premises,
 recorded separately in assumptions where applicable. They are not runtime
 uniqueness evidence, and no mandatory database validation or I/O is added to the
