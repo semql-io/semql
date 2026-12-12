@@ -172,11 +172,11 @@ jobs:
       # -o addopts="" drops the repo-wide "--cov=semql" default so each
       # package measures only its own source against its own floor.
       - name: pytest + coverage floor
-        # Reuse the engine coverage runner on PRs; main's full-suite job
-        # already provisions these backends. No extra job or backend matrix.
+        # The engine floor requires native-provider evidence on every trigger.
+        # Reuse this runner without adding a job or backend matrix.
         env:
-          SEMQL_CONFORMANCE_TESTCONTAINERS: ${{ github.event_name == 'pull_request' && matrix.package == 'semql-engine' && '1' || '' }}
-          SEMQL_CONFORMANCE_REQUIRED: ${{ github.event_name == 'pull_request' && matrix.package == 'semql-engine' && '1' || '' }}
+          SEMQL_CONFORMANCE_TESTCONTAINERS: ${{ matrix.package == 'semql-engine' && '1' || '' }}
+          SEMQL_CONFORMANCE_REQUIRED: ${{ matrix.package == 'semql-engine' && '1' || '' }}
         run: >
           uv run pytest packages/${{ matrix.package }} -p no:tach
           -o addopts=""

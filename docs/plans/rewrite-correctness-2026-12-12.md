@@ -145,3 +145,7 @@ The default branch also replaced AVG component-name tuples with a private suffic
 ### Coverage ratchet
 
 Raise the engine package's CI floor from 83% to 85%. Re-evaluating the retained native engine run with `uv run coverage report --fail-under=85 --precision=2` passed at 85.10%, without rerunning the tests, adding exclusions or changing the measured source set. This supersedes retaining the prior 83% floor; other package floors and the existing CI job matrix are unchanged.
+
+The optional-provider path used by the prior main-branch coverage job passed 362 tests but skipped 552 and reached only 83.89%, correctly failing the new 85% threshold. Require the same native providers in the existing engine coverage job on every workflow trigger, not only PRs. This preserves the measured native-provider path and fail-closed preflight without adding jobs, changing tests or lowering the floor. The PR run at `19fa311473` already passed the 85% gate and all other applicable jobs; the trigger correction receives its own workflow validation.
+
+Actionlint and zizmor both passed for the updated workflow.
