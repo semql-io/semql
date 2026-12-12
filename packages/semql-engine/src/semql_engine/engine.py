@@ -53,9 +53,9 @@ from semql.bindings import (
     final_binding_requirements,
     validate_bindings,
 )
-from semql.compile import COMPILED_QUERY_VERSION, ColumnMeta, CompiledQuery
+from semql.compile import ColumnMeta, CompiledQuery
 from semql.errors import ContractError
-from semql.federate import FEDERATED_PLAN_VERSION, FederatedPlan, MergeSpec
+from semql.federate import FederatedPlan, MergeSpec
 from semql.model import Dialect
 from semql.safe import is_read_only_statement
 
@@ -72,6 +72,11 @@ _INLINE_MERGE_DEPRECATION = (
     "a future release. Pass merge_engine=DuckDBMergeEngine() (which will become the "
     "default) to route the merge through the MergeEngine protocol."
 )
+
+
+# Consumer capabilities, deliberately independent of the installed compiler.
+SUPPORTED_COMPILED_QUERY_VERSION = 1
+SUPPORTED_FEDERATED_PLAN_VERSION = 4
 
 
 class EngineError(RuntimeError):
@@ -153,9 +158,9 @@ def _assert_merge_read_only(merge_sql: str) -> None:
         raise EngineError("Merge SQL is not a read-only SELECT; refusing to execute.")
 
 
-def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
-    """Validate versions, fragment binds, and rendered merge SQL before I/O."""
-    if plan.version != FEDERATED_PLAN_VERSION:
+def validate_federated_plan_version(plan: FederatedPlan) -> None:
+    """Reject compiler/executor skew before any stage can acquire source rows."""
+    if plan.version != SUPPORTED_FEDERATED_PLAN_VERSION:
         raise ExecutionContractError(
             "Federated plan uses an unsupported version.",
             reason="artifact_version_unsupported",
@@ -163,9 +168,14 @@ def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
             operation="execute",
             stage="preflight",
         )
+
+
+def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
+    """Validate versions, fragment binds, and rendered merge SQL before I/O."""
+    validate_federated_plan_version(plan)
     for index, fragment in enumerate(plan.fragments):
         artifact_name = f"fragment_{index}"
-        if fragment.version != COMPILED_QUERY_VERSION:
+        if fragment.version != SUPPORTED_COMPILED_QUERY_VERSION:
             raise ExecutionContractError(
                 "Compiled fragment uses an unsupported version.",
                 reason="artifact_version_unsupported",

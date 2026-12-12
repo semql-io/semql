@@ -56,14 +56,20 @@ volatile/unsafe SQL evaluation-order guarantee is implied.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from decimal import Decimal
 from itertools import chain
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final
 
-from semql._resolve import _ResolvedFields, resolve_field, resolve_query_fields
+from semql._resolve import (
+    _ResolvedFields,
+    field_reference_matches,
+    find_field,
+    resolve_field,
+    resolve_query_fields,
+)
 from semql.analysis import (
     CatalogContext,
     SemanticAnalysis,
@@ -79,6 +85,8 @@ from semql.compile import (
     CompiledQuery,
     compile_federated_fragment,
     compile_query,
+    field_is_masked,
+    infer_measure_storage_type,
     uses_builtin_clickhouse_placeholder,
     visible_query_catalog,
 )
@@ -171,6 +179,7 @@ MergeAgg = Literal[
     "avg_recomposed",  # SUM(sum_src) / NULLIF(SUM(cnt_src), 0)
     "ratio",  # agg(num) / NULLIF(agg(den), 0)
     "passthrough",  # single-fragment; no re-aggregation
+    "masked",  # final constant after aggregation; never an aggregate of raw inputs
 ]
 
 
@@ -189,6 +198,10 @@ class MeasureOutput:
     # every other ``merge_agg``.
     numerator_agg: MergeAgg | None = None
     denominator_agg: MergeAgg | None = None
+    # Final projection mask, never an input to aggregation. ``column_meta.masked``
+    # distinguishes a NULL mask from an unmasked output. Custom values retain
+    # compile_query's string-literal semantics.
+    mask_value: str | None = None
 
 
 # The aggregates a raw-rows fragment streams un-applied for the merge to
@@ -253,7 +266,10 @@ class MergeKeyRequirement:
 #
 # v3 adds exact materialized merge-key requirements, observed-fact
 # membership sources, and shared semantic analysis on federation artifacts.
-FEDERATED_PLAN_VERSION = 3
+# v4 adds the explicit ``masked`` merge operation and MeasureOutput.mask_value.
+# A version-aware consumer declares its supported version independently; older
+# renderers that import the producer's version still refuse the unknown operation.
+FEDERATED_PLAN_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -587,6 +603,24 @@ class _PartitionPlan:
     )
 
 
+def _synthetic_dimension_name(cube: Cube, name: str, extra: Sequence[Dimension] = ()) -> str:
+    """Internal coordinates must not shadow any declared name or input synonym."""
+    while find_field(cube, name) is not None or any(dimension.name == name for dimension in extra):
+        name += "_"
+    return name
+
+
+def _append_dimension(dimensions: list[str], ref: str, catalog: dict[str, Cube]) -> str:
+    """Reuse a resolved coordinate for an internal dependency, not user projections."""
+    owner, field = resolve_field(ref, catalog)
+    for selected in dimensions:
+        selected_owner, selected_field = resolve_field(selected, catalog)
+        if selected_owner.name == owner.name and selected_field.name == field.name:
+            return selected
+    dimensions.append(ref)
+    return ref
+
+
 def _build_partition_sub_query(
     q: SemanticQuery,
     catalog: dict[str, Cube],
@@ -697,13 +731,11 @@ def _build_partition_sub_query(
     for b in bridges:
         if b.left_cube.name in partition_names:
             ref = f"{b.left_cube.name}.{b.left_dim}"
-            if ref not in sub_dimensions:
-                sub_dimensions.append(ref)
+            _append_dimension(sub_dimensions, ref, catalog)
             bridge_columns[ref] = b.left_dim
         if b.right_cube.name in partition_names:
             ref = f"{b.right_cube.name}.{b.right_dim}"
-            if ref not in sub_dimensions:
-                sub_dimensions.append(ref)
+            _append_dimension(sub_dimensions, ref, catalog)
             bridge_columns[ref] = b.right_dim
 
     # If we synthesised measures (avg decomposition), splice them into
@@ -838,21 +870,83 @@ def _build_merge_joins(
 _TimeOutput = tuple[str, FragmentColumn, str | None]
 
 
-def _validate_having_targets(
-    having: Sequence[Filter], measure_outputs: Sequence[MeasureOutput]
-) -> None:
-    """HAVING refusal (compile-time): every HAVING target must be one of
-    the selected measures — the merge renderer references it by output
-    alias."""
-    if not having:
-        return
-    selected = {m.output_name for m in measure_outputs}
-    for hf in having:
-        if field_of(hf.dimension) not in selected:
+def _ordered_measure_outputs(
+    q: SemanticQuery, catalog: dict[str, Cube], outputs: Mapping[str, MeasureOutput]
+) -> list[MeasureOutput]:
+    """Project physical measure recipes in request order, never fact-group order."""
+    ordered: list[MeasureOutput] = []
+    for ref in q.measures:
+        cube, measure = resolve_field(ref, catalog)
+        assert isinstance(measure, Measure)
+        ordered.append(outputs[f"{cube.name}.{measure.name}"])
+    return ordered
+
+
+def _merge_output_clauses(
+    q: SemanticQuery,
+    catalog: dict[str, Cube],
+    dimensions: Sequence[DimensionOutput],
+    measures: Mapping[str, MeasureOutput],
+) -> tuple[list[Filter], list[tuple[str, Literal["asc", "desc"]]]]:
+    """Resolve physical targets without rewriting the logical query or its analysis."""
+    if not q.having and not q.order:
+        return [], []
+    projections: list[tuple[Cube, Dimension | TimeDimension | Measure, str]] = []
+    if q.order:
+        for index, ref in enumerate(q.dimensions):
+            cube, field = resolve_field(ref, catalog)
+            assert isinstance(field, Dimension)
+            projections.append((cube, field, dimensions[index].output_name))
+        if q.time_dimension is not None and len(dimensions) > len(q.dimensions):
+            cube, field = resolve_field(q.time_dimension.dimension, catalog)
+            assert isinstance(field, TimeDimension)
+            projections.append((cube, field, dimensions[len(q.dimensions)].output_name))
+    for ref in q.measures:
+        cube, field = resolve_field(ref, catalog)
+        assert isinstance(field, Measure)
+        output = measures[f"{cube.name}.{field.name}"]
+        projections.append((cube, field, output.output_name))
+
+    def target(reference: str, *, measure_only: bool) -> str:
+        # An explicit output spelling wins over bare input synonyms, just as
+        # in native compilation. Qualified inputs retain catalog identity.
+        matches = [
+            projection
+            for projection in projections
+            if (not measure_only or isinstance(projection[1], Measure))
+            and projection[2] == reference
+        ]
+        if not matches:
+            matches = [
+                projection
+                for projection in projections
+                if (not measure_only or isinstance(projection[1], Measure))
+                and field_reference_matches(reference, projection[0], projection[1])
+            ]
+        if len(matches) != 1:
+            if measure_only:
+                raise FederationError(
+                    f"HAVING references {reference!r}, which is not a unique selected measure.",
+                    reason="having_unknown_measure",
+                )
             raise FederationError(
-                f"HAVING references {hf.dimension!r}, which is not in query.measures.",
-                reason="having_unknown_measure",
+                f"ORDER BY references {reference!r}, which is not a unique selected field.",
+                reason="order_ambiguous_field" if matches else "order_unknown_field",
             )
+        cube, _field, alias = matches[0]
+        return f"{cube.name}.{alias}"
+
+    # Filter retains its qualified-target wire contract. The merge renderer
+    # consumes the local physical name, not the logical catalog field.
+    having = [
+        predicate.model_copy(update={"dimension": target(predicate.dimension, measure_only=True)})
+        for predicate in q.having
+    ]
+    order: list[tuple[str, Literal["asc", "desc"]]] = []
+    for reference, direction in q.order:
+        physical = target(reference, measure_only=False)
+        order.append((physical if is_qualified(reference) else field_of(physical), direction))
+    return having, order
 
 
 def _output_name(q: SemanticQuery, ref: str) -> str:
@@ -873,7 +967,7 @@ def _build_merge_spec(
     output_column_meta: list[ColumnMeta],
     *,
     mode: Literal["distributive", "raw_rows"],
-    measure_outputs: list[MeasureOutput],
+    measure_outputs: Mapping[str, MeasureOutput],
     time_output: _TimeOutput | None,
     cross_partition_clauses: _Cnf | None = None,
 ) -> MergeSpec:
@@ -892,18 +986,18 @@ def _build_merge_spec(
     primary_idx = next(i for i, p in enumerate(partitions) if p.dialect == primary_partition)
 
     dimension_outputs: list[DimensionOutput] = []
-    for ref in q.dimensions:
+    for position, ref in enumerate(q.dimensions):
         idx = cube_to_idx[_resolve_field_to_cube(ref, catalog).name]
         col = partitions[idx].dim_columns[ref]
         alias = _output_name(q, ref)
-        meta = _output_meta(next(m for m in output_column_meta if m.name == alias), alias)
+        meta = _output_meta(output_column_meta[position], alias)
         dimension_outputs.append(
             DimensionOutput(output_name=alias, sources=[FragmentColumn(idx, col)], column_meta=meta)
         )
 
     if time_output is not None:
         time_alias, time_source, time_grain = time_output
-        meta = next(m for m in output_column_meta if m.name == time_alias)
+        meta = output_column_meta[len(q.dimensions)]
         dimension_outputs.append(
             DimensionOutput(
                 output_name=time_alias,
@@ -929,15 +1023,16 @@ def _build_merge_spec(
             if requirement not in key_requirements:
                 key_requirements.append(requirement)
 
-    _validate_having_targets(q.having, measure_outputs)
+    ordered_measures = _ordered_measure_outputs(q, catalog, measure_outputs)
+    having, order = _merge_output_clauses(q, catalog, dimension_outputs, measure_outputs)
 
     return MergeSpec(
         primary_index=primary_idx,
         bridges=bridge_joins,
         dimensions=dimension_outputs,
-        measures=measure_outputs,
-        having=list(q.having),
-        order_by=list(q.order),
+        measures=ordered_measures,
+        having=having,
+        order_by=order,
         limit=q.limit,
         offset=q.offset,
         mode=mode,
@@ -970,35 +1065,41 @@ def _build_distributive_spec(
         # column through (grain None).
         time_output = (td_col, FragmentColumn(idx, td_col), None)
 
-    measure_outputs: list[MeasureOutput] = []
-    for ref in q.measures:
-        idx = cube_to_idx[_resolve_field_to_cube(ref, catalog).name]
+    measure_outputs: dict[str, MeasureOutput] = {}
+    for position, ref in enumerate(q.measures, start=len(output_column_meta) - len(q.measures)):
+        owner, measure = resolve_field(ref, catalog)
+        assert isinstance(measure, Measure)
+        canonical_ref = f"{owner.name}.{measure.name}"
+        idx = cube_to_idx[owner.name]
         plan = partitions[idx]
         output_name = _output_name(q, ref)
-        meta = _output_meta(
-            next(m for m in output_column_meta if m.name == output_name), output_name
-        )
-        if ref in plan.avg_columns:
+        meta = _output_meta(output_column_meta[position], output_name)
+        if meta.masked:
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg="masked",
+                column_meta=meta,
+                mask_value=measure.mask_value,
+            )
+        elif ref in plan.avg_columns:
             state = plan.avg_columns[ref]
             sum_col, count_col = state.columns
-            measure_outputs.append(
-                MeasureOutput(
-                    output_name=output_name,
-                    merge_agg=state.merge_agg,
-                    sum_source=FragmentColumn(idx, sum_col),
-                    count_source=FragmentColumn(idx, count_col),
-                    column_meta=meta,
-                )
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg=state.merge_agg,
+                sum_source=FragmentColumn(idx, sum_col),
+                count_source=FragmentColumn(idx, count_col),
+                column_meta=meta,
+                mask_value=measure.mask_value,
             )
         else:
             col = plan.measure_columns[ref]
-            measure_outputs.append(
-                MeasureOutput(
-                    output_name=output_name,
-                    merge_agg="sum",
-                    source=FragmentColumn(idx, col),
-                    column_meta=meta,
-                )
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg="sum",
+                source=FragmentColumn(idx, col),
+                column_meta=meta,
+                mask_value=measure.mask_value,
             )
 
     return _build_merge_spec(
@@ -1291,6 +1392,7 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
             for cube in cubes
             for fld in chain(cube.dimensions, cube.time_dimensions, cube.measures, cube.segments)
         }
+        names.update(alias for cube in cubes for dim in cube.dimensions for alias in dim.aliases)
         dimensions = list(p.sub_query.dimensions)
         dim_columns = dict(p.dim_columns)
         projections = dict(p.predicate_projections)
@@ -1299,11 +1401,7 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
             cube_idx = cube_indices[cube_of(filt.dimension)]
             cube = cubes[cube_idx]
             _owner, fld = resolve_field(filt.dimension, source_catalog)
-            masked = (
-                viewer is not None
-                and isinstance(fld, (Dimension, Measure))
-                and any(role in viewer.roles for role in fld.mask_roles)
-            )
+            masked = isinstance(fld, (Dimension, Measure)) and field_is_masked(fld, viewer)
             if isinstance(fld, TimeDimension) and filt.dimension in temporal_refs:
                 replacements[key] = filt.model_copy(
                     update={"dimension": temporal_refs[filt.dimension]}
@@ -1325,6 +1423,7 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
                 cubes[cube_idx] = cube.model_copy(
                     update={"dimensions": [*cube.dimensions, synthetic]}
                 )
+                source_catalog[cube.name] = cubes[cube_idx]
                 if temporal:
                     temporal_refs[filt.dimension] = ref
                     replacements[key] = filt.model_copy(update={"dimension": ref})
@@ -1344,7 +1443,9 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
                     else:
                         replacements[key] = truth
             else:
-                ref = filt.dimension
+                ref = _append_dimension(dimensions, f"{cube.name}.{fld.name}", source_catalog)
+                if ref != filt.dimension:
+                    replacements[key] = filt.model_copy(update={"dimension": ref})
             if ref not in dimensions:
                 dimensions.append(ref)
             dim_columns[ref] = field_of(ref)
@@ -1405,6 +1506,10 @@ def _finalize_partition_columns[Partition: (_PartitionPlan, _RawRowPartitionPlan
     for p, fragment in zip(partitions, fragments, strict=True):
         n_dims = len(p.sub_query.dimensions)
         aliases = dict(zip(p.sub_query.dimensions, fragment.columns[:n_dims], strict=True))
+        source_catalog = {cube.name: cube for cube in p.cubes}
+        for ref in p.sub_query.dimensions:
+            owner, resolved = resolve_field(ref, source_catalog)
+            aliases[f"{owner.name}.{resolved.name}"] = aliases[ref]
         dim_columns = {**p.dim_columns, **aliases}
         n_time = len(fragment.columns) - n_dims - len(p.sub_query.measures)
         if p.sub_query.time_dimension is not None and n_time:
@@ -1483,6 +1588,7 @@ def _build_partition_sub_query_raw_rows(
     partition_cubes: list[Cube],
     primary_partition: Dialect,
     bridges: list[_Bridge],
+    viewer: AuthContext | None,
 ) -> _RawRowPartitionPlan:
     partition_names = {c.name for c in partition_cubes}
     dialect = partition_cubes[0].dialect
@@ -1490,18 +1596,22 @@ def _build_partition_sub_query_raw_rows(
     raw_measure_columns: dict[str, tuple[str, str]] = {}
     ratio_measure_columns: dict[str, tuple[str, str, str, str]] = {}
     synthetic_dims: dict[str, list[Dimension]] = {}
-    projected_raw: set[tuple[str, str]] = set()
+    projected_raw: dict[tuple[str, str], str] = {}
+    measure_owners: dict[str, Cube] = {}
 
     def _register_raw(owner_cube_name: str, m: Measure) -> tuple[str, str]:
         is_count_star_no_filter = m.agg == "count" and m.sql.strip() == "*" and not m.filter
         if is_count_star_no_filter:
             return ("", "count")
-        raw_col = _raw_measure_col(m.name)
         key = (owner_cube_name, m.name)
-        if key not in projected_raw:
-            projected_raw.add(key)
-            raw_dim = Dimension(name=raw_col, sql=_projected_measure_sql(m), type="number")
-            synthetic_dims.setdefault(owner_cube_name, []).append(raw_dim)
+        raw_col = projected_raw.get(key)
+        if raw_col is None:
+            extra = synthetic_dims.setdefault(owner_cube_name, [])
+            raw_col = _synthetic_dimension_name(
+                catalog[owner_cube_name], _raw_measure_col(m.name), extra
+            )
+            projected_raw[key] = raw_col
+            extra.append(Dimension(name=raw_col, sql=_projected_measure_sql(m), type="number"))
         return (raw_col, m.agg)
 
     for ref in q.measures:
@@ -1512,8 +1622,15 @@ def _build_partition_sub_query_raw_rows(
                     f"Measure {ref!r} non-primary partition.", reason="measure_non_primary"
                 )
             continue
+        measure_owners.setdefault(owner.name, owner)
         m_name = field_of(ref)
         m = next(x for x in owner.measures if x.name == m_name)
+        if field_is_masked(m, viewer):
+            # No input is needed solely to emit a final mask. A separately
+            # authorized, unmasked catalog ratio may still require this
+            # measure internally, but must not supply the masked output.
+            raw_measure_columns[ref] = ("", "sum")
+            continue
         if m.agg == "ratio":
             assert m.numerator is not None and m.denominator is not None
             num_m = next(x for x in owner.measures if x.name == m.numerator)
@@ -1547,10 +1664,9 @@ def _build_partition_sub_query_raw_rows(
         if td_cube.name in partition_names:
             td_name = field_of(q.time_dimension.dimension)
             td_field = next(t for t in td_cube.time_dimensions if t.name == td_name)
-            raw_name = _raw_time_col(td_name)
-            synthetic_dims.setdefault(td_cube.name, []).append(
-                Dimension(name=raw_name, sql=td_field.sql, type="time")
-            )
+            time_dimensions = synthetic_dims.setdefault(td_cube.name, [])
+            raw_name = _synthetic_dimension_name(td_cube, _raw_time_col(td_name), time_dimensions)
+            time_dimensions.append(Dimension(name=raw_name, sql=td_field.sql, type="time"))
             time_col, time_grain = raw_name, q.time_dimension.granularity
             time_dim_ref = q.time_dimension.dimension
             sub_dimensions.append(f"{td_cube.name}.{raw_name}")
@@ -1571,17 +1687,16 @@ def _build_partition_sub_query_raw_rows(
 
     sub_filters = extra_filters
     sub_segments = [s for s in q.segments if cube_of(s) in partition_names]
+    partition_catalog = {cube.name: cube for cube in partition_cubes}
     bridge_columns: dict[str, str] = {}
     for b in bridges:
         if b.left_cube.name in partition_names:
             ref = f"{b.left_cube.name}.{b.left_dim}"
-            if ref not in sub_dimensions:
-                sub_dimensions.append(ref)
+            _append_dimension(sub_dimensions, ref, partition_catalog)
             bridge_columns[ref] = b.left_dim
         if b.right_cube.name in partition_names:
             ref = f"{b.right_cube.name}.{b.right_dim}"
-            if ref not in sub_dimensions:
-                sub_dimensions.append(ref)
+            _append_dimension(sub_dimensions, ref, partition_catalog)
             bridge_columns[ref] = b.right_dim
 
     for ref, (col, _) in raw_measure_columns.items():
@@ -1595,9 +1710,26 @@ def _build_partition_sub_query_raw_rows(
                     if qualified not in sub_dimensions:
                         sub_dimensions.append(qualified)
 
+    # Even a masked or COUNT(*) output depends on its owning relation's row
+    # bag, authorization and required filters. Keep that scan without exporting
+    # the protected expression, its NULLness, or its measure-local filter.
+    dimension_owners = {cube_of(ref) for ref in sub_dimensions}
+    presence_refs: list[str] = []
+    for owner_name in measure_owners:
+        if owner_name in dimension_owners:
+            continue
+        index = next(i for i, cube in enumerate(partition_cubes) if cube.name == owner_name)
+        cube = partition_cubes[index]
+        name = _synthetic_dimension_name(cube, "__row_presence")
+        presence = Dimension(name=name, sql="1", type="number")
+        partition_cubes[index] = cube.model_copy(
+            update={"dimensions": [*cube.dimensions, presence]}
+        )
+        presence_refs.append(f"{owner_name}.{name}")
+
     sub_query = SemanticQuery(
         measures=[],
-        dimensions=sub_dimensions,
+        dimensions=[*presence_refs, *sub_dimensions],
         filters=sub_filters,
         segments=sub_segments,
         ungrouped=True,
@@ -1646,36 +1778,42 @@ def _build_raw_rows_spec(
             time_alias = f"{td_name}_{plan.time_grain}"
         time_output = (time_alias, FragmentColumn(idx, plan.time_col), plan.time_grain)
 
-    measure_outputs: list[MeasureOutput] = []
-    for ref in q.measures:
-        idx = cube_to_idx[_resolve_field_to_cube(ref, catalog).name]
+    measure_outputs: dict[str, MeasureOutput] = {}
+    for position, ref in enumerate(q.measures, start=len(output_column_meta) - len(q.measures)):
+        owner, measure = resolve_field(ref, catalog)
+        assert isinstance(measure, Measure)
+        canonical_ref = f"{owner.name}.{measure.name}"
+        idx = cube_to_idx[owner.name]
         plan = partitions[idx]
         output_name = _output_name(q, ref)
-        meta = _output_meta(
-            next(m for m in output_column_meta if m.name == output_name), output_name
-        )
-        if ref in plan.ratio_measure_columns:
+        meta = _output_meta(output_column_meta[position], output_name)
+        if meta.masked:
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg="masked",
+                column_meta=meta,
+                mask_value=measure.mask_value,
+            )
+        elif ref in plan.ratio_measure_columns:
             num_col, num_agg, den_col, den_agg = plan.ratio_measure_columns[ref]
-            measure_outputs.append(
-                MeasureOutput(
-                    output_name=output_name,
-                    merge_agg="ratio",
-                    numerator=FragmentColumn(idx, num_col),
-                    denominator=FragmentColumn(idx, den_col),
-                    numerator_agg=_as_merge_agg(num_agg),
-                    denominator_agg=_as_merge_agg(den_agg),
-                    column_meta=meta,
-                )
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg="ratio",
+                numerator=FragmentColumn(idx, num_col),
+                denominator=FragmentColumn(idx, den_col),
+                numerator_agg=_as_merge_agg(num_agg),
+                denominator_agg=_as_merge_agg(den_agg),
+                column_meta=meta,
+                mask_value=measure.mask_value,
             )
         else:
             col, agg = plan.raw_measure_columns[ref]
-            measure_outputs.append(
-                MeasureOutput(
-                    output_name=output_name,
-                    merge_agg=_as_merge_agg(agg),
-                    source=FragmentColumn(idx, col),
-                    column_meta=meta,
-                )
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg=_as_merge_agg(agg),
+                source=FragmentColumn(idx, col),
+                column_meta=meta,
+                mask_value=measure.mask_value,
             )
 
     return _build_merge_spec(
@@ -1711,11 +1849,16 @@ def _merge_meta_for_dim(
                 unit=cm.unit,
                 display_unit=cm.display_unit,
                 format=cm.format,
+                storage_type=cm.storage_type,
+                masked=cm.masked,
+                ordinal=cm.ordinal,
             )
     return ColumnMeta(name=field_of(ref), kind="dimension")
 
 
-def _merge_meta_for_measure(ref: str, catalog: dict[str, Cube]) -> ColumnMeta:
+def _merge_meta_for_measure(
+    ref: str, catalog: dict[str, Cube], viewer: AuthContext | None
+) -> ColumnMeta:
     """Output ColumnMeta for a merged measure — carries the cube measure's
     unit/format so the merged result presents like a single-source query."""
     owner = _resolve_field_to_cube(ref, catalog)
@@ -1728,6 +1871,8 @@ def _merge_meta_for_measure(ref: str, catalog: dict[str, Cube]) -> ColumnMeta:
         unit=m.unit,
         display_unit=m.display_unit,
         format=m.format,
+        storage_type=infer_measure_storage_type(m.agg),
+        masked=field_is_masked(m, viewer),
     )
 
 
@@ -1738,6 +1883,7 @@ def _merge_output_columns(
     fragments: list[CompiledQuery],
     *,
     time_output: tuple[str, ColumnMeta] | None,
+    viewer: AuthContext | None,
 ) -> tuple[list[str], list[ColumnMeta]]:
     """The user-facing output columns + meta for a merged plan: dims, then
     the (mode-specific) time column, then measures. Shared by both
@@ -1755,7 +1901,7 @@ def _merge_output_columns(
     for r in q.measures:
         output_name = _output_name(q, r)
         columns.append(output_name)
-        meta.append(_output_meta(_merge_meta_for_measure(r, catalog), output_name))
+        meta.append(_output_meta(_merge_meta_for_measure(r, catalog, viewer), output_name))
     return columns, meta
 
 
@@ -1778,7 +1924,7 @@ def _compile_raw_rows(
 ) -> FederatedPlan:
     partitions = [
         _build_partition_sub_query_raw_rows(
-            q, catalog, list(grouped[b]), primary_partition, bridges
+            q, catalog, list(grouped[b]), primary_partition, bridges, viewer
         )
         for b in backend_order
     ]
@@ -1825,7 +1971,7 @@ def _compile_raw_rows(
             ColumnMeta(name=time_name, kind="time", display_name=time_name),
         )
     output_columns, output_column_meta = _merge_output_columns(
-        q, catalog, partitions, fragments, time_output=time_output
+        q, catalog, partitions, fragments, time_output=time_output, viewer=viewer
     )
 
     merge_spec = _build_raw_rows_spec(
@@ -1997,6 +2143,7 @@ def _detect_cross_backend_symmetric(
 def _compile_cross_backend_symmetric(
     q: SemanticQuery,
     sym: _CrossBackendSymmetric,
+    catalog: dict[str, Cube],
     *,
     context: dict[str, str] | None,
     group_by_alias: bool,
@@ -2043,7 +2190,7 @@ def _compile_cross_backend_symmetric(
     fragments: list[CompiledQuery] = [bridge_frag]
 
     bridges: list[BridgeJoin] = []
-    measure_outputs: list[MeasureOutput] = []
+    measure_outputs: dict[str, MeasureOutput] = {}
     for idx, fact in enumerate(sym.facts, start=1):
         fact_key_ref = f"{fact.cube.name}.{fact.key_dim}"
         fact_filters = [f for f in q.filters if cube_of(f.dimension) == fact.cube.name]
@@ -2063,20 +2210,22 @@ def _compile_cross_backend_symmetric(
             )
         )
         for ref in fact.measure_refs:
-            m_name = field_of(ref)
+            owner, measure = resolve_field(ref, catalog)
+            assert isinstance(measure, Measure)
+            canonical_ref = f"{owner.name}.{measure.name}"
+            m_name = measure.name
             output_name = _output_name(q, ref)
             meta = _output_meta(next(m for m in frag.column_meta if m.name == m_name), output_name)
             # Each fragment already aggregated to the conformed key; the merge
             # sums per group (identity when grouping by the key, a real fold
             # when grouping by a coarser bridge dimension). ``count`` reduces
             # to a sum-of-counts, exactly as the distributive path does.
-            measure_outputs.append(
-                MeasureOutput(
-                    output_name=output_name,
-                    merge_agg="sum",
-                    source=FragmentColumn(idx, m_name),
-                    column_meta=meta,
-                )
+            measure_outputs[canonical_ref] = MeasureOutput(
+                output_name=output_name,
+                merge_agg="masked" if meta.masked else "sum",
+                source=None if meta.masked else FragmentColumn(idx, m_name),
+                column_meta=meta,
+                mask_value=measure.mask_value,
             )
 
     dimension_outputs: list[DimensionOutput] = []
@@ -2094,15 +2243,16 @@ def _compile_cross_backend_symmetric(
             )
         )
 
-    _validate_having_targets(q.having, measure_outputs)
+    ordered_measures = _ordered_measure_outputs(q, catalog, measure_outputs)
+    having, order = _merge_output_clauses(q, catalog, dimension_outputs, measure_outputs)
 
     merge_spec = MergeSpec(
         primary_index=0,
         bridges=bridges,
         dimensions=dimension_outputs,
-        measures=measure_outputs,
-        having=list(q.having),
-        order_by=list(q.order),
+        measures=ordered_measures,
+        having=having,
+        order_by=order,
         limit=q.limit,
         offset=q.offset,
         mode="distributive",
@@ -2116,9 +2266,9 @@ def _compile_cross_backend_symmetric(
     )
 
     output_columns = [d.output_name for d in dimension_outputs]
-    output_columns += [m.output_name for m in measure_outputs]
+    output_columns += [m.output_name for m in ordered_measures]
     output_column_meta = [d.column_meta for d in dimension_outputs]
-    output_column_meta += [m.column_meta for m in measure_outputs]
+    output_column_meta += [m.column_meta for m in ordered_measures]
     return FederatedPlan(
         fragments=fragments,
         merge_spec=merge_spec,
@@ -2168,6 +2318,7 @@ def _merge_spec_dump(spec: MergeSpec) -> dict[str, object]:
                 "denominator": _fragment_column_dump(m.denominator),
                 "numerator_agg": m.numerator_agg,
                 "denominator_agg": m.denominator_agg,
+                "mask_value": m.mask_value,
             }
             for m in spec.measures
         ],
@@ -2260,6 +2411,7 @@ def _merge_spec_validate(data: dict[str, object]) -> MergeSpec:
                 denominator=_fragment_column_validate(item.get("denominator")),
                 numerator_agg=cast(MergeAgg | None, item.get("numerator_agg")),
                 denominator_agg=cast(MergeAgg | None, item.get("denominator_agg")),
+                mask_value=cast(str | None, item.get("mask_value")),
             )
             for item in cast(list[dict[str, object]], data.get("measures", []))
         ],
@@ -2391,6 +2543,26 @@ def compile_federated_query(
         )
     if len(backends_seen) > 1:
         _validate_federated_aliases(q, resolved)
+
+    if len(backends_seen) > 1:
+        # Input synonyms are not output aliases. Match native compilation's
+        # canonical, collision-aware output names while retaining explicit
+        # user aliases and original refs used by predicate routing.
+        collisions = output_column_collisions(
+            [dimension.name for _, dimension in resolved.dim_fields],
+            [measure.name for _, measure in resolved.measure_fields],
+        )
+        aliases = dict(q.aliases)
+        for ref, (cube, field) in chain(
+            zip(q.dimensions, resolved.dim_fields, strict=True),
+            zip(q.measures, resolved.measure_fields, strict=True),
+        ):
+            name = next(
+                (alias for alias, target in q.aliases.items() if target == ref),
+                output_alias(cube.name, field.name, collisions),
+            )
+            aliases[name] = ref
+        q = q.model_copy(update={"aliases": aliases})
 
     def build_query_analysis(
         fragments: Sequence[CompiledQuery],
@@ -2567,7 +2739,10 @@ def compile_federated_query(
                     None,
                 )
                 operation = logical_measure.agg if logical_measure is not None else "measure"
-                if output.merge_agg == "avg_recomposed":
+                if output.merge_agg == "masked":
+                    recipe = "masked_constant"
+                    refs: tuple[str, ...] = ()
+                elif output.merge_agg == "avg_recomposed":
                     operation = "avg"
                     recipe = _MEAN_STATE_RECIPE
                     refs = tuple(
@@ -2601,11 +2776,15 @@ def compile_federated_query(
                     else:
                         recipe = f"fragment_{output.merge_agg}"
                 source_columns = (
-                    output.source,
-                    output.sum_source,
-                    output.count_source,
-                    output.numerator,
-                    output.denominator,
+                    ()
+                    if output.merge_agg == "masked"
+                    else (
+                        output.source,
+                        output.sum_source,
+                        output.count_source,
+                        output.numerator,
+                        output.denominator,
+                    )
                 )
                 source_indices = {
                     source.fragment_index for source in source_columns if source is not None
@@ -2713,6 +2892,7 @@ def compile_federated_query(
                 plan = _compile_cross_backend_symmetric(
                     q,
                     sym,
+                    catalog,
                     context=context,
                     group_by_alias=group_by_alias,
                     having_alias=having_alias,
@@ -2814,7 +2994,7 @@ def compile_federated_query(
             td_alias = td_col
         time_output = (td_alias, dc_replace(td_meta, name=td_alias))
     output_columns, output_column_meta = _merge_output_columns(
-        q, catalog, partitions, fragments, time_output=time_output
+        q, catalog, partitions, fragments, time_output=time_output, viewer=viewer
     )
     merge_spec = _build_distributive_spec(
         q,

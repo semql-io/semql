@@ -15,6 +15,7 @@ from typing import cast
 import duckdb
 import pytest
 from semql import (
+    AuthContext,
     CompileError,
     Cube,
     Dialect,
@@ -26,6 +27,8 @@ from semql import (
     SemanticQuery,
     compile_federated_query,
 )
+from semql.errors import UnknownIdentifierError
+from semql.federate import FederationMode
 from semql.spec import BoolExpr
 from semql_engine import AdapterResult, Engine
 
@@ -76,6 +79,128 @@ def _customers(dialect: Dialect = Dialect.BIGQUERY) -> Cube:
 
 def _catalog() -> dict[str, Cube]:
     return {c.name: c for c in (_orders(), _customers())}
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_foreign_hidden_dimension_alias_refuses_before_residual_projection(
+    mode: str, flat: bool
+) -> None:
+    catalog = _catalog()
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": ["territory"], "required_roles": ["admin"]})
+                if dimension.name == "region"
+                else dimension
+                for dimension in customers.dimensions
+            ]
+        }
+    )
+    predicate = Filter(dimension="customers.territory", op="eq", values=["PRIVATE_VALUE"])
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        filters=[predicate] if flat else [],
+        where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+    )
+    with pytest.raises(UnknownIdentifierError) as error:
+        compile_federated_query(
+            query,
+            catalog,
+            viewer=AuthContext(viewer_id="reader"),
+            mode=cast(FederationMode, mode),
+        )
+    payload = str(error.value.to_payload())
+    assert "PRIVATE_VALUE" not in payload
+    assert "region" not in payload
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("selected", ["customers.region", "customers.territory"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_residual_alias_dependency_reuses_selected_semantic_coordinate(
+    mode: str, selected: str, flat: bool
+) -> None:
+    catalog = _catalog()
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": ["territory"]})
+                if dimension.name == "region"
+                else dimension
+                for dimension in customers.dimensions
+            ]
+        }
+    )
+    filtered = "customers.territory" if selected == "customers.region" else "customers.region"
+    predicate = Filter(dimension=filtered, op="eq", values=["EU"])
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=[selected],
+            measures=["orders.revenue"],
+            aliases={"area": selected},
+            filters=[predicate] if flat else [],
+            where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    assert plan.columns == ["area", "revenue"]
+    assert [output.sql_alias for output in plan.analysis.outputs] == plan.columns
+    for clause in plan.merge_spec.cross_partition_clauses:
+        for _negated, idx, column, _op, _values in clause:
+            assert plan.fragments[idx].columns.count(column) == 1
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_duplicate_user_dimension_synonyms_remain_rejected(mode: str) -> None:
+    catalog = _catalog()
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": ["territory"]})
+                if dimension.name == "region"
+                else dimension
+                for dimension in customers.dimensions
+            ]
+        }
+    )
+    with pytest.raises(CompileError):
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["customers.region", "customers.territory"],
+                measures=["orders.revenue"],
+            ),
+            catalog,
+            mode=cast(FederationMode, mode),
+        )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_ambiguous_bare_input_order_requires_a_selected_field_qualifier(mode: str) -> None:
+    catalog = _catalog()
+    orders = catalog["orders"]
+    catalog["orders"] = orders.model_copy(
+        update={
+            "dimensions": [
+                *orders.dimensions,
+                Dimension(name="region", sql="{o}.status", type="string"),
+            ]
+        }
+    )
+    with pytest.raises(CompileError):
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["orders.region", "customers.region"],
+                measures=["orders.revenue"],
+                order=[("region", "asc")],
+            ),
+            catalog,
+            mode=cast(FederationMode, mode),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -212,8 +337,6 @@ def test_distributive_where_engine_end_to_end_matches_reference() -> None:
 @pytest.mark.parametrize("owner", ["orders", "customers"])
 @pytest.mark.parametrize("flat", [False, True])
 def test_required_filters_keep_original_flat_contract(mode: str, owner: str, flat: bool) -> None:
-    from semql.federate import FederationMode
-
     catalog = _catalog()
     field = "status" if owner == "orders" else "tier"
     value = "paid" if owner == "orders" else "gold"

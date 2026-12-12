@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 import duckdb
@@ -29,7 +30,13 @@ from semql import (
     SemiJoin,
     compile_semi_join_query,
 )
-from semql_engine import AdapterResult, DuckDBAdapter, Engine, run_semi_join
+from semql_engine import (
+    AdapterResult,
+    DuckDBAdapter,
+    Engine,
+    ExecutionContractError,
+    run_semi_join,
+)
 
 
 class _DialectTranslatingAdapter:
@@ -126,6 +133,26 @@ def _semi_join_query(op: str = "in") -> SemanticQuery:
             )
         ],
     )
+
+
+@pytest.mark.parametrize("stale", ["wrapper", "inner", "later_inner"])
+def test_stale_semi_join_artifacts_refuse_before_any_inner_io(stale: str) -> None:
+    plan = compile_semi_join_query(_semi_join_query(), _catalog())
+    if stale == "wrapper":
+        plan = replace(plan, version=99)
+    elif stale == "inner":
+        plan = replace(plan, inner_plans=(replace(plan.inner_plans[0], version=3),))
+    else:
+        plan = replace(
+            plan,
+            inner_plans=(plan.inner_plans[0], replace(plan.inner_plans[0], version=3)),
+            bindings=(plan.bindings[0], plan.bindings[0]),
+        )
+    # No adapters: a premature first-stage execution would fail differently,
+    # including when an empty first IN could otherwise hide a stale later plan.
+    with pytest.raises(ExecutionContractError) as error:
+        run_semi_join(plan, Engine())
+    assert error.value.reason == "artifact_version_unsupported"
 
 
 def test_semi_join_restricts_outer_to_inner_value_list(

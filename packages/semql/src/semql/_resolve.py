@@ -121,23 +121,55 @@ def resolve_field(
             valid_alternatives=alternatives,
         )
     cube = catalog[cube_name]
-    for m in cube.measures:
-        if m.name == field_name:
-            return cube, m
-    for d in cube.dimensions:
-        if d.name == field_name or field_name in d.aliases:
-            return cube, d
-    for td in cube.time_dimensions:
-        if td.name == field_name:
-            return cube, td
-    for seg in cube.segments:
-        if seg.name == field_name:
-            return cube, seg
+    field = find_field(cube, field_name)
+    if field is not None:
+        return cube, field
+    raise unknown_field_error(cube, field_name)
+
+
+def find_field(cube: Cube, field_name: str) -> Measure | Dimension | TimeDimension | Segment | None:
+    """Canonical declarations take precedence over dimension input synonyms."""
+    for measure in cube.measures:
+        if measure.name == field_name:
+            return measure
+    for dimension in cube.dimensions:
+        if dimension.name == field_name:
+            return dimension
+    for time_dimension in cube.time_dimensions:
+        if time_dimension.name == field_name:
+            return time_dimension
+    for segment in cube.segments:
+        if segment.name == field_name:
+            return segment
+    for dimension in cube.dimensions:
+        if field_name in dimension.aliases:
+            return dimension
+    return None
+
+
+def field_reference_matches(
+    reference: str, cube: Cube, field: Measure | Dimension | TimeDimension
+) -> bool:
+    """Match a selected declaration, preserving canonical-first input resolution."""
+    if is_qualified(reference):
+        parsed = parse_qualified_ref(reference)
+        if parsed.cube != cube.name:
+            return False
+        name = parsed.field
+    else:
+        name = reference
+    resolved = find_field(cube, name)
+    return resolved is not None and type(resolved) is type(field) and resolved.name == field.name
+
+
+def unknown_field_error(cube: Cube, field_name: str) -> UnknownIdentifierError:
+    """Build an unknown-field diagnostic without attempting another resolution."""
+    cube_name = cube.name
     hint = closest_match(field_name, cube.field_names())
     alternatives = difflib.get_close_matches(field_name, list(cube.field_names()), n=3, cutoff=0.4)
     known = ", ".join(sorted(cube.field_names()))
     suffix = f" Did you mean {hint!r}?" if hint else ""
-    raise UnknownIdentifierError(
+    return UnknownIdentifierError(
         f"Unknown field {field_name!r} on cube {cube_name!r}. Known fields: {known}.{suffix}",
         kind="field",
         name=field_name,

@@ -8,6 +8,7 @@ named database/schema. No SQL rewriting or placeholder translation is used.
 
 from __future__ import annotations
 
+import asyncio
 import collections.abc
 import dataclasses
 import json
@@ -64,7 +65,15 @@ from semql.model import DimTypeLiteral
 from semql.parse import parse_sql_statement
 from semql.spec import DecimalLiteral, FilterOp, PartitionRank, RankOrder
 from semql.unparse import query_to_sql
-from semql_engine import AdapterResult, DBAPIAdapter, DuckDBAdapter, DuckDBMergeEngine, Engine
+from semql_engine import (
+    AdapterResult,
+    AsyncEngine,
+    DBAPIAdapter,
+    DuckDBAdapter,
+    DuckDBMergeEngine,
+    Engine,
+    to_async_adapter,
+)
 from semql_engine.adapter import Adapter
 from semql_engine.cohort import run_cohort
 from sqlglot import exp, parse_one
@@ -582,6 +591,464 @@ def test_compare_missing_prior_null_and_delta_policy(backend: _Backend) -> None:
     assert rows[0]["amount_pct_change"] is None
 
 
+@pytest.fixture
+def measure_mask_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Adapter]]:
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("masked federation uses a native PostgreSQL/ClickHouse primary")
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        measures=[
+            Measure(name="amount", sql="{e}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="present", sql="{e}.amount", agg="count"),
+            Measure(name="mean", sql="{e}.amount", agg="avg"),
+            Measure(name="filtered_n", sql="*", agg="count", filter="{e}.amount >= 20"),
+            Measure(name="share", sql="", agg="ratio", numerator="amount", denominator="n"),
+            Measure(name="public_share", sql="", agg="ratio", numerator="amount", denominator="n"),
+        ],
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+    )
+    regions = Cube(
+        name="regions",
+        table="mask_regions",
+        alias="r",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{r}.id", type="string"),
+            Dimension(name="label", sql="{r}.label", type="string", aliases=["territory"]),
+        ],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE mask_regions (id VARCHAR, label VARCHAR)")
+        connection.execute(
+            "INSERT INTO mask_regions VALUES ('A','Shared'),('B','Shared'),('Z','Null')"
+        )
+        yield {"events": events, "regions": regions}, DuckDBAdapter(connection)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'", "'0'"])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("execution", ["sync-merge", "async-inline"])
+def test_masked_federated_measures_apply_final_constants_without_protected_inputs(
+    backend: _Backend,
+    measure_mask_sources: tuple[dict[str, Cube], Adapter],
+    mode: str,
+    mask_value: str | None,
+    empty: bool,
+    grouped: bool,
+    execution: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    original, lookup = measure_mask_sources
+    catalog = dict(original)
+    events = catalog["events"]
+    catalog["events"] = events.model_copy(
+        update={
+            "measures": [
+                measure.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                for measure in events.measures
+            ]
+        }
+    )
+    measures = ["events.amount", "events.n", "events.present", "events.mean", "events.filtered_n"]
+    if mode == "raw_rows":
+        measures.append("events.share")
+    query = SemanticQuery(
+        measures=measures,
+        dimensions=["regions.label"] if grouped else [],
+        aliases={"hidden_total": "events.amount"},
+        filters=[
+            Filter(dimension="regions.id", op="not_null"),
+            *([Filter(dimension="events.region", op="eq", values=["missing"])] if empty else []),
+        ],
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+    )
+    source = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    source_result = backend.adapter.execute(source.sql, source.params)
+    # All numeric measures are protected; the only permissible source values
+    # here are bridge labels and mask constants, not amounts or input NULLness.
+    assert all(
+        value is None or isinstance(value, str) for row in source_result.rows for value in row
+    )
+    plan = FederatedPlan.model_validate(plan.model_dump())
+    if execution == "sync-merge":
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, lookup)
+        result = engine.run(plan)
+    else:
+        async_engine = AsyncEngine()
+        async_engine.register(backend.dialect, to_async_adapter(backend.adapter))
+        async_engine.register(Dialect.DUCKDB, to_async_adapter(lookup))
+        result = asyncio.run(async_engine.run(plan))
+    constant = mask_value.strip("'\"") if mask_value is not None else None
+    masks = (constant,) * len(measures)
+    expected = ([] if empty else [("Shared", *masks), ("Null", *masks)]) if grouped else [masks]
+    assert Counter(tuple(row) for row in result.rows) == Counter(expected)
+    assert [meta.name for meta in result.column_meta] == result.columns
+    assert all(meta.masked for meta in result.column_meta if meta.kind == "measure")
+
+
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_unmasked_catalog_ratio_keeps_authorized_operands_separate_from_masked_outputs(
+    backend: _Backend,
+    measure_mask_sources: tuple[dict[str, Cube], Adapter],
+    mask_value: str | None,
+    empty: bool,
+) -> None:
+    from semql.federate import FederatedPlan
+
+    original, lookup = measure_mask_sources
+    catalog = dict(original)
+    events = catalog["events"]
+    catalog["events"] = events.model_copy(
+        update={
+            "measures": [
+                measure.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if measure.name in ("amount", "n")
+                else measure
+                for measure in events.measures
+            ]
+        }
+    )
+    query = SemanticQuery(
+        measures=["events.amount", "events.n", "events.public_share"],
+        filters=[
+            Filter(dimension="regions.id", op="not_null"),
+            *([Filter(dimension="events.region", op="eq", values=["missing"])] if empty else []),
+        ],
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode="raw_rows",
+    )
+    engine = Engine(merge_engine=DuckDBMergeEngine())
+    engine.register(backend.dialect, backend.adapter)
+    engine.register(Dialect.DUCKDB, lookup)
+    result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+    # The explicit public ratio authorizes its internal aggregate computation,
+    # not returning either operand's protected standalone output.
+    mask = mask_value.strip("'\"") if mask_value is not None else None
+    assert result.rows == [(mask, mask, None if empty else 30.0)]
+    assert [meta.masked for meta in result.column_meta] == [True, True, False]
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize("mask_measure", [False, True])
+@pytest.mark.parametrize("canonical_dimension", [False, True])
+def test_measure_mask_identity_survives_dimension_synonyms_and_output_collisions(
+    backend: _Backend,
+    measure_mask_sources: tuple[dict[str, Cube], Adapter],
+    mode: str,
+    mask_value: str | None,
+    mask_measure: bool,
+    canonical_dimension: bool,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, lookup = measure_mask_sources
+    catalog = dict(original)
+    events = catalog["events"]
+    catalog["events"] = events.model_copy(
+        update={
+            "measures": [
+                measure.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"] if mask_measure else [],
+                        "mask_value": mask_value,
+                    }
+                )
+                if measure.name == "amount"
+                else measure
+                for measure in events.measures
+            ]
+        }
+    )
+    regions = catalog["regions"]
+    catalog["regions"] = regions.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(
+                    update={
+                        "name": "amount" if canonical_dimension else "label",
+                        "aliases": [] if canonical_dimension else ["amount"],
+                        "required_roles": ["reader"],
+                        "mask_roles": [] if mask_measure else ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if dimension.name == "label"
+                else dimension
+                for dimension in regions.dimensions
+            ]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["regions.amount"],
+        measures=["events.amount"],
+        order=[("events.amount", "desc")],
+        having=(
+            [Filter(dimension="events.amount", op="gte", values=[100])] if not mask_measure else []
+        ),
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+    )
+    engine = Engine(merge_engine=DuckDBMergeEngine())
+    engine.register(backend.dialect, backend.adapter)
+    engine.register(Dialect.DUCKDB, lookup)
+    result = engine.run(plan)
+    mask = mask_value.strip("'\"") if mask_value is not None else None
+    expected = [("Shared", mask), ("Null", mask)] if mask_measure else [(mask, 150)]
+    assert Counter(tuple(row) for row in result.rows) == Counter(expected)
+    assert result.columns == (
+        ["regions_amount", "events_amount"] if canonical_dimension else ["label", "amount"]
+    )
+    assert [meta.kind for meta in result.column_meta] == ["dimension", "measure"]
+    assert [meta.masked for meta in result.column_meta] == [not mask_measure, mask_measure]
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("collision", "custom_aliases", "selected", "order_ref", "ordered_measure"),
+    [
+        (False, False, "territory", "territory", False),
+        (False, False, "label", "regions.territory", False),
+        (False, False, "territory", "regions.label", False),
+        (False, True, "territory", "territory", False),
+        (False, True, "territory", "area", False),
+        (False, True, "territory", "n", True),
+        (False, True, "territory", "net", True),
+        (True, False, "territory", "events.n", True),
+        (True, False, "territory", "territory", False),
+        (True, False, "territory", "regions_n", False),
+        (True, True, "territory", "net", True),
+    ],
+)
+def test_federated_having_and_order_keep_logical_identity_and_resolve_physical_aliases(
+    backend: _Backend,
+    measure_mask_sources: tuple[dict[str, Cube], Adapter],
+    mode: str,
+    collision: bool,
+    custom_aliases: bool,
+    selected: str,
+    order_ref: str,
+    ordered_measure: bool,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    original, lookup = measure_mask_sources
+    catalog = dict(original)
+    regions = catalog["regions"]
+    if collision:
+        catalog["regions"] = regions.model_copy(
+            update={
+                "dimensions": [
+                    dimension.model_copy(update={"name": "n"})
+                    if dimension.name == "label"
+                    else dimension
+                    for dimension in regions.dimensions
+                ]
+            }
+        )
+    selected_ref = f"regions.{selected}"
+    query = SemanticQuery(
+        dimensions=[selected_ref],
+        measures=["events.amount", "events.n"],
+        aliases={"area": selected_ref, "net": "events.n"} if custom_aliases else {},
+        having=[Filter(dimension="events.n", op="gte", values=[1])],
+        order=[(order_ref, "desc" if ordered_measure else "asc")],
+    )
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    engine = Engine(merge_engine=DuckDBMergeEngine())
+    engine.register(backend.dialect, backend.adapter)
+    engine.register(Dialect.DUCKDB, lookup)
+    result = engine.run(restored)
+    expected = [("Shared", 150, 4), ("Null", None, 1)]
+    if not ordered_measure:
+        expected.reverse()
+    assert result.rows == expected
+    dimension_output = "area" if custom_aliases else "regions_n" if collision else "label"
+    measure_output = "net" if custom_aliases else "events_n" if collision else "n"
+    assert result.columns == [dimension_output, "amount", measure_output]
+    assert restored.merge_spec.having[0].dimension == f"events.{measure_output}"
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert result.analysis.result is not None
+    nodes = {node.node_id: node for node in result.analysis.nodes}
+    (predicate_id,) = result.analysis.result.predicate_ids
+    assert nodes[predicate_id].catalog_ref == "events.n"
+    assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == "events.n"
+    ((ordered_id, direction),) = result.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == (
+        "events.n" if ordered_measure else "regions.n" if collision else "regions.label"
+    )
+    assert direction == ("desc" if ordered_measure else "asc")
+
+
+@pytest.mark.parametrize("agg", ["sum", "count"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize("boundary", ["population", "required_filter", "scope"])
+def test_masked_raw_measure_retains_owning_relation_and_security_on_intermediate_bridges(
+    backend: _Backend, agg: str, mask_value: str | None, boundary: str
+) -> None:
+    from semql.model import AggLiteral
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("intermediate native joins use PostgreSQL/ClickHouse plus DuckDB lookup")
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        base_predicate="{e}.amount < 80",
+        required_filters=["region"] if boundary == "required_filter" else [],
+        scope="allowed_events" if boundary == "scope" else None,
+        measures=[
+            Measure(
+                name="protected",
+                sql="{e}.amount" if agg == "sum" else "*",
+                agg=cast(AggLiteral, agg),
+                required_roles=["reader"],
+                mask_roles=["reader"],
+                mask_value=mask_value,
+            )
+        ],
+        dimensions=[
+            Dimension(name="region", sql="{e}.region", type="string", aliases=["__row_presence"])
+        ],
+        joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+    )
+    regions = Cube(
+        name="regions",
+        table=f"{backend.prefix}regions",
+        alias="r",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="id", sql="{r}.id", type="string")],
+        joins=[Join(to="companies", on="{r}.id = {b}.id", relationship="many_to_one")],
+    )
+    companies = Cube(
+        name="companies",
+        table="mask_companies",
+        alias="b",
+        dialect=Dialect.DUCKDB,
+        dimensions=[
+            Dimension(name="id", sql="{b}.id", type="string"),
+            Dimension(name="label", sql="{b}.label", type="string"),
+        ],
+    )
+    query = SemanticQuery(
+        dimensions=["regions.id", "companies.label"],
+        measures=["events.protected"],
+        filters=(
+            [Filter(dimension="events.__row_presence", op="eq", values=["A"])]
+            if boundary == "population"
+            else []
+        ),
+    )
+    catalog = {cube.name: cube for cube in (events, regions, companies)}
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+    if boundary != "population":
+        with pytest.raises(CompileError):
+            compile_federated_query(query, catalog, viewer=viewer, mode="raw_rows")
+        return
+    plan = compile_federated_query(query, catalog, viewer=viewer, mode="raw_rows")
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE mask_companies (id VARCHAR, label VARCHAR)")
+        connection.execute(
+            "INSERT INTO mask_companies VALUES "
+            "('A','Group'),('B','Group'),('Z','Group'),('C','Group'),"
+            "('Absent','Group'),('Hidden','Group')"
+        )
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        result = engine.run(plan)
+    mask = mask_value.strip("'\"") if mask_value is not None else None
+    assert result.rows == [("A", "Group", mask)]
+    source = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    source_rows = backend.adapter.execute(source.sql, source.params).rows
+    assert all(value not in (10, 20, 30, 90) for row in source_rows for value in row)
+
+
+@pytest.mark.parametrize("dependency", ["measure", "time"])
+def test_raw_internal_coordinates_do_not_shadow_dimension_input_synonyms(
+    backend: _Backend,
+    measure_mask_sources: tuple[dict[str, Cube], Adapter],
+    dependency: str,
+) -> None:
+    original, lookup = measure_mask_sources
+    catalog = dict(original)
+    events = catalog["events"]
+    synonym = "__rm_amount" if dependency == "measure" else "__rt_at"
+    catalog["events"] = events.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": [synonym]})
+                for dimension in events.dimensions
+            ],
+            "time_dimensions": [TimeDimension(name="at", sql="{e}.occurred_at")],
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["regions.label"],
+        measures=["events.amount"],
+        filters=[Filter(dimension=f"events.{synonym}", op="eq", values=["A"])],
+        time_dimension=(
+            TimeWindow(dimension="events.at", granularity="day", range=("2024-01-01", "2024-01-05"))
+            if dependency == "time"
+            else None
+        ),
+    )
+    plan = compile_federated_query(query, catalog, mode="raw_rows")
+    engine = Engine(merge_engine=DuckDBMergeEngine())
+    engine.register(backend.dialect, backend.adapter)
+    engine.register(Dialect.DUCKDB, lookup)
+    result = engine.run(plan)
+    if dependency == "measure":
+        assert result.rows == [("Shared", 60)]
+    else:
+        assert Counter((row[0], str(row[1])[:10], row[2]) for row in result.rows) == Counter(
+            [("Shared", "2024-01-01", 30), ("Shared", "2024-01-03", 30)]
+        )
+
+
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
 def test_real_source_federation_aliases_and_average(backend: _Backend, mode: str) -> None:
     if backend.dialect == Dialect.DUCKDB:
@@ -672,6 +1139,242 @@ def test_real_source_federation_aliases_and_average(backend: _Backend, mode: str
         )
     finally:
         local.close()
+
+
+@pytest.mark.parametrize(
+    ("custom_aliases", "order_ref", "ordered_measure"),
+    [
+        (False, "territory", False),
+        (False, "regions.territory", False),
+        (False, "worklog.total", True),
+        (False, "worklog_total", True),
+        (True, "territory", False),
+        (True, "area", False),
+        (True, "effort", True),
+        (True, "worklog.total", True),
+    ],
+)
+def test_symmetric_having_and_order_resolve_collisions_without_rewriting_analysis(
+    backend: _Backend, custom_aliases: bool, order_ref: str, ordered_measure: bool
+) -> None:
+    from semql.federate import FederatedPlan
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("symmetric alias cells need a native fact and a DuckDB fact/bridge")
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        measures=[Measure(name="total", sql="{e}.amount", agg="sum")],
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+    )
+    worklog = Cube(
+        name="worklog",
+        table="alias_worklog",
+        alias="w",
+        dialect=Dialect.DUCKDB,
+        measures=[Measure(name="total", sql="{w}.hours", agg="sum")],
+        dimensions=[Dimension(name="region", sql="{w}.region", type="string")],
+        joins=[Join(to="regions", on="{w}.region = {r}.id", relationship="many_to_one")],
+    )
+    regions = Cube(
+        name="regions",
+        table="alias_regions",
+        alias="r",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        base_predicate="{r}.id <> 'Hidden'",
+        dimensions=[Dimension(name="id", sql="{r}.id", type="string", aliases=["territory"])],
+    )
+    query = SemanticQuery(
+        dimensions=["regions.id"],
+        measures=["events.total", "worklog.total"],
+        aliases=(
+            {"area": "regions.id", "sales": "events.total", "effort": "worklog.total"}
+            if custom_aliases
+            else {}
+        ),
+        having=[Filter(dimension="worklog.total", op="gte", values=[5])],
+        order=[(order_ref, "desc")],
+    )
+    plan = compile_federated_query(query, {cube.name: cube for cube in (events, worklog, regions)})
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE alias_regions (id VARCHAR)")
+        local.execute(
+            "INSERT INTO alias_regions VALUES ('A'),('B'),('C'),('Z'),('Absent'),('Hidden')"
+        )
+        local.execute("CREATE TABLE alias_worklog (region VARCHAR, hours DOUBLE)")
+        local.execute("INSERT INTO alias_worklog VALUES ('A',8),('C',5),('Hidden',99)")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        result = engine.run(restored)
+    expected = [("A", 60, 8), ("C", None, 5)]
+    if not ordered_measure:
+        expected.reverse()
+    assert result.rows == expected
+    assert result.columns == (
+        ["area", "sales", "effort"] if custom_aliases else ["id", "events_total", "worklog_total"]
+    )
+    assert restored.merge_spec.having[0].dimension == (
+        "worklog.effort" if custom_aliases else "worklog.worklog_total"
+    )
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert result.analysis.result is not None
+    nodes = {node.node_id: node for node in result.analysis.nodes}
+    (predicate_id,) = result.analysis.result.predicate_ids
+    assert nodes[predicate_id].catalog_ref == "worklog.total"
+    ((ordered_id, direction),) = result.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == ("worklog.total" if ordered_measure else "regions.id")
+    assert direction == "desc"
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("custom_aliases", [False, True])
+@pytest.mark.parametrize("clause", ["having", "order", "both"])
+def test_interleaved_symmetric_measures_preserve_identity_rows_metadata_and_clauses(
+    backend: _Backend, mode: str, custom_aliases: bool, clause: str
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("interleaved facts use a native fact and a DuckDB fact/bridge")
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        measures=[
+            Measure(
+                name="amount",
+                sql="{e}.amount",
+                agg="sum",
+                display_name="Revenue",
+                unit="currency",
+            ),
+            Measure(name="n", sql="*", agg="count", display_name="Orders", unit="count"),
+        ],
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+    )
+    worklog = Cube(
+        name="worklog",
+        table="interleaved_worklog",
+        alias="w",
+        dialect=Dialect.DUCKDB,
+        measures=[
+            Measure(
+                name="hours",
+                sql="{w}.hours",
+                agg="sum",
+                display_name="Effort",
+                unit="hours",
+            )
+        ],
+        dimensions=[Dimension(name="region", sql="{w}.region", type="string")],
+        joins=[Join(to="regions", on="{w}.region = {r}.id", relationship="many_to_one")],
+    )
+    regions = Cube(
+        name="regions",
+        table="interleaved_regions",
+        alias="r",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[Dimension(name="id", sql="{r}.id", type="string", display_name="Region")],
+    )
+    query = SemanticQuery(
+        dimensions=["regions.id"],
+        measures=["events.amount", "worklog.hours", "events.n"],
+        aliases=(
+            {
+                "area": "regions.id",
+                "sales": "events.amount",
+                "effort": "worklog.hours",
+                "observations": "events.n",
+            }
+            if custom_aliases
+            else {}
+        ),
+        filters=[Filter(dimension="regions.id", op="in", values=["A", "C"])],
+        having=(
+            [
+                Filter(
+                    dimension="worklog.hours",
+                    op="gte",
+                    values=[5 if clause == "having" else 2],
+                )
+            ]
+            if clause != "order"
+            else []
+        ),
+        order=[("worklog.hours", "desc")] if clause != "having" else [],
+    )
+    plan = compile_federated_query(
+        query,
+        {cube.name: cube for cube in (events, worklog, regions)},
+        mode=cast(FederationMode, mode),
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE interleaved_regions (id VARCHAR)")
+        local.execute("INSERT INTO interleaved_regions VALUES ('A'),('B'),('C'),('Z'),('Absent')")
+        local.execute("CREATE TABLE interleaved_worklog (region VARCHAR, hours DOUBLE)")
+        # Hours rank in the opposite direction to the events count, and the
+        # worklog-only entity must survive HAVING on its own measure.
+        local.execute("INSERT INTO interleaved_worklog VALUES ('A',2),('C',9)")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        result = engine.run(restored)
+    expected: list[tuple[str, int | None, int, int | None]] = [("C", None, 9, None)]
+    if clause != "having":
+        expected.append(("A", 60, 2, 3))
+    assert result.rows == expected
+    names = (
+        ["area", "sales", "effort", "observations"]
+        if custom_aliases
+        else ["id", "amount", "hours", "n"]
+    )
+    assert result.columns == names
+    assert [
+        (meta.name, meta.kind, meta.display_name, meta.unit, meta.storage_type, meta.masked)
+        for meta in result.column_meta
+    ] == [
+        (names[0], "dimension", "Region", None, "string", False),
+        (names[1], "measure", "Revenue", "currency", "number", False),
+        (names[2], "measure", "Effort", "hours", "number", False),
+        (names[3], "measure", "Orders", "count", "integer", False),
+    ]
+    assert [output.sql_alias for output in result.analysis.outputs] == names
+    nodes = {node.node_id: node for node in result.analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in result.analysis.outputs] == [
+        "regions.id",
+        "events.amount",
+        "worklog.hours",
+        "events.n",
+    ]
+    assert result.analysis.result is not None
+    if clause != "order":
+        (predicate_id,) = result.analysis.result.predicate_ids
+        assert nodes[predicate_id].catalog_ref == "worklog.hours"
+        assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == "worklog.hours"
+        assert restored.merge_spec.having[0].dimension == (
+            "worklog.effort" if custom_aliases else "worklog.hours"
+        )
+    else:
+        assert result.analysis.result.predicate_ids == ()
+    if clause != "having":
+        ((ordered_id, direction),) = result.analysis.result.order
+        assert nodes[ordered_id].catalog_ref == "worklog.hours"
+        assert direction == "desc"
+        assert restored.merge_spec.order_by == [
+            ("worklog.effort" if custom_aliases else "worklog.hours", "desc")
+        ]
+    else:
+        assert result.analysis.result.order == ()
 
 
 @pytest.mark.parametrize("exclude_b", [False, True])
@@ -2203,6 +2906,186 @@ def residual_sources(
         engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
         engine.register(backend.dialect, backend.adapter)
         yield {cube.name: cube for cube in (facts, customers, companies)}, engine
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("selected_alias", [False, True])
+@pytest.mark.parametrize("flat", [False, True])
+def test_native_foreign_dimension_synonyms_reuse_residual_coordinate(
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    selected_alias: bool,
+    flat: bool,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": ["territory"]})
+                if dimension.name == "region"
+                else dimension
+                for dimension in customers.dimensions
+            ]
+        }
+    )
+    selected = "customers.territory" if selected_alias else "customers.region"
+    filtered = "customers.region" if selected_alias else "customers.territory"
+    predicate = Filter(dimension=filtered, op="eq", values=["Shared"])
+    query = SemanticQuery(
+        dimensions=[selected],
+        aliases={"area": selected},
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[predicate] if flat else [],
+        where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+    )
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    result = engine.run(plan)
+    assert result.columns == ["area", "amount", "n"]
+    assert result.rows == [("Shared", 60, 4)]
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_foreign_canonical_dimension_identity_cannot_redirect_through_an_earlier_alias(
+    residual_sources: tuple[dict[str, Cube], Engine], mode: str, flat: bool
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                Dimension(
+                    name="decoy",
+                    sql="{c}.tier",
+                    type="string",
+                    aliases=["region"],
+                    required_roles=["admin"],
+                ),
+                *[
+                    dimension.model_copy(update={"aliases": ["territory"]})
+                    if dimension.name == "region"
+                    else dimension
+                    for dimension in customers.dimensions
+                ],
+            ]
+        }
+    )
+    predicate = Filter(dimension="customers.territory", op="eq", values=["Shared"])
+    query = SemanticQuery(
+        dimensions=["customers.id"],
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[predicate] if flat else [],
+        where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+    )
+    result = engine.run(
+        compile_federated_query(
+            query,
+            catalog,
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=cast(FederationMode, mode),
+        )
+    )
+    assert Counter(tuple(row) for row in result.rows) == Counter(
+        [(10, 10, 2), (11, 20, 1), (12, 30, 1)]
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_masked_foreign_dimension_alias_keeps_truth_but_never_exports_its_value(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    mask_value: str | None,
+    flat: bool,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(
+                    update={"aliases": ["classification"], "mask_value": mask_value}
+                )
+                if dimension.name == "tier"
+                else dimension
+                for dimension in customers.dimensions
+            ]
+        }
+    )
+    predicate = Filter(dimension="customers.classification", op="eq", values=["gold"])
+    query = SemanticQuery(
+        dimensions=["customers.classification"],
+        aliases={"hidden_tier": "customers.classification"},
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[predicate] if flat else [],
+        where=(
+            BoolExpr(
+                op="or",
+                children=[
+                    predicate,
+                    Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                ],
+            )
+            if not flat
+            else None
+        ),
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    source = backend.adapter.execute(foreign.sql, foreign.params)
+    assert all(value not in ("gold", "silver") for row in source.rows for value in row)
+    result = engine.run(plan)
+    mask = mask_value.strip("'\"") if mask_value is not None else None
+    assert result.columns == ["hidden_tier", "amount", "n"]
+    assert result.rows == [(mask, 50 if flat else 80, 3 if flat else 4)]
+    assert result.column_meta[0].masked
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_selected_bridge_key_alias_reuses_internal_join_coordinate(
+    residual_sources: tuple[dict[str, Cube], Engine], mode: str
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": ["customer_key"]})
+                if dimension.name == "id"
+                else dimension
+                for dimension in customers.dimensions
+            ]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["customers.customer_key"],
+        aliases={"buyer": "customers.customer_key"},
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[Filter(dimension="customers.id", op="eq", values=[10])],
+    )
+    result = engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
+    assert result.columns == ["buyer", "amount", "n"]
+    assert result.rows == [(10, 10, 2)]
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])

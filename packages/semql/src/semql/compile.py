@@ -63,8 +63,10 @@ from sqlglot.errors import ParseError
 import semql.logical as _logical_mod
 from semql._resolve import (
     CONTEXT_PLACEHOLDER_RE,
+    find_field,
     resolve_query_fields,
     resolve_sql,
+    unknown_field_error,
 )
 from semql._resolve import (
     resolve_field as _resolve_field_raw,
@@ -135,7 +137,7 @@ MAX_UNGROUPED_ROWS = 1000
 ColumnKind = Literal["measure", "dimension", "time", "computed"]
 
 
-def _infer_measure_storage_type(agg: AggLiteral) -> StorageType:
+def infer_measure_storage_type(agg: AggLiteral) -> StorageType:
     """Pick the tightest storage type implied by a measure's aggregate.
 
     ``count`` / ``count_distinct`` always produce non-negative integers.
@@ -477,6 +479,14 @@ def _humanize(name: str) -> str:
     return name.replace("_", " ").title()
 
 
+def field_is_masked(field: Measure | Dimension | TimeDimension, viewer: AuthContext | None) -> bool:
+    return (
+        viewer is not None
+        and isinstance(field, (Measure, Dimension))
+        and any(role in viewer.roles for role in field.mask_roles)
+    )
+
+
 def _apply_mask_metadata(
     column_meta: list[ColumnMeta],
     env: _CompileEnv,
@@ -563,7 +573,7 @@ def _build_column_meta(
 
     for (_cube, m), col_name in zip(measure_fields, measure_col_names, strict=True):
         m_label = m.display_name or _humanize(col_name)
-        m_storage = _infer_measure_storage_type(m.agg)
+        m_storage = infer_measure_storage_type(m.agg)
         m_additive = m.agg in ("sum", "count") and not m.non_additive
         by_name[col_name] = ColumnMeta(
             name=col_name,
@@ -1195,7 +1205,6 @@ def _check_field_visibility(
     refs.extend(q.dimensions)
     if q.time_dimension is not None:
         refs.append(q.time_dimension.dimension)
-    refs.extend(q.segments)
     for f in q.filters:
         refs.append(f.dimension)
     if q.where is not None:
@@ -1217,7 +1226,9 @@ def _check_field_visibility(
             if "." in op:
                 refs.append(op)
 
-    for ref in refs:
+    for ref, is_segment in chain(
+        ((ref, False) for ref in refs), ((ref, True) for ref in q.segments)
+    ):
         cube_name, _, field_name = ref.partition(".")
         if not cube_name or not field_name:
             continue
@@ -1235,25 +1246,23 @@ def _check_field_visibility(
         cube = catalog.get(cube_name)
         if cube is None:
             continue
-        field = _find_field(cube, field_name)
-        if field is None:
-            continue
-        if not _sees(field.required_roles):
-            # Indistinguishable from "field doesn't exist".
-            candidates = chain(cube.measures, cube.dimensions, cube.time_dimensions)
-            hint = _closest_match(field_name, (field.name for field in candidates))
-            known = sorted(
-                field.name for field in chain(cube.measures, cube.dimensions, cube.time_dimensions)
+        field = (
+            next((segment for segment in cube.segments if segment.name == field_name), None)
+            if is_segment
+            else find_field(cube, field_name)
+        )
+        if field is None or not _sees(field.required_roles):
+            # Use the ordinary resolver's unknown-field diagnostic, but never
+            # let its hints or alternatives enumerate role-hidden fields.
+            visible_cube = cube.model_copy(
+                update={
+                    "measures": [f for f in cube.measures if _sees(f.required_roles)],
+                    "dimensions": [f for f in cube.dimensions if _sees(f.required_roles)],
+                    "time_dimensions": [f for f in cube.time_dimensions if _sees(f.required_roles)],
+                    "segments": [f for f in cube.segments if _sees(f.required_roles)],
+                }
             )
-            suffix = f" Did you mean {hint!r}?" if hint else ""
-            raise UnknownIdentifierError(
-                f"Unknown field {field_name!r} on cube {cube_name!r}. "
-                f"Known fields: {known}.{suffix}",
-                kind="field",
-                name=field_name,
-                cube=cube_name,
-                hint=hint,
-            )
+            raise unknown_field_error(visible_cube, field_name)
 
 
 def visible_query_catalog(
@@ -1282,38 +1291,6 @@ def _walk_where_dims(node: BoolExpr | Filter) -> list[str]:
         for c in node.children:
             out.extend(_walk_where_dims(c))
     return out
-
-
-def _find_field(
-    cube: Cube, field_name: str
-) -> Measure | Dimension | TimeDimension | Segment | None:
-    """Return the field on ``cube`` matching ``field_name``, or None."""
-    for m in cube.measures:
-        if m.name == field_name:
-            return m
-    for d in cube.dimensions:
-        if d.name == field_name:
-            return d
-    for td in cube.time_dimensions:
-        if td.name == field_name:
-            return td
-    for s in cube.segments:
-        if s.name == field_name:
-            return s
-    return None
-
-
-def _closest_match(name: str, candidates: Iterable[str]) -> str | None:
-    """Tiny typo-tolerance for the field-hide gate (no info leak — we
-    only suggest names from the visible set)."""
-    first: str | None = None
-    name_lower = name.lower()
-    for candidate in candidates:
-        if first is None:
-            first = candidate
-        if candidate.lower().startswith(name_lower[:3]):
-            return candidate
-    return first
 
 
 def _check_lifecycle(touched: list[Cube]) -> None:
@@ -1863,17 +1840,7 @@ class _CompileEnv:
         If we got here, the viewer has the required role; we just
         check whether they also have a mask role.
         """
-        if self.viewer is None:
-            return False
-        # ``TimeDimension`` doesn't carry ``mask_roles`` — only
-        # ``Measure`` and ``Dimension`` do.  Return early for the
-        # time-dim case (the projection's ``kind="time"`` branch
-        # passes the source ``TimeDimension`` through here so the
-        # bucketed column participates in the same mask check).
-        mask_roles = getattr(field, "mask_roles", None)
-        if not mask_roles:
-            return False
-        return any(r in self.viewer.roles for r in mask_roles)
+        return field_is_masked(field, self.viewer)
 
     def masked_field_expr(
         self,
@@ -1903,10 +1870,14 @@ class _CompileEnv:
         from sqlglot import exp
 
         if isinstance(field, Measure):
-            storage = _infer_measure_storage_type(field.agg)
+            storage = infer_measure_storage_type(field.agg)
         else:
             storage = field.type
-        return exp.Cast(this=exp.Null(), to=exp.DataType.build(storage))
+        # Logical ``number`` is intentionally broad. A generated NULL has no
+        # source precision to preserve, so give drivers a concrete physical
+        # type rather than unconstrained numeric with no materializable schema.
+        physical_type = "double" if storage == "number" else storage
+        return exp.Cast(this=exp.Null(), to=exp.DataType.build(physical_type))
 
     def bind(self, value: Any, dim_type: str) -> exp.Placeholder:  # noqa: ANN401
         """Allocate (or reuse) a parameter, preserving exact CH integers."""

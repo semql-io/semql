@@ -9,6 +9,8 @@ packages version in lockstep. Format loosely follows
 
 ### Changed
 
+- Bump federation artifacts to version 4 for final masked-output constants.
+  Upgrade compiler and executor together and recompile stored plans.
 - Document existing predicate normalization/placement and physical rewrite
   premises: CNF alone does not permit movement across authorization scopes,
   outer joins or aggregation stages. Clarify returned-row authorization
@@ -20,6 +22,11 @@ packages version in lockstep. Format loosely follows
 
 ### Fixed
 
+- Apply field authorization consistently to dimension input aliases, retain
+  canonical identity through residual dependencies, and preserve output aliases.
+- Preserve final measure masks and masking metadata in raw-row federation,
+  including empty aggregates and custom constants, without fetching inputs
+  needed only for masked outputs.
 - Restore catalog base predicates and security context requirements when
   compiling a host-transformed logical plan.
 - Preserve foreign-only and mixed Boolean request predicates after federated

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
+import textwrap
 from dataclasses import replace
 from typing import Any
 
@@ -71,6 +74,54 @@ class _AsyncCountingAdapter:
             rows=[],
             column_types=_physical_types(columns),
         )
+
+
+def test_engine_version_capability_does_not_follow_an_older_installed_compiler() -> None:
+    script = textwrap.dedent(
+        """
+        import asyncio
+        from dataclasses import replace
+        import semql.federate as producer
+        from semql import Cube, Dialect, Dimension, SemanticQuery
+        producer.FEDERATED_PLAN_VERSION = 3
+        from semql_engine import AsyncEngine, Engine, ExecutionContractError
+        cube = Cube(name="rows", table="rows", alias="r", dialect=Dialect.DUCKDB,
+                    dimensions=[Dimension(name="id", sql="{r}.id", type="number")])
+        plan = replace(producer.compile_federated_query(
+            SemanticQuery(dimensions=["rows.id"]), {"rows": cube}), version=3)
+        def sync(name, action):
+            try:
+                action()
+            except ExecutionContractError as error:
+                print(name + ":" + error.reason)
+            else:
+                raise AssertionError("stale artifact accepted")
+        engine = Engine()
+        sync("sync", lambda: engine.run(plan))
+        sync("sync-stream", lambda: list(engine.iter_rows(plan)))
+        async def async_checks():
+            engine = AsyncEngine()
+            for name in ("async", "async-stream"):
+                try:
+                    if name == "async":
+                        await engine.run(plan)
+                    else:
+                        async for _ in engine.iter_run(plan):
+                            raise AssertionError("stale artifact yielded rows")
+                except ExecutionContractError as error:
+                    print(name + ":" + error.reason)
+                else:
+                    raise AssertionError("stale artifact accepted")
+        asyncio.run(async_checks())
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=True, capture_output=True, text=True
+    )
+    assert result.stdout.splitlines() == [
+        f"{path}:artifact_version_unsupported"
+        for path in ("sync", "sync-stream", "async", "async-stream")
+    ]
 
 
 def test_missing_final_binding_fails_before_sync_adapter() -> None:

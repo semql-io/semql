@@ -120,6 +120,17 @@ def _measure_expr(m: MeasureOutput) -> exp.Expression:
     if m.merge_agg == "passthrough":
         assert m.source is not None
         return _frag_col(m.source)
+    if m.merge_agg == "masked":
+        if m.mask_value is not None:
+            return exp.Literal.string(m.mask_value.strip("'\""))
+        return exp.Cast(
+            this=exp.Null(),
+            to=exp.DataType.build(
+                "double"
+                if m.column_meta.storage_type in (None, "number")
+                else m.column_meta.storage_type
+            ),
+        )
     if m.merge_agg == "avg_recomposed":
         assert m.sum_source is not None and m.count_source is not None
         return _nullif_div(
@@ -249,8 +260,13 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     # all-passthrough spec is a plain projection (no GROUP BY).
     aggregating = any(m.merge_agg != "passthrough" for m in spec.measures)
     n_group = len(spec.dimensions)
-    if aggregating and n_group > 0:
-        select = select.group_by(*(exp.Literal.number(i + 1) for i in range(n_group)))
+    if aggregating:
+        if n_group > 0:
+            select = select.group_by(*(exp.Literal.number(i + 1) for i in range(n_group)))
+        elif all(m.merge_agg == "masked" for m in spec.measures):
+            # Constant-only projections still represent one aggregate group,
+            # including over an empty input. Do not emit one mask per raw row.
+            select = select.group_by(exp.Tuple())
 
     selected = {m.output_name for m in spec.measures}
     for hf in spec.having:

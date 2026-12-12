@@ -3,7 +3,7 @@
 Date: 2026-12-12
 Base: origin/main at 5b57ed4
 Branch: feat/rewrite-correctness
-Status: implementation and integrated verification complete; PR #25 open, engine coverage floor raised to 85%.
+Status: PR #25 open; holistic-review reproductions and repairs authorized, engine coverage floor remains 85%.
 
 ## Accepted scope
 
@@ -173,3 +173,111 @@ The repaired routing retains foreign residuals and clones only compatible NULL-r
 Final local verification passed 563 focused core/compiler/security/federation/backend tests and 13 snapshots, plus 27 engine caller tests. Ruff, mypy and Pyright passed for six affected files. API comparison against `9736f5e` found no breaks in the three checked packages; the actual metric-contract demo passed its six independent counterexamples and additional checks. The required-provider preflight refused missing configuration before collection with expected exit 4. Scoped Large follow-ups cleared all reported repairs.
 
 The final local native rerun encountered an unresponsive shared Docker API during provider setup; it did not count unavailable providers as passing or skipped. No shared-runtime restart was attempted. Publication uses the existing mandatory-native CI lane for final PostgreSQL/ClickHouse execution evidence; the PR's exact-head checks are authoritative. The engine floor remains 85%, without new CI jobs, providers, exclusions or matrix entries.
+
+## Holistic-review repair amendment
+
+The user authorized reproducing and fixing all eleven distinct concerns from the
+whole-tree review at `45ffd4b1ea3c4970f87692d4b13036afd0128f76`, with serial
+implementation agents, reviews, local commits between slices, and an update to
+the same PR. The findings are source-backed hypotheses until reproduced; retain
+negative evidence if a claim is disproved. Issue #24 supplies context, not approval
+to implement its unrelated proposed features.
+
+Use direct Medium implementation agents and direct Large reviewers serially:
+
+1. Canonical field identity and confidentiality: protected dimension aliases,
+   canonical/alias residual deduplication, and raw-row measure masking.
+2. Predicate equivalence and planning: automatic semi-join NULL membership,
+   incompatible protected predicate truth, PostgreSQL pattern escaping, and
+   linear-size masked NULL-test lowering.
+3. Physical sources: discovery-only inactive foreign dependencies and native
+   pruning restricted to the window's actual owning cube and time axis.
+4. Native symmetric aggregation: regroup safe fact states at the requested
+   output grain without averaging finalized averages, changing population, or
+   losing masking and empty/NULL identities.
+5. Filter-only federation windows: preserve half-open bounds without adding an
+   output timestamp or grouping key unless separately requested.
+
+For each slice, reproduce the alleged consumer-visible failure before editing,
+then cover the corrected behavior and directly affected callers after the last
+edit. Use small deterministic fixtures and independent membership/numeric oracles.
+Do not run large suites between slices. Review and commit verified slices locally;
+batch the final push and use the existing CI jobs and unchanged coverage floors.
+
+Evaluate MiniPG or a comparable Docker-free PostgreSQL provider for disposable
+testing. Prefer an available native PostgreSQL 16.14 installation if it exercises
+the existing DSN-backed conformance fixture without new dependencies or altered
+SQL. Keep ClickHouse evidence separate; PostgreSQL alternatives do not replace it.
+Do not restart shared Docker, weaken mandatory-provider checks, change backend
+settings to hide semantic mismatches, or introduce new CI jobs during this repair.
+
+The existing approved PR introduction still describes the repair intent. Keep it
+unchanged; publish exact verification results and compatibility effects in the
+supporting details. No merge, release, version bump, tag, or issue closure is
+authorized.
+
+### Docker-free provider evaluation
+
+MiniPG exposes an ordinary PostgreSQL DSN and can fetch other PostgreSQL majors,
+so it can feed the existing conformance fixture without SQL translation. Its
+[current README](https://github.com/progrium/minipg#platforms) describes an early
+hypervisor-based implementation and marks Apple Silicon execution as untested;
+the website defaults to PostgreSQL 18. It was assessed, not executed here.
+
+The workstation already has Homebrew PostgreSQL 16.14 and the official
+ClickHouse 26.8.2.7 binary, matching the pinned CI versions. Separate temporary
+data directories and loopback-only supervised servers provide a simpler
+Docker-free alternative. Real driver queries returned PostgreSQL 16.14 and
+ClickHouse 26.8.2.7. Existing `SEMQL_CONFORMANCE_POSTGRES` and
+`SEMQL_CONFORMANCE_CLICKHOUSE` inputs select these providers; no dependency,
+fixture substitution, backend SQL translation or CI matrix change is needed.
+
+A direct two-row pattern probe confirmed the suspected backend distinction:
+PostgreSQL's default ILIKE escape convention and DuckDB's default convention
+disagree on a literal backslash pattern. The predicate slice must preserve the
+chosen result contract rather than assume identical operator spelling implies
+equivalent filtering. Shared Docker was not restarted.
+
+### Masking contract clarification
+
+A selected metric whose own declaration is masked must produce its final mask,
+without fetching raw inputs solely for that masked output. Applying the mask
+per raw row is not equivalent for COUNT, custom constants, or empty input.
+
+An explicitly unmasked catalog ratio retains the native compiler's authorized
+derived-output semantics, even when an operand's standalone output is masked.
+Do not introduce transitive mask propagation or refuse that ratio merely because
+of its operand's standalone mask. Internal operands independently needed by an
+authorized derived output remain calculation inputs; they must not be reused as
+the returned value of a separately selected masked metric. Test mixed selections
+and preserve final output masking metadata. This distinguishes output masking
+from a new confidential-computation or operand-flow policy.
+
+### Canonical identity and masking repair proof
+
+Public-API reproductions confirmed unauthorized dimension aliases, duplicate
+canonical/synonym residual coordinates, and raw-row federation returning actual
+values for selected masked SUM/COUNT/AVG/ratio outputs. Follow-up adversarial
+cases exposed cross-kind authorization collisions, canonical-name redirection,
+dropped fact scans, mask/output-name collisions, and consumer-version coupling.
+Authorization now checks each occurrence's actual kind; canonical declarations
+take precedence over synonyms. Row-presence dependencies retain fact population
+and guards without retrieving values needed only for a masked output.
+
+Federation artifact version 4 represents final masks explicitly with the
+`masked` merge operation. The engine has an independent supported-version
+constant; old artifacts must be recompiled and compiler/executor upgraded
+together. A historical renderer rejects the new operation instead of silently
+aggregating it. Default NULL masks have a materializable physical type.
+Authorized unmasked ratios retain their existing derived-output semantics.
+
+Final targeted verification after these changes: Ruff, mypy and Pyright passed
+all 14 touched code/test files; 311 compiler/security/federation/engine-caller
+tests passed. Native PostgreSQL/ClickHouse regressions passed 408 cases, with
+204 explicitly inapplicable DuckDB cells skipped. The cases cover sync/async
+execution, inline/pluggable merge, empty/grouped/ungrouped masks, custom
+constants, mixed ratios, alias/canonical collisions, retained source guards,
+HAVING/ORDER output coordinates and semantic lineage. Interleaved symmetric
+measure selections retain request order through recipes, metadata and clauses;
+mapping is by qualified identity, not a zip against fact-order outputs.
+API comparison against the current default branch reported no breaking changes.

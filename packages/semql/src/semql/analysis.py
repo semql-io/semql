@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from semql._resolve import _ResolvedFields
+from semql._resolve import _ResolvedFields, field_reference_matches
 from semql.contracts import SemanticCheck
 from semql.logical import LogicalPlan
 from semql.model import BaseField, Cube, Dimension, Measure, TimeDimension
@@ -715,7 +715,12 @@ def build_analysis(
         for node in nodes
     ]
 
-    aliases = dict(query.aliases)
+    aliases: dict[str, str] = {}
+    for alias, target in query.aliases.items():
+        target_field = fields.get(target)
+        aliases[alias] = (
+            f"{target_field[0].name}.{target_field[1].name}" if target_field is not None else target
+        )
     seen: set[str] = set()
     having_targets: dict[str, str] = {}
     measure_names_by_node: dict[str, set[str]] = {}
@@ -890,11 +895,30 @@ def build_analysis(
     output_refs.update((ref, ids[ref]) for ref in query.measures)
     if query.time_dimension is not None and query.time_dimension.granularity is not None:
         output_refs[query.time_dimension.dimension] = grain_ids[-1]
+    selected_order_fields: list[tuple[Cube, Measure | Dimension | TimeDimension]] | None = None
     order: list[tuple[str, str]] = []
     unresolved_order = False
     for name, direction in query.order:
-        ref = query.aliases.get(name, name)
+        ref = aliases.get(name, name)
         order_node_id = alias_to_node.get(name) or output_refs.get(ref) or ref_to_node.get(ref)
+        if order_node_id is None:
+            if selected_order_fields is None:
+                selected_order_fields = [
+                    *resolved_fields.dim_fields,
+                    *resolved_fields.measure_fields,
+                ]
+                if resolved_fields.time_cube is not None and resolved_fields.time_dim is not None:
+                    selected_order_fields.append(
+                        (resolved_fields.time_cube, resolved_fields.time_dim)
+                    )
+            candidates = {
+                matched_node
+                for cube, field in selected_order_fields
+                if field_reference_matches(ref, cube, field)
+                and (matched_node := ref_to_node.get(f"{cube.name}.{field.name}")) is not None
+            }
+            if len(candidates) == 1:
+                order_node_id = next(iter(candidates))
         if order_node_id is None:
             unresolved_order = True
             break

@@ -4,6 +4,25 @@ This change describes existing executable aggregation semantics more precisely;
 it does not add entity-local aggregate syntax or change a joined average into an
 entity-deduplicated average. Query input schemas and release versions are unchanged.
 
+## Federation artifact upgrade
+
+Federation artifacts now use version **4**. Upgrade `semql` and `semql-engine`
+together and recompile stored version-3 plans; changing a serialized version
+number is not a migration. Third-party executors must understand the new final
+mask-constant operation before accepting these plans.
+
+Masked measures retain their output mask and masking metadata after federation,
+including raw-row execution, empty inputs, and custom mask constants. A mask is
+applied to the final aggregate output, not once per contributing row. A selected
+masked measure does not fetch its raw inputs solely to produce that mask.
+
+An explicitly unmasked catalog ratio keeps the native compiler's existing
+derived-output contract. Its independently authorized calculation inputs may be
+needed even when an operand's standalone output is masked. Selecting that
+standalone operand alongside the ratio must still return the operand's mask,
+not an internal calculation value. This is output masking, not a new transitive
+masking policy.
+
 ## Predicate and authorization contracts
 
 CNF normalization preserves supported Boolean predicates under SQL's three-valued
