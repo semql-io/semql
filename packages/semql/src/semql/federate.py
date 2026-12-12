@@ -942,15 +942,14 @@ def _merge_output_clauses(
     if not q.having and not q.order:
         return [], []
     projections: list[tuple[Cube, Dimension | TimeDimension | Measure, str]] = []
-    if q.order:
-        for index, ref in enumerate(q.dimensions):
-            cube, field = resolve_field(ref, catalog)
-            assert isinstance(field, Dimension)
-            projections.append((cube, field, dimensions[index].output_name))
-        if q.time_dimension is not None and len(dimensions) > len(q.dimensions):
-            cube, field = resolve_field(q.time_dimension.dimension, catalog)
-            assert isinstance(field, TimeDimension)
-            projections.append((cube, field, dimensions[len(q.dimensions)].output_name))
+    for index, ref in enumerate(q.dimensions):
+        cube, field = resolve_field(ref, catalog)
+        assert isinstance(field, Dimension)
+        projections.append((cube, field, dimensions[index].output_name))
+    if q.time_dimension is not None and len(dimensions) > len(q.dimensions):
+        cube, field = resolve_field(q.time_dimension.dimension, catalog)
+        assert isinstance(field, TimeDimension)
+        projections.append((cube, field, dimensions[len(q.dimensions)].output_name))
     for ref in q.measures:
         cube, field = resolve_field(ref, catalog)
         assert isinstance(field, Measure)
@@ -958,21 +957,28 @@ def _merge_output_clauses(
         projections.append((cube, field, output.output_name))
 
     def target(reference: str, *, measure_only: bool) -> str:
-        # An explicit output spelling wins over bare input synonyms, just as
-        # in native compilation. Qualified inputs retain catalog identity.
-        matches = [
-            projection
-            for projection in projections
-            if (not measure_only or isinstance(projection[1], Measure))
-            and projection[2] == reference
-        ]
-        if not matches:
+        # Every accepted alias identifies a selected declaration, even when
+        # another alias owns its emitted coordinate. Never reinterpret a
+        # dimension alias as a same-spelled measure in HAVING.
+        if reference in q.aliases:
+            owner, declaration = resolve_field(q.aliases[reference], catalog)
             matches = [
                 projection
                 for projection in projections
-                if (not measure_only or isinstance(projection[1], Measure))
-                and field_reference_matches(reference, projection[0], projection[1])
+                if projection[0].name == owner.name
+                and projection[1].name == declaration.name
+                and projection[1].kind == declaration.kind
             ]
+        else:
+            matches = [projection for projection in projections if projection[2] == reference]
+            if not matches:
+                matches = [
+                    projection
+                    for projection in projections
+                    if field_reference_matches(reference, projection[0], projection[1])
+                ]
+        if measure_only:
+            matches = [projection for projection in matches if isinstance(projection[1], Measure)]
         if len(matches) != 1:
             if measure_only:
                 raise FederationError(
@@ -983,11 +989,10 @@ def _merge_output_clauses(
                 f"ORDER BY references {reference!r}, which is not a unique selected field.",
                 reason="order_ambiguous_field" if matches else "order_unknown_field",
             )
-        cube, _field, alias = matches[0]
-        return f"{cube.name}.{alias}"
+        return matches[0][2]
 
-    # Filter retains its qualified-target wire contract. The merge renderer
-    # consumes the local physical name, not the logical catalog field.
+    # These clauses address completed outputs, not catalog declarations.
+    # Keep the entire coordinate, including dots in user-supplied labels.
     having = [
         predicate.model_copy(update={"dimension": target(predicate.dimension, measure_only=True)})
         for predicate in q.having
@@ -995,13 +1000,25 @@ def _merge_output_clauses(
     order: list[tuple[str, Literal["asc", "desc"]]] = []
     for reference, direction in q.order:
         physical = target(reference, measure_only=False)
-        order.append((physical if is_qualified(reference) else field_of(physical), direction))
+        order.append((physical, direction))
     return having, order
 
 
 def _output_name(q: SemanticQuery, ref: str) -> str:
-    """Return the selected output alias for a qualified projection."""
-    return next((name for name, target in q.aliases.items() if target == ref), field_of(ref))
+    """Return an explicit alias, or the projection's default output coordinate."""
+    for name, target in q.aliases.items():
+        if target == ref:
+            return name
+    default_name = field_of(ref)
+    window = q.time_dimension
+    if (
+        window is not None
+        and window.dimension == ref
+        and window.granularity is not None
+        and not q.ungrouped
+    ):
+        default_name += "_" + window.granularity
+    return default_name
 
 
 def _output_meta(meta: ColumnMeta, name: str) -> ColumnMeta:
@@ -1119,10 +1136,11 @@ def _build_distributive_spec(
         td_col = partitions[idx].dim_columns[q.time_dimension.dimension]
         # Distributive buckets in the fragment; the merge passes the
         # column through (grain None).
-        time_alias = _output_name(q, q.time_dimension.dimension)
-        if time_alias == field_of(q.time_dimension.dimension):
-            time_alias += "_" + q.time_dimension.granularity
-        time_output = (time_alias, FragmentColumn(idx, td_col), None)
+        time_output = (
+            _output_name(q, q.time_dimension.dimension),
+            FragmentColumn(idx, td_col),
+            None,
+        )
 
     measure_outputs: dict[str, MeasureOutput] = {}
     for position, ref in enumerate(q.measures, start=len(output_column_meta) - len(q.measures)):
@@ -1868,13 +1886,11 @@ def _build_raw_rows_spec(
         idx = cube_to_idx[_resolve_field_to_cube(q.time_dimension.dimension, catalog).name]
         plan = partitions[idx]
         assert plan.time_col is not None
-        td_name = field_of(q.time_dimension.dimension)
-        # The merge buckets raw timestamps; the output alias carries the
-        # grain (e.g. ``created_at_day``) when one is set.
-        time_alias = _output_name(q, q.time_dimension.dimension)
-        if plan.time_grain and time_alias == td_name:
-            time_alias = f"{td_name}_{plan.time_grain}"
-        time_output = (time_alias, FragmentColumn(idx, plan.time_col), plan.time_grain)
+        time_output = (
+            _output_name(q, q.time_dimension.dimension),
+            FragmentColumn(idx, plan.time_col),
+            plan.time_grain,
+        )
 
     measure_outputs: dict[str, MeasureOutput] = {}
     for position, ref in enumerate(q.measures, start=len(output_column_meta) - len(q.measures)):
@@ -2056,20 +2072,13 @@ def _compile_raw_rows(
     ]
     partitions = _finalize_partition_columns(partitions, fragments)
 
-    cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
     if (
         q.time_dimension is not None
         and q.time_dimension.granularity is not None
         and not q.ungrouped
     ):
-        td_name = field_of(q.time_dimension.dimension)
-        plan = partitions[cube_to_idx[cube_of(q.time_dimension.dimension)]]
-        # Raw-rows buckets at merge, so the output column carries the grain.
-        td_col = f"{td_name}_{plan.time_grain}" if plan.time_grain else td_name
         time_name = _output_name(q, q.time_dimension.dimension)
-        if time_name == td_name:
-            time_name = td_col
         time_output = (
             time_name,
             ColumnMeta(name=time_name, kind="time", display_name=time_name),
@@ -2752,6 +2761,15 @@ def compile_federated_query(
             effective_scope_refs=policy_refs,
             evaluated_scopes=evaluated_scopes,
             scope_coverage=scope_coverage,
+            _resolved_output_order=tuple(merge_spec.order_by) if merge_spec is not None else None,
+            _resolved_having_outputs=(
+                {
+                    predicate.dimension: physical.dimension
+                    for predicate, physical in zip(q.having, merge_spec.having, strict=True)
+                }
+                if merge_spec is not None
+                else None
+            ),
             applied_rollup=fragments[0].applied_rollup
             if len(fragments) == 1 and merge_spec is None
             else None,
@@ -2957,7 +2975,7 @@ def compile_federated_query(
             scope_fns=scope_fns,
             catalog_context=catalog_context,
         )
-        analysis = build_query_analysis([c])
+        analysis = c.analysis
         return FederatedPlan(
             fragments=[c],
             merge_spec=MergeSpec(
@@ -3113,8 +3131,6 @@ def compile_federated_query(
         # and the assembler can't find the meta (granularity != None).
         td_meta = _merge_meta_for_dim(ref, partitions, fragments, cube_to_idx)
         td_alias = _output_name(q, ref)
-        if td_alias == field_of(ref):
-            td_alias += "_" + q.time_dimension.granularity
         time_output = (
             td_alias,
             dc_replace(td_meta, name=td_alias, kind="time", storage_type="time"),

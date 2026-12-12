@@ -89,6 +89,10 @@ packages version in lockstep. Format loosely follows
   aliases and grouping; foreign windows retain their source-local population.
 - Preserve sub-day and offset-equivalent DATE-window bounds without changing
   ordinary DATE predicates. DATE buckets remain zone-free calendar coordinates.
+- Preserve literal output aliases through federated ordering, HAVING and
+  semantic evidence, including qualified-looking and explicit time labels.
+  Resolve cohort view keys and metrics by their owning declarations without
+  changing public labels. Ungrouped time filters do not claim bucketed results.
 - Match comparison groups before masking their public dimension values, avoiding
   cross-products between groups with identical displayed masks. Keep HAVING
   bindings aligned with emitted metrics and semantic analysis.

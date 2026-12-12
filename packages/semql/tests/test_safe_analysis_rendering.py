@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 from semql import (
     Coverage,
+    Cube,
     Diagnostic,
+    Dialect,
+    Dimension,
+    Measure,
     QueryLocation,
     SemanticAnalysis,
     SemanticAssumption,
@@ -12,9 +18,50 @@ from semql import (
     SemanticJoin,
     SemanticNode,
     SemanticOutput,
+    SemanticQuery,
     SemanticResult,
+    TimeDimension,
+    TimeWindow,
+    compile_query,
     render_analysis,
 )
+
+
+@pytest.mark.parametrize("granularity", ["day", "week"])
+def test_render_analysis_does_not_describe_a_filter_window_as_row_result_grain(
+    granularity: Literal["day", "week"],
+) -> None:
+    cube = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        time_dimensions=[TimeDimension(name="at", sql="{f}.at")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+    )
+    query = SemanticQuery(
+        dimensions=["facts.id"],
+        ungrouped=True,
+        limit=10,
+        time_dimension=TimeWindow(
+            dimension="facts.at",
+            granularity=granularity,
+            range=("2026-01-01", "2026-01-03"),
+        ),
+    )
+    rows = compile_query(query, {cube.name: cube})
+    rendered = render_analysis(rows.analysis)
+    assert "- Kind: rows." in rendered
+    assert '- Component: "id".' in rendered
+    assert "Period grain:" not in rendered
+    assert "- Period alignment: half open." in rendered
+
+    grouped = compile_query(
+        query.model_copy(update={"ungrouped": False, "measures": ["facts.n"]}),
+        {cube.name: cube},
+    )
+    assert "Period grain:" in render_analysis(grouped.analysis)
 
 
 def test_render_analysis_keeps_catalog_and_physical_references_private() -> None:

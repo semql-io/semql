@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from semql.analysis import (
@@ -379,6 +379,73 @@ def test_compare_synthetic_having_and_public_string_scope() -> None:
         is ComparisonResult.EQUIVALENT
     )
     _graph_references_are_local(analysis)
+
+
+@pytest.mark.parametrize("select_time", [False, True])
+@pytest.mark.parametrize("granularity", ["day", "week"])
+def test_ungrouped_time_window_is_a_predicate_not_a_hidden_result_grain(
+    select_time: bool,
+    granularity: Literal["day", "week"],
+) -> None:
+    cube = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[
+            Dimension(name="id", sql="{f}.id", type="number"),
+            Dimension(name="raw_t", sql="{f}.t", type="time"),
+        ],
+        time_dimensions=[TimeDimension(name="t", sql="{f}.t")],
+    )
+    query = SemanticQuery(
+        dimensions=["facts.id", "facts.raw_t"] if select_time else ["facts.id"],
+        ungrouped=True,
+        limit=10,
+        time_dimension=TimeWindow(
+            dimension="facts.t", granularity=granularity, range=("2026-01-01", "2026-01-03")
+        ),
+        order=[("facts.id", "asc")],
+    )
+    compiled = compile_query(query, {cube.name: cube})
+    restored = CompiledQuery.model_validate(compiled.model_dump())
+    for artifact in (compiled, restored):
+        analysis = artifact.analysis
+        assert artifact.columns == (["id", "raw_t"] if select_time else ["id"])
+        assert [meta.name for meta in artifact.column_meta] == artifact.columns
+        nodes = {node.node_id: node for node in analysis.nodes}
+        assert analysis.result is not None
+        assert analysis.result.grain_kind == "rows"
+        assert [nodes[node_id].catalog_ref for node_id in analysis.result.grain_node_ids] == (
+            ["facts.id", "facts.raw_t"] if select_time else ["facts.id"]
+        )
+        assert all(
+            nodes[node_id].time_granularity is None for node_id in analysis.result.grain_node_ids
+        )
+        (binding,) = [
+            binding for binding in analysis.binding_dependencies if binding.kind == "time_range"
+        ]
+        assert (binding.reference, binding.operator, binding.arity) == ("facts.t", "half_open", 2)
+        population = next(
+            population
+            for population in analysis.populations
+            if population.population_id == analysis.result.population_ref
+        )
+        (predicate,) = [
+            nodes[node_id]
+            for node_id in population.predicate_ids
+            if nodes[node_id].aggregate == "half_open_range"
+        ]
+        assert analysis.result.predicate_ids == ()
+        assert predicate.catalog_ref == "facts.t"
+        assert predicate.binding_refs == (binding.slot,)
+        assert analysis.result.time_policy is not None
+        assert analysis.result.time_policy.current_binding_ref == binding.slot
+        assert analysis.result.time_policy.granularity is None
+        assert analysis.result.time_policy.week_start is None
+        assert analysis.result.time_policy.fill_value is None
+        assert analysis.result.time_policy.null_policy == "preserve_null"
+        _graph_references_are_local(analysis)
 
 
 def test_time_policy_omits_inapplicable_timezone_and_week_start() -> None:

@@ -405,12 +405,16 @@ def build_analysis(
                 grain_refs=tuple(f"{c.name}.{f.name}" for c, f in resolved_fields.dim_fields),
                 time_granularity=(
                     query.time_dimension.granularity
-                    if isinstance(field, TimeDimension) and query.time_dimension is not None
+                    if isinstance(field, TimeDimension)
+                    and query.time_dimension is not None
+                    and not query.ungrouped
                     else None
                 ),
                 time_fill_value=(
                     query.time_dimension.fill_nulls_with
-                    if isinstance(field, TimeDimension) and query.time_dimension is not None
+                    if isinstance(field, TimeDimension)
+                    and query.time_dimension is not None
+                    and not query.ungrouped
                     else None
                 ),
                 time_bounds=(
@@ -821,8 +825,9 @@ def build_analysis(
         names = measure_names_by_node.setdefault(node_id, set())
         names.update((requested_ref, field.name, f"{cube.name}.{field.name}"))
         having_targets.update({name: node_id for name in names})
+    declaration_targets = dict(having_targets)
     for alias, target in aliases.items():
-        target_id = having_targets.get(target)
+        target_id = declaration_targets.get(target)
         if target_id is not None:
             having_targets[alias] = target_id
             measure_names_by_node.setdefault(target_id, set()).add(alias)
@@ -943,6 +948,7 @@ def build_analysis(
     if (
         query.time_dimension is not None
         and query.time_dimension.granularity is not None
+        and not query.ungrouped
         and resolved_fields.time_cube is not None
         and resolved_fields.time_dim is not None
     ):
@@ -971,7 +977,11 @@ def build_analysis(
             for synonym in field.aliases:
                 if field_reference_matches(synonym, cube, field):
                     output_refs[f"{cube.name}.{synonym}"] = dimension_node_id
-    if query.time_dimension is not None and query.time_dimension.granularity is not None:
+    if (
+        query.time_dimension is not None
+        and query.time_dimension.granularity is not None
+        and not query.ungrouped
+    ):
         output_refs[query.time_dimension.dimension] = grain_ids[-1]
     selected_order_fields: list[tuple[Cube, Measure | Dimension | TimeDimension]] | None = None
     order: list[tuple[str, str]] = []
@@ -1024,7 +1034,8 @@ def build_analysis(
             )
         time_cube = resolved_fields.time_cube
         time_dim = resolved_fields.time_dim
-        granularity = query.time_dimension.granularity
+        granularity = None if query.ungrouped else query.time_dimension.granularity
+        fill_value = None if query.ungrouped else query.time_dimension.fill_nulls_with
         time_policy = SemanticTimePolicy(
             alignment=query.compare.mode if query.compare is not None else "half_open",
             timezone=(
@@ -1036,14 +1047,14 @@ def build_analysis(
                 time_cube.week_start if time_cube is not None and granularity == "week" else None
             ),
             granularity=granularity,
-            fill_value=query.time_dimension.fill_nulls_with,
+            fill_value=fill_value,
             current_binding_ref=time_range_binding,
             prior_binding_ref=prior_binding_ref,
             null_policy=(
                 "delta_coalesce_zero_pct_prior_gt_zero"
                 if query.compare is not None
                 else "fill_missing"
-                if query.time_dimension.fill_nulls_with is not None
+                if fill_value is not None
                 else "preserve_null"
             ),
         )

@@ -8,6 +8,9 @@ caller) can run against materialised fragment results.
 
 from __future__ import annotations
 
+import json
+from typing import Literal
+
 import pytest
 from semql.compile import compile_query
 from semql.errors import FederationError
@@ -109,6 +112,30 @@ def test_single_backend_query_returns_one_fragment_plan() -> None:
     # Columns + meta match the underlying CompiledQuery.
     assert plan.columns == plan.fragments[0].columns
     assert [m.name for m in plan.column_meta] == plan.columns
+
+
+def test_single_fragment_preserves_emitted_last_alias_analysis_and_round_trip() -> None:
+    catalog = _catalog(_orders())
+    query = SemanticQuery(
+        dimensions=["orders.status"],
+        aliases={"first": "orders.status", "second": "orders.status"},
+        order=[("second", "asc")],
+        limit=2,
+    )
+    plan = compile_federated_query(query, catalog)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    for artifact in (plan, restored):
+        assert artifact.columns == ["second"]
+        assert [meta.name for meta in artifact.column_meta] == ["second"]
+        assert artifact.analysis == artifact.fragments[0].analysis
+        assert artifact.merge_spec.analysis == artifact.analysis
+        assert [output.sql_alias for output in artifact.analysis.outputs] == ["second"]
+        nodes = {node.node_id: node for node in artifact.analysis.nodes}
+        assert nodes[artifact.analysis.outputs[0].node_id].catalog_ref == "orders.status"
+        assert artifact.analysis.result is not None
+        ((ordered_id, direction),) = artifact.analysis.result.order
+        assert nodes[ordered_id].catalog_ref == "orders.status"
+        assert direction == "asc"
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +530,9 @@ def test_raw_rows_having_lands_on_merge_spec() -> None:
     )
     plan = compile_federated_query(q, catalog, mode="raw_rows")
     (having,) = plan.merge_spec.having
-    assert having.dimension == "orders.distinct_customers"
+    assert (having.op, tuple(having.values)) == ("gte", (2,))
+    assert having.dimension in {measure.output_name for measure in plan.merge_spec.measures}
+    assert all("HAVING" not in fragment.sql.upper() for fragment in plan.fragments)
 
 
 def test_raw_rows_having_rejects_unknown_measure() -> None:
@@ -529,9 +558,37 @@ def test_distributive_mode_applies_having_at_merge() -> None:
     )
     plan = compile_federated_query(q, catalog)
     (having,) = plan.merge_spec.having
-    assert having.dimension == "orders.revenue"
+    assert (having.op, tuple(having.values)) == ("gt", (100,))
+    assert having.dimension in {measure.output_name for measure in plan.merge_spec.measures}
     # Fragments never see the HAVING — it's a merge-only concern.
     assert all("HAVING" not in frag.sql.upper() for frag in plan.fragments)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("clause", ["having", "order"])
+def test_nonemitted_dimension_alias_shadows_measure_reference(
+    mode: Literal["distributive", "raw_rows"], clause: str
+) -> None:
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        dimensions=["customers.region"],
+        aliases={"area": "customers.region", "orders.revenue": "customers.region"},
+        having=[Filter(dimension="orders.revenue", op="gte", values=[2])]
+        if clause == "having"
+        else [],
+        order=[("orders.revenue", "desc")] if clause == "order" else [],
+    )
+    if clause == "having":
+        with pytest.raises(FederationError) as error:
+            compile_federated_query(query, _federated_catalog(), mode=mode)
+        assert error.value.reason == "having_unknown_measure"
+        return
+    plan = compile_federated_query(query, _federated_catalog(), mode=mode)
+    assert plan.merge_spec.order_by == [("area", "desc")]
+    assert plan.analysis.result is not None
+    nodes = {node.node_id: node for node in plan.analysis.nodes}
+    ((ordered_id, _direction),) = plan.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "customers.region"
 
 
 def test_distributive_having_rejects_unknown_measure() -> None:

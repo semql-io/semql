@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from dataclasses import replace
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pytest
-from semql import Cube, Dialect, Dimension, Measure, SemanticQuery, compile_federated_query
+from semql import (
+    Cube,
+    Dialect,
+    Dimension,
+    Filter,
+    Join,
+    Measure,
+    SemanticQuery,
+    compile_federated_query,
+)
 from semql.errors import ContractError
-from semql.federate import FragmentColumn, MergeKeyRequirement
+from semql.federate import FederatedPlan, FragmentColumn, MergeKeyRequirement
 from semql_engine import AdapterResult, DuckDBMergeEngine, Engine
 from semql_engine.merge import render_merge_sql
 
@@ -402,6 +412,146 @@ def test_no_materialized_merge_key_obligation_does_not_reject_unhashable_rows() 
 
     assert merger.calls == 1
     assert result.validation_evidence == ()
+
+
+@pytest.mark.parametrize("alias", ["facts.total", "facts.other"])
+@pytest.mark.parametrize("clause", ["order", "having", "both", "real_total", "real_total_having"])
+@pytest.mark.parametrize("nonemitted_alias", [False, True])
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_merge_output_clauses_keep_exact_qualified_looking_coordinates(
+    alias: str, clause: str, nonemitted_alias: bool, mode: Literal["distributive", "raw_rows"]
+) -> None:
+    facts = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.POSTGRES,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="total", sql="{f}.amount", agg="sum"),
+        ],
+        joins=[Join(to="cities", relationship="many_to_one", on="{f}.id = {c}.id")],
+    )
+    cities = Cube(
+        name="cities",
+        table="cities",
+        alias="c",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{c}.id", type="number"),
+            Dimension(name="city", sql="{c}.city", type="string"),
+        ],
+    )
+    emitted_alias = "first" if nonemitted_alias else alias
+    real_total = clause in {"real_total", "real_total_having"}
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["cities.city"],
+            measures=["facts.n", "facts.total"],
+            aliases=(
+                {"first": "facts.n", alias: "facts.n"} if nonemitted_alias else {alias: "facts.n"}
+            ),
+            having=(
+                [Filter(dimension="total", op="gte", values=[5])]
+                if clause == "real_total_having"
+                else [Filter(dimension=alias, op="gte", values=[2])]
+                if clause in {"having", "both"}
+                else []
+            ),
+            order=([] if clause == "having" else [("total" if real_total else alias, "desc")]),
+            limit=1,
+        ),
+        {cube.name: cube for cube in (facts, cities)},
+        mode=mode,
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    # Materialized SQL aggregate results at the renderer's public boundary.
+    # Delhi has more rows; Rome has the larger sum. Their sort orders disagree.
+    fact_values: dict[str, list[Any]] = (
+        {"id": [1, 1, 2]} if mode == "raw_rows" else {"id": [1, 2], "n": [2, 1], "total": [3, 6]}
+    )
+    city_values: dict[str, list[Any]] = {"id": [1, 2], "city": ["Delhi", "Rome"]}
+    for artifact in (plan, restored):
+        if mode == "raw_rows":
+            total = next(
+                measure
+                for measure in artifact.merge_spec.measures
+                if measure.output_name == "total"
+            )
+            assert total.source is not None
+            fact_values[total.source.column_name] = [1, 2, 6]
+        fragments: list[AdapterResult] = []
+        for fragment in artifact.fragments:
+            values = fact_values if fragment.dialect == Dialect.POSTGRES else city_values
+            fragments.append(
+                AdapterResult(
+                    columns=fragment.columns,
+                    rows=list(zip(*(values[column] for column in fragment.columns), strict=True)),
+                    column_types=[
+                        "VARCHAR" if column == "city" else "BIGINT" for column in fragment.columns
+                    ],
+                )
+            )
+        merged = DuckDBMergeEngine().merge(fragments, artifact.merge_spec)
+        assert merged.columns == ["city", emitted_alias, "total"]
+        assert list(merged.rows) == ([("Rome", 1, 6)] if real_total else [("Delhi", 2, 3)])
+        assert [
+            (meta.name, meta.kind, meta.storage_type, meta.masked) for meta in artifact.column_meta
+        ] == [
+            ("city", "dimension", "string", False),
+            (emitted_alias, "measure", "integer", False),
+            ("total", "measure", "number", False),
+        ]
+        assert [output.sql_alias for output in artifact.analysis.outputs] == merged.columns
+        assert artifact.analysis.result is not None
+        nodes = {node.node_id: node for node in artifact.analysis.nodes}
+        if clause == "having":
+            assert artifact.analysis.result.order == ()
+            assert artifact.merge_spec.order_by == []
+        else:
+            ((ordered_id, direction),) = artifact.analysis.result.order
+            assert nodes[ordered_id].catalog_ref == ("facts.total" if real_total else "facts.n")
+            assert direction == "desc"
+            assert artifact.merge_spec.order_by == [
+                ("total" if real_total else emitted_alias, "desc")
+            ]
+        if clause in {"having", "both", "real_total_having"}:
+            (predicate_id,) = artifact.analysis.result.predicate_ids
+            assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == (
+                "facts.total" if real_total else "facts.n"
+            )
+            assert artifact.merge_spec.having[0].dimension == (
+                "total" if real_total else emitted_alias
+            )
+
+
+@pytest.mark.parametrize(
+    ("clause", "coordinate"),
+    [
+        ("having", "orders.revenue"),
+        ("having", "unknown.revenue"),
+        ("having", "status"),
+        ("order", "orders.status"),
+        ("order", "unknown.status"),
+    ],
+)
+def test_merge_renderer_rejects_stale_or_wrong_role_output_coordinates(
+    clause: str, coordinate: str
+) -> None:
+    plan = _plan()
+    spec = replace(
+        plan.merge_spec,
+        having=[Filter(dimension=coordinate, op="gt", values=[2])] if clause == "having" else [],
+        order_by=[(coordinate, "desc")] if clause == "order" else [],
+    )
+    restored = FederatedPlan.model_validate(
+        json.loads(json.dumps(replace(plan, merge_spec=spec).model_dump()))
+    )
+    for artifact in (spec, restored.merge_spec):
+        with pytest.raises(ValueError, match="not a selected"):
+            render_merge_sql(artifact)
 
 
 def test_observed_fact_presence_renders_a_non_null_source_predicate() -> None:

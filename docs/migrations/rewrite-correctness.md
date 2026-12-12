@@ -9,9 +9,12 @@ entity-deduplicated average. Query input schemas and release versions are unchan
 Federation artifacts now use version **5**. Upgrade `semql` and `semql-engine`
 together and recompile stored version-3 or version-4 plans; changing a serialized
 version number is not a migration. Third-party executors must understand final
-mask constants, compact NULL-aware truth operations, partial-count
-recomposition and distinct result projections before accepting these plans.
-These operations do not extend the query's public filter vocabulary.
+mask constants, compact NULL-aware truth operations, partial-count recomposition,
+distinct result projections and exact output coordinates in ORDER/HAVING before
+accepting these plans. A qualified-looking
+output label is one literal coordinate, not a catalog reference whose prefix
+can be discarded. These operations do not extend the query's public filter
+vocabulary.
 
 Masked measures retain their output mask and masking metadata after federation,
 including raw-row execution, empty inputs, and custom mask constants. A mask is

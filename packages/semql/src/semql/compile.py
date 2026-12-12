@@ -1235,13 +1235,15 @@ def _check_field_visibility(
         refs.append(f.dimension)
     if q.where is not None:
         refs.extend(_walk_where_dims(q.where))
+    # Completed-output clauses bind aliases before looking up declarations.
+    # Input predicates above must retain their ordinary catalog meaning.
     for hf in q.having:
-        refs.append(hf.dimension)
+        refs.append(q.aliases.get(hf.dimension, hf.dimension))
     if q.rank is not None:
-        refs.extend(q.rank.partition_by)
-        refs.extend(order.field for order in q.rank.order_by)
+        refs.extend(q.aliases.get(ref, ref) for ref in q.rank.partition_by)
+        refs.extend(q.aliases.get(order.field, order.field) for order in q.rank.order_by)
     for ref, _direction in q.order:
-        refs.append(ref)
+        refs.append(q.aliases.get(ref, ref))
     for ir in q.derived_measures:
         # InlineDerived operands are qualified ``cube.measure`` refs
         # (or unqualified names that resolve to the touched cubes).

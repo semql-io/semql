@@ -454,3 +454,53 @@ offset-equivalent bounds, exact exclusive ends, empty ranges/inputs, buckets,
 calendar coordinates, temporal residuals, physical pruning, masks, scopes and
 required-filter refusals. Ruff, mypy and Pyright passed for four changed files;
 API comparison found no breaking changes.
+
+## Final integration acceptance
+
+The complete-tree review and integrated caller checks exposed further
+interactions to close before publication. These extend existing correctness
+guarantees, not the unrelated operators proposed in issue #24.
+
+| Area | Required observable behavior |
+|---|---|
+| Canonical consumers | Cohort view keys, attributes, metrics and units resolve owning declarations while preserving public labels. |
+| Output coordinates | ORDER/HAVING carry exact emitted aliases, including qualified-looking labels, without reparsing them as input references. |
+| Single-fragment evidence | Top-level federation analysis agrees with the emitted fragment's columns and selected declarations. |
+| Clause authorization | Output aliases authorize their selected declarations; they cannot bypass field protection or become unrelated input fields. |
+| Result grain | Ungrouped temporal predicates do not create unreturned or ungrouped grain nodes. |
+| Empty membership | Semi-joins preserve scalar aggregate identities, final masks, HAVING and pagination for an empty qualifying population. |
+| Native masks | Scalar and comparison outputs preserve aggregate cardinality, final masks and masking metadata without retrieving protected inputs solely for masking. |
+| Protected bridges | Unsupported masked equality keys refuse before execution rather than joining public mask constants or exporting protected raw keys. |
+| Fragment bags | Aggregate rollups cannot replace row-preserving occurrence bags. |
+| AVG state | Synthetic declarations cannot collide with catalog fields before resolution; independent SUM/non-NULL COUNT weighting remains intact. |
+| Time rollups | Boundaries must cover complete stored buckets under the owning clock; partial or unproven substitutions decline. |
+| Scalar equivalence | Unproven cross-backend Unicode matching remains merge-only, with required/protected shapes refusing safely. |
+| Wire values | Exact decimal residuals survive actual JSON serialization and restoration without float conversion. |
+| DATE representation | Supported bounds retain range and precision; unsupported backend or UTC ranges refuse structurally. |
+| Bucket policy | Raw-row buckets retain the owning timezone and week start without changing occurrence multiplicity. |
+| Dense ranges | Spines use the aggregate's bucket policy and emit no bucket for an empty half-open interval. |
+| Dense federation | Unsupported genuine multi-backend raw dense fill refuses before execution rather than contradicting its analysis. |
+| Comparison intervals | Previous-period arithmetic uses common instant semantics and structured overflow/underflow refusals. |
+
+Continue serial implementation, scoped execution checks and source review,
+with local commits between completed slices. Preserve the 85% engine coverage
+floor and existing native-provider CI job; publish one update to the same PR
+only after integrated proof and final review.
+
+### Canonical consumer closure
+
+Cohort references now use owning declarations while retaining view-local output
+labels and masked-identity refusals. Merge clauses carry exact selected output
+coordinates; stale or wrong-role coordinates refuse instead of losing a prefix.
+Semantic clauses consume those same resolved coordinates. Single-fragment
+federation retains the emitter's analysis. Ungrouped time policies describe only
+the effective filtering interval, not a phantom output bucket.
+
+Explicit time aliases remain explicit even when equal to the underlying field
+name; absent aliases alone receive the bucket suffix. Ordered and unordered
+execution and JSON restoration share that rule across both merge modes.
+
+Verification passed 703 compiler/consumer tests and 140 native cases, with
+52 inapplicable cells skipped. Ruff, mypy and Pyright passed for 15 affected
+files; API comparison found no breaking changes. Scoped Large source review
+reported no remaining actionable findings in these five repairs.

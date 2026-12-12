@@ -26,7 +26,6 @@ from semql.federate import (
     MeasureOutput,
     MergeSpec,
 )
-from semql.refs import field_of, local_name
 from semql.spec import DecimalLiteral
 from sqlglot import exp
 
@@ -226,6 +225,17 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     positional GROUP BY lines up. An all-passthrough spec (the degenerate
     single-backend plan) renders as a plain projection with no GROUP BY.
     """
+    selected_measures = {m.output_name for m in spec.measures}
+    for having_filter in spec.having:
+        if having_filter.dimension not in selected_measures:
+            raise ValueError(
+                f"HAVING references {having_filter.dimension!r}, not a selected measure."
+            )
+    selected_outputs = selected_measures | {d.output_name for d in spec.dimensions}
+    for reference, _direction in spec.order_by:
+        if reference not in selected_outputs:
+            raise ValueError(f"ORDER BY references {reference!r}, not a selected output.")
+
     binder = _Binder()
     primary = spec.primary_index
 
@@ -276,17 +286,12 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
             # including over an empty input. Do not emit one mask per raw row.
             select = select.group_by(exp.Tuple())
 
-    selected = {m.output_name for m in spec.measures}
     for hf in spec.having:
-        alias = field_of(hf.dimension)
-        if alias not in selected:
-            raise ValueError(f"HAVING references {hf.dimension!r}, not a selected measure.")
-        select = select.having(_having_term(alias, hf.op, tuple(hf.values), binder))
+        select = select.having(_having_term(hf.dimension, hf.op, tuple(hf.values), binder))
 
     for ref, direction in spec.order_by:
-        alias = local_name(ref)
         select = select.order_by(
-            exp.Ordered(this=exp.column(alias, quoted=True), desc=direction == "desc")
+            exp.Ordered(this=exp.column(ref, quoted=True), desc=direction == "desc")
         )
 
     if spec.limit is not None:

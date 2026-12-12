@@ -363,6 +363,303 @@ def backend(request: pytest.FixtureRequest) -> collections.abc.Iterator[_Backend
                 container.stop()
 
 
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("alias", ["facts.total", "facts.other"])
+@pytest.mark.parametrize("clause", ["order", "alias_having", "real_having"])
+@pytest.mark.parametrize("nonemitted_alias", [False, True])
+def test_native_qualified_looking_merge_alias_uses_selected_count(
+    backend: _Backend, mode: str, alias: str, clause: str, nonemitted_alias: bool
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("native fact plus DuckDB lookup requires distinct backends")
+    facts = Cube(
+        name="facts",
+        table=f"{backend.prefix}events",
+        alias="f",
+        dialect=backend.dialect,
+        base_predicate="{f}.region <> 'Z'",
+        dimensions=[Dimension(name="region", sql="{f}.region", type="string")],
+        measures=[
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="total", sql="{f}.amount", agg="sum"),
+        ],
+        joins=[Join(to="cities", relationship="many_to_one", on="{f}.region = {c}.id")],
+    )
+    cities = Cube(
+        name="cities",
+        table="alias_cities",
+        alias="c",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{c}.id", type="string"),
+            Dimension(name="city", sql="{c}.city", type="string"),
+        ],
+    )
+    emitted_alias = "first" if nonemitted_alias else alias
+    real_having = clause == "real_having"
+    query = SemanticQuery(
+        dimensions=["cities.city"],
+        measures=["facts.n", "facts.total"],
+        aliases=(
+            {"first": "facts.n", alias: "facts.n"} if nonemitted_alias else {alias: "facts.n"}
+        ),
+        having=(
+            [Filter(dimension="total", op="gte", values=[75])]
+            if real_having
+            else [Filter(dimension=alias, op="gte", values=[2])]
+            if clause == "alias_having"
+            else []
+        ),
+        order=[("total" if real_having else alias, "desc")],
+        limit=1,
+    )
+    plan = compile_federated_query(
+        query,
+        {cube.name: cube for cube in (facts, cities)},
+        mode=cast(FederationMode, mode),
+        viewer=AuthContext(viewer_id="alias-reader"),
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    with duckdb.connect() as local:
+        local.execute("CREATE TABLE alias_cities(id VARCHAR, city VARCHAR)")
+        local.execute("INSERT INTO alias_cities VALUES ('A','Delhi'),('B','Rome')")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        result = engine.run(restored)
+    assert result.columns == ["city", emitted_alias, "total"]
+    assert result.rows == ([("Rome", 1, 90)] if real_having else [("Delhi", 3, 60)])
+    assert [
+        (meta.name, meta.kind, meta.storage_type, meta.masked) for meta in result.column_meta
+    ] == [
+        ("city", "dimension", "string", False),
+        (emitted_alias, "measure", "integer", False),
+        ("total", "measure", "number", False),
+    ]
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert result.analysis.result is not None
+    nodes = {node.node_id: node for node in result.analysis.nodes}
+    ((ordered_id, direction),) = result.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == ("facts.total" if real_having else "facts.n")
+    assert direction == "desc"
+    if clause != "order":
+        (predicate_id,) = result.analysis.result.predicate_ids
+        assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == (
+            "facts.total" if real_having else "facts.n"
+        )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("alias", [None, "t"])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_native_time_output_base_spelling_alias_preserves_rows_and_coordinates(
+    backend: _Backend, mode: str, alias: str | None, ordered: bool
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("native fact plus DuckDB lookup requires distinct backends")
+    facts = Cube(
+        name="facts",
+        table=f"{backend.prefix}events",
+        alias="f",
+        dialect=backend.dialect,
+        base_predicate="{f}.region <> 'Z'",
+        dimensions=[Dimension(name="region", sql="{f}.region", type="string")],
+        time_dimensions=[TimeDimension(name="t", sql="{f}.occurred_at")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to="cities", relationship="many_to_one", on="{f}.region = {c}.id")],
+    )
+    cities = Cube(
+        name="cities",
+        table="time_alias_cities",
+        alias="c",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{c}.id", type="string"),
+            Dimension(name="city", sql="{c}.city", type="string"),
+        ],
+    )
+    coordinate = alias if alias is not None else "t_day"
+    query = SemanticQuery(
+        dimensions=["cities.city"],
+        measures=["facts.n"],
+        time_dimension=TimeWindow(
+            dimension="facts.t", granularity="day", range=("2024-01-01", "2024-01-04")
+        ),
+        aliases={alias: "facts.t"} if alias is not None else {},
+        order=[(coordinate, "asc"), ("cities.city", "asc")] if ordered else [],
+    )
+    plan = compile_federated_query(
+        query,
+        {cube.name: cube for cube in (facts, cities)},
+        mode=cast(FederationMode, mode),
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    expected = [
+        ("Delhi", dt.date(2024, 1, 1), 2),
+        ("Delhi", dt.date(2024, 1, 3), 1),
+        ("Rome", dt.date(2024, 1, 3), 1),
+    ]
+    with duckdb.connect() as local:
+        local.execute("CREATE TABLE time_alias_cities(id VARCHAR, city VARCHAR)")
+        local.execute("INSERT INTO time_alias_cities VALUES ('A','Delhi'),('B','Rome')")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        for artifact in (plan, restored):
+            result = engine.run(artifact)
+            assert result.columns == ["city", coordinate, "n"]
+            assert [(meta.name, meta.kind, meta.masked) for meta in result.column_meta] == [
+                ("city", "dimension", False),
+                (coordinate, "time", False),
+                ("n", "measure", False),
+            ]
+            rows: list[tuple[object, dt.date, object]] = []
+            for city, bucket, count in result.rows:
+                assert isinstance(bucket, dt.datetime)
+                assert bucket.time().replace(tzinfo=None) == dt.time()
+                rows.append((city, bucket.date(), count))
+            if ordered:
+                assert rows == expected
+            else:
+                assert Counter(rows) == Counter(expected)
+            assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+            nodes = {node.node_id: node for node in result.analysis.nodes}
+            assert [nodes[output.node_id].catalog_ref for output in result.analysis.outputs] == [
+                "cities.city",
+                "facts.t",
+                "facts.n",
+            ]
+            assert result.analysis.result is not None
+            if ordered:
+                ((time_id, time_direction), (city_id, city_direction)) = (
+                    result.analysis.result.order
+                )
+                assert nodes[time_id].catalog_ref == "facts.t"
+                assert nodes[city_id].catalog_ref == "cities.city"
+                assert (time_direction, city_direction) == ("asc", "asc")
+            else:
+                assert result.analysis.result.order == ()
+
+
+@pytest.mark.parametrize("entrypoint", ["native", "federated"])
+@pytest.mark.parametrize("aliased", [False, True])
+def test_native_ungrouped_time_window_preserves_rows_and_only_selected_grain(
+    backend: _Backend, entrypoint: str, aliased: bool
+) -> None:
+    cube = Cube(
+        name="facts",
+        table=f"{backend.prefix}events",
+        alias="f",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        time_dimensions=[TimeDimension(name="t", sql="{f}.occurred_at")],
+    )
+    query = SemanticQuery(
+        dimensions=["facts.id"],
+        ungrouped=True,
+        aliases={"first": "facts.id", "second": "facts.id"} if aliased else {},
+        time_dimension=TimeWindow(
+            dimension="facts.t", granularity="day", range=("2024-01-01", "2024-01-02")
+        ),
+        order=[("second" if aliased else "facts.id", "asc")],
+        limit=10,
+    )
+    output_name = "second" if aliased else "id"
+    if entrypoint == "native":
+        compiled = compile_query(query, {cube.name: cube})
+        assert backend.rows(compiled) == [{output_name: 1}, {output_name: 2}]
+        analysis = compiled.analysis
+    else:
+        plan = compile_federated_query(query, {cube.name: cube})
+        result = Engine(adapters={backend.dialect: backend.adapter}).run(plan)
+        assert result.columns == [output_name]
+        assert result.rows == [(1,), (2,)]
+        assert [output.sql_alias for output in result.analysis.outputs] == [output_name]
+        assert result.analysis == plan.fragments[0].analysis
+        analysis = result.analysis
+    assert analysis.result is not None
+    nodes = {node.node_id: node for node in analysis.nodes}
+    assert analysis.result.grain_kind == "rows"
+    assert [nodes[node_id].catalog_ref for node_id in analysis.result.grain_node_ids] == [
+        "facts.id"
+    ]
+    (time_binding,) = [
+        binding for binding in analysis.binding_dependencies if binding.kind == "time_range"
+    ]
+    assert time_binding.reference == "facts.t"
+    assert time_binding.operator == "half_open"
+    population = next(
+        population
+        for population in analysis.populations
+        if population.population_id == analysis.result.population_ref
+    )
+    (predicate_id,) = population.predicate_ids
+    assert analysis.result.predicate_ids == ()
+    assert nodes[predicate_id].catalog_ref == "facts.t"
+    assert nodes[predicate_id].binding_refs == (time_binding.slot,)
+    assert analysis.result.time_policy is not None
+    assert analysis.result.time_policy.current_binding_ref == time_binding.slot
+    assert analysis.result.time_policy.granularity is None
+    assert analysis.result.time_policy.week_start is None
+    assert analysis.result.time_policy.fill_value is None
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize("alias", ["facts.renamed", "facts.missing"])
+def test_native_authenticated_output_alias_authorizes_and_binds_selected_count(
+    backend: _Backend, entrypoint: str, through_view: bool, alias: str
+) -> None:
+    cube = Cube(
+        name="facts",
+        table=f"{backend.prefix}events",
+        alias="f",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="region", sql="{f}.region", type="string")],
+        measures=[
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="renamed", sql="{f}.amount", agg="sum", required_roles=["admin"]),
+        ],
+    )
+    view = View(name="public", fields={"count": "facts.n"})
+    views = {view.name: view}
+    selected = "public.count" if through_view else "facts.n"
+    query = SemanticQuery(
+        dimensions=["facts.region"],
+        measures=[selected],
+        aliases={"first": selected, alias: selected},
+        having=[Filter(dimension=alias, op="gte", values=[2])],
+        order=[(alias, "desc")],
+    )
+    viewer = AuthContext(viewer_id="count-reader")
+    compiled = (
+        compile_query(query, {cube.name: cube}, views=views, viewer=viewer)
+        if entrypoint == "query"
+        else compile_plan(
+            to_logical_plan(query, {cube.name: cube}, views=views),
+            {cube.name: cube},
+            views=views,
+            viewer=viewer,
+        )
+    )
+    assert backend.rows(compiled) == [{"region": "A", alias: 3}]
+    assert compiled.columns == ["region", alias]
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert compiled.analysis.result is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    ((ordered_id, direction),) = compiled.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "facts.n"
+    assert direction == "desc"
+    (predicate_id,) = compiled.analysis.result.predicate_ids
+    assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == "facts.n"
+
+
 def _url_host(host: str) -> str:
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
@@ -913,7 +1210,7 @@ def test_federated_having_and_order_keep_logical_identity_and_resolve_physical_a
     dimension_output = "area" if custom_aliases else "regions_n" if collision else "label"
     measure_output = "net" if custom_aliases else "events_n" if collision else "n"
     assert result.columns == [dimension_output, "amount", measure_output]
-    assert restored.merge_spec.having[0].dimension == f"events.{measure_output}"
+    assert restored.merge_spec.having[0].dimension == measure_output
     assert [output.sql_alias for output in result.analysis.outputs] == result.columns
     assert result.analysis.result is not None
     nodes = {node.node_id: node for node in result.analysis.nodes}
@@ -1225,7 +1522,7 @@ def test_symmetric_having_and_order_resolve_collisions_without_rewriting_analysi
         ["area", "sales", "effort"] if custom_aliases else ["id", "events_total", "worklog_total"]
     )
     assert restored.merge_spec.having[0].dimension == (
-        "worklog.effort" if custom_aliases else "worklog.worklog_total"
+        "effort" if custom_aliases else "worklog_total"
     )
     assert [output.sql_alias for output in result.analysis.outputs] == result.columns
     assert result.analysis.result is not None
@@ -1366,18 +1663,14 @@ def test_interleaved_symmetric_measures_preserve_identity_rows_metadata_and_clau
         (predicate_id,) = result.analysis.result.predicate_ids
         assert nodes[predicate_id].catalog_ref == "worklog.hours"
         assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == "worklog.hours"
-        assert restored.merge_spec.having[0].dimension == (
-            "worklog.effort" if custom_aliases else "worklog.hours"
-        )
+        assert restored.merge_spec.having[0].dimension == ("effort" if custom_aliases else "hours")
     else:
         assert result.analysis.result.predicate_ids == ()
     if clause != "having":
         ((ordered_id, direction),) = result.analysis.result.order
         assert nodes[ordered_id].catalog_ref == "worklog.hours"
         assert direction == "desc"
-        assert restored.merge_spec.order_by == [
-            ("worklog.effort" if custom_aliases else "worklog.hours", "desc")
-        ]
+        assert restored.merge_spec.order_by == [("effort" if custom_aliases else "hours", "desc")]
     else:
         assert result.analysis.result.order == ()
 

@@ -15,6 +15,10 @@ These assert the gaps closed in F-M1:
 
 from __future__ import annotations
 
+import json
+from typing import Literal
+
+import pytest
 from semql import (
     Catalog,
     Cube,
@@ -25,7 +29,7 @@ from semql import (
     SemanticQuery,
     TimeDimension,
 )
-from semql.federate import DimensionOutput, MeasureOutput, compile_federated_query
+from semql.federate import DimensionOutput, FederatedPlan, MeasureOutput, compile_federated_query
 from semql.spec import BoolExpr, Filter, TimeWindow
 
 
@@ -118,6 +122,53 @@ def test_distributive_time_output_has_no_grain() -> None:
     plan = compile_federated_query(q, _catalog(), mode="distributive")
     time_out = _time_output(plan.merge_spec.dimensions, "created_at_day")
     assert time_out.time_grain is None
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("alias", [None, "created_at", "when"])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_time_output_alias_equal_to_base_name_is_explicit(
+    mode: Literal["distributive", "raw_rows"], alias: str | None, ordered: bool
+) -> None:
+    coordinate = alias if alias is not None else "created_at_day"
+    query = SemanticQuery(
+        measures=["orders.count"],
+        dimensions=["customers.region"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at",
+            granularity="day",
+            range=("2020-01-01", "2020-01-03"),
+        ),
+        aliases={alias: "orders.created_at"} if alias is not None else {},
+        order=[(coordinate, "asc")] if ordered else [],
+    )
+    plan = compile_federated_query(query, _catalog(), mode=mode)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    for artifact in (plan, restored):
+        assert artifact.columns == ["region", coordinate, "count"]
+        assert [(meta.name, meta.kind) for meta in artifact.column_meta] == [
+            ("region", "dimension"),
+            (coordinate, "time"),
+            ("count", "measure"),
+        ]
+        assert [output.sql_alias for output in artifact.analysis.outputs] == artifact.columns
+        (time_output,) = [
+            output for output in artifact.merge_spec.dimensions if output.column_meta.kind == "time"
+        ]
+        assert time_output.output_name == coordinate
+        assert time_output.column_meta.name == coordinate
+        assert time_output.time_grain == ("day" if mode == "raw_rows" else None)
+        nodes = {node.node_id: node for node in artifact.analysis.nodes}
+        assert nodes[artifact.analysis.outputs[1].node_id].catalog_ref == "orders.created_at"
+        assert artifact.analysis.result is not None
+        if ordered:
+            assert artifact.merge_spec.order_by == [(coordinate, "asc")]
+            ((ordered_id, direction),) = artifact.analysis.result.order
+            assert nodes[ordered_id].catalog_ref == "orders.created_at"
+            assert direction == "asc"
+        else:
+            assert artifact.merge_spec.order_by == []
+            assert artifact.analysis.result.order == ()
 
 
 def test_distributive_granularity_column_meta_aligned() -> None:
