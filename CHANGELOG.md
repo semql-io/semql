@@ -107,6 +107,12 @@ packages version in lockstep. Format loosely follows
   Unsupported multi-backend raw-row dense filling refuses before execution.
 - Normalize previous-period bounds as instants before arithmetic; refuse
   unrepresentable intervals without disclosing or clipping endpoint values.
+- Bind offset-free PostgreSQL/DuckDB timestamp windows as UTC and ClickHouse
+  windows as exact UTC microseconds. Keep uncertain-precision source pruning
+  conservative; refuse lossy SemQL-owned normalization.
+- Require an explicit bucket timezone for clock-dependent built-in timestamp
+  spines; keep DATE/calendar, BigQuery UTC and custom-strategy contracts separate.
+  Decline PostgreSQL/DuckDB timestamp-window rollups without clock-alignment proof.
 - Materialize and stream unzoned ClickHouse DateTime64 civil coordinates and
   Date32 dates losslessly; refuse unsupported precision or timezone erasure.
 - Preserve literal output aliases through federated ordering, HAVING and

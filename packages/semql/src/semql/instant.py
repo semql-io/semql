@@ -13,7 +13,45 @@ Lives at the top of the dep graph: no semql imports.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import re
+from datetime import UTC, date, datetime
+
+_SUBMICROSECOND_FRACTION = re.compile(r"[.,][0-9]{6}[0-9]*[1-9]")
+_FRACTIONAL_ZERO_OFFSET = re.compile(r"[+-]00(?::?00){0,2}[.,]0*[1-9][0-9]*$")
+
+
+class InstantPrecisionError(ValueError):
+    """An endpoint cannot be represented losslessly by a Python datetime."""
+
+
+def parse_microsecond_instant(value: str) -> datetime:
+    """Parse only endpoints whose fractions survive microsecond conversion.
+
+    Check the original time and offset fractions before fromisoformat silently
+    truncates them. Extra trailing zeroes are lossless and remain supported.
+    Ordinary backend-owned binds can continue using the original endpoint.
+    """
+    # CPython also discards a fractional offset when its whole-second part
+    # is zero, even when that fraction has only six digits.
+    if _SUBMICROSECOND_FRACTION.search(value) or _FRACTIONAL_ZERO_OFFSET.search(value):
+        raise InstantPrecisionError("Time endpoint cannot be converted losslessly to microseconds.")
+    return parse_instant(value)
+
+
+def utc_naive_endpoint(value: str) -> str:
+    """Make naive endpoints UTC without normalizing backend-owned precision."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    if parsed.tzinfo is not None:
+        return value
+    try:
+        calendar = date.fromisoformat(value)
+    except ValueError:
+        # Keep every original fractional digit for the backend's own codec.
+        return value + "+00:00"
+    return calendar.isoformat() + "T00:00:00+00:00"
 
 
 def parse_instant(value: str) -> datetime:
@@ -39,4 +77,9 @@ def parse_instant(value: str) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
-__all__ = ["parse_instant"]
+__all__ = [
+    "InstantPrecisionError",
+    "parse_instant",
+    "parse_microsecond_instant",
+    "utc_naive_endpoint",
+]

@@ -89,6 +89,32 @@ def test_ranges_intersect_honours_utc_offsets() -> None:
     assert _ranges_intersect(q, (None, "2024-01-01T00:00:00+00:00")) is False
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        ("2023-12-31T23:59:59Z", "2024-01-01T00:00:00.0000009Z"),
+        ("2023-12-31T23:59:59Z", "2024-01-01T00:00:00+00:00:00.000001"),
+    ],
+)
+def test_partition_routing_retains_sources_when_backend_precision_is_uncertain(
+    query: tuple[str, str],
+) -> None:
+    cube = _utc_split_cube()
+    selected = select_physical_sources(cube, TimeWindow(dimension="orders.placed_at", range=query))
+    assert [source.name for source in selected] == ["archive", "live"]
+
+
+def test_partition_routing_still_prunes_lossless_trailing_zeroes() -> None:
+    selected = select_physical_sources(
+        _utc_split_cube(),
+        TimeWindow(
+            dimension="orders.placed_at",
+            range=("2023-12-31T23:59:59Z", "2024-01-01T00:00:00.000000000Z"),
+        ),
+    )
+    assert [source.name for source in selected] == ["archive"]
+
+
 def test_ranges_intersect_treats_equal_instants_as_half_open() -> None:
     """'2024-01-01' and '2024-01-01T00:00:00' are the same instant; the
     half-open touching rule must hold across the textual difference."""

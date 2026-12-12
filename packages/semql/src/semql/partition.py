@@ -51,7 +51,7 @@ from semql._resolve import resolve_sql as resolve_catalog_sql
 from semql.backend import SqlResolver, _ident
 from semql.dialect import dialect_for
 from semql.errors import ContractError
-from semql.instant import parse_instant
+from semql.instant import InstantPrecisionError, parse_microsecond_instant
 from semql.model import Cube, TimePartitionedSource, View
 from semql.spec import TimeWindow
 
@@ -107,21 +107,26 @@ def _ranges_intersect(
 ) -> bool:
     """Half-open interval intersection. ``None`` is open-ended.
 
-    Endpoints are compared by *instant* (:func:`parse_instant`), not as
+    Endpoints are compared by exact microsecond instant, not as
     lexical strings: ``"2024-01-01"`` and ``"2024-01-01T00:00:00+00:00"``
     are the same boundary, and an offset-bearing endpoint sorts by the
     moment it denotes, not its leading digits (the routing bug).
 
-    Touching ranges (``a_end == b_start``) do NOT intersect — the
-    boundary belongs to the source with the matching inclusive
-    lower bound, not both."""
+    Touching exact ranges (``a_end == b_start``) do NOT intersect. A boundary
+    whose precision cannot be represented losslessly cannot prove exclusion:
+    retain that source and let the original backend predicate decide."""
     q_lo, q_hi = query
     s_lo, s_hi = src
-    if q_lo is not None and s_hi is not None and not parse_instant(q_lo) < parse_instant(s_hi):
+    if q_lo is not None and s_hi is not None and _proves_at_or_after(q_lo, s_hi):
         return False
-    return not (
-        q_hi is not None and s_lo is not None and not parse_instant(s_lo) < parse_instant(q_hi)
-    )
+    return not (q_hi is not None and s_lo is not None and _proves_at_or_after(s_lo, q_hi))
+
+
+def _proves_at_or_after(left: str, right: str) -> bool:
+    try:
+        return parse_microsecond_instant(left) >= parse_microsecond_instant(right)
+    except InstantPrecisionError:
+        return False
 
 
 def _raw_dependencies(

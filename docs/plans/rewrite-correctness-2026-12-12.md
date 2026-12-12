@@ -644,3 +644,56 @@ for four affected files; Python API comparison found no breaks. Scoped Large
 source review cleared the coordinate repair and both regression-oracle
 corrections. Native ClickHouse normalized time binding remains the final known
 integration failure before final verification/publication.
+
+### Post-closure instant-window and clock contracts
+
+Timestamp windows use common instants without silently discarding precision.
+Built-in PostgreSQL/DuckDB codecs make offset-free bounds explicitly UTC while
+preserving backend-owned fractional digits; ClickHouse uses integer UTC
+microseconds. Custom codecs and ordinary scalar predicates remain separate.
+SemQL-owned parsing refuses nonzero discarded fractions and CPython's lossy
+zero-whole-second fractional offsets. Partition routing keeps uncertain
+intersections rather than excluding backend-visible boundary rows.
+
+Dense timestamp filling requires a proven shared aggregate/spine clock.
+Clock-dependent built-ins refuse missing cube timezones; DATE/calendar,
+BigQuery's UTC premise and custom public spine strategies retain their contracts.
+Known naive-UTC fixture storage is exposed as UTC instants before applying a
+bucket clock. PostgreSQL/DuckDB timestamp-window rollups require clock-alignment proof
+even for offset-free bounds; otherwise the valid query reads its base table.
+
+Independent exact bags cover explicit/previous comparisons, date-only and
+offset-equivalent endpoints, one/two microseconds, empty windows, lossless
+trailing zeroes, precision refusals, PostgreSQL session clocks and boundary
+rounding, physical-source provenance, populated/empty dense windows and DST
+folds. UTC-intended ClickHouse fixtures declare their physical clocks explicitly.
+Materialized timestamps remain aware instants; their display timezone need not
+equal the source timezone. Numeric totals, membership and multiplicity remain
+exact, with rational percentage oracles using only representation tolerances.
+
+Final local verification passed 2,208 compiler/caller tests and 13 snapshots,
+with two unsupported matrix cells skipped and one existing expected failure.
+The complete engine package, with required native PostgreSQL/ClickHouse providers,
+passed 4,636 tests with 1,474 explicit skips and 87.30% branch-aware coverage,
+above the unchanged 85% floor. Ruff, mypy, project-wide Pyright, boundaries and
+API comparison passed; the pipeline demo and all six actual metric-contract
+demo oracles completed. Final Large source review found no remaining actionable
+P1/P2 findings in its inspected eight-package context.
+
+Outside canonical checks, strict Pyright on the demo reports two pre-existing
+unused `tail` assignments. Mypy on the optional AWS probe reports missing
+`boto3`/`botocore` imports and a dependent Any return. These unrelated optional
+checks were not repaired or used to widen the project's dependency set.
+
+Genuine bound built-in parameter/truncation delegates retain their codec and
+calendar ownership, including ClickHouse Date32 range and exact microsecond
+windows. Overridden parameter codecs and public custom spine implementations
+remain host-owned rather than being inferred from a wrapper's class.
+
+Comparison HAVING/ORDER references use the selected-output namespace, including
+qualified-looking comparison facets. Input declarations, predicates, time axes,
+derived operands and every alias target still pass viewer visibility checks.
+Inactive private declarations remain discovery-only: native and federated
+oracles verify that they do not introduce scans, bindings or exposed identities.
+UTC calendar assertions compare aware instants in the declared clock instead
+of assuming the merge session renders UTC.

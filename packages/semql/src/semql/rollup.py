@@ -204,6 +204,16 @@ def _whole_time_buckets(
     # different boundaries even when their granularity strings are identical.
     if dialects is not None and cube.dialect in dialects:
         return False
+    if (
+        query.time_dimension is not None
+        and cube.dialect in (Dialect.POSTGRES, Dialect.DUCKDB)
+        and time_field.type != "date"
+    ):
+        # Window bounds are UTC instants, while an unconverted TIMESTAMPTZ
+        # column buckets in the session clock. The catalog does not declare
+        # its physical timestamp type or the stored bucket clock. Naive flat
+        # filters still share their column/session clock; DATE is zone-free.
+        return False
     if query.time_dimension is not None and not all(
         _bucket_boundary(endpoint, cube, rollup, time_field)
         for endpoint in query.time_dimension.range

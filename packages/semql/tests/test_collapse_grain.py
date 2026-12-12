@@ -11,6 +11,7 @@ wiring and one end-to-end compile check.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from semql.autoplan import autoplan, collapse_unrequested_grain
@@ -243,7 +244,9 @@ def test_collapsed_query_compiles_without_time_bucket(catalog: dict[str, Cube]) 
     assert "created_at_day" not in out.sql
     assert "date_trunc" not in out.sql.lower()
     # The window still filters: both range params are bound.
-    assert set(out.params.values()) == set(_RANGE)
+    assert {datetime.fromisoformat(value) for value in out.params.values()} == {
+        datetime.fromisoformat(value).replace(tzinfo=UTC) for value in _RANGE
+    }
     # Aggregation over the whole window remains grouped by the entity dim.
     assert "GROUP BY" in out.sql
     assert out.columns == ["region", "revenue"]

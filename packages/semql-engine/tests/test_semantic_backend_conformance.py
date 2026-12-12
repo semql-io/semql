@@ -13,6 +13,7 @@ import collections.abc
 import dataclasses
 import datetime as dt
 import json
+import math
 import os
 import urllib.parse
 import urllib.request
@@ -65,7 +66,7 @@ from semql.cohort import (
 )
 from semql.compile import CompiledQuery, CompileError, compile_plan
 from semql.dialect import dialect_for
-from semql.errors import PlaceholderError
+from semql.errors import ContractError
 from semql.logical import Predicate, apply_partition_to_plan, to_logical_plan
 from semql.model import DimTypeLiteral, GranularityLiteral
 from semql.parse import parse_sql_statement
@@ -150,6 +151,7 @@ class _Backend:
             table=f"{self.prefix}{table}",
             alias="e",
             dialect=self.dialect,
+            timezone="UTC",
             measures=[
                 Measure(name="amount", sql="{e}.amount", agg="sum", unit="currency"),
                 Measure(name="n", sql="*", agg="count"),
@@ -165,7 +167,14 @@ class _Backend:
                 Measure(name="share", sql="", agg="ratio", numerator="amount", denominator="views"),
             ],
             dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
-            time_dimensions=[TimeDimension(name="at", sql="{e}.occurred_at")],
+            time_dimensions=[
+                TimeDimension(
+                    name="at",
+                    sql="{e}.occurred_at"
+                    if self.dialect == Dialect.CLICKHOUSE
+                    else "({e}.occurred_at AT TIME ZONE 'UTC')",
+                )
+            ],
             rollups=[
                 Rollup(
                     name="by_region",
@@ -296,7 +305,7 @@ def backend(request: pytest.FixtureRequest) -> collections.abc.Iterator[_Backend
         if dialect == Dialect.CLICKHOUSE:
             execute(
                 f"CREATE TABLE {prefix}events (id Int32, region String, amount Nullable(Float64), "
-                "views Float64, occurred_at DateTime) ENGINE=Memory"
+                "views Float64, occurred_at DateTime('UTC')) ENGINE=Memory"
             )
             execute(
                 f"CREATE TABLE {prefix}event_totals (region String, amount Nullable(Float64), "
@@ -523,7 +532,12 @@ def test_native_time_output_base_spelling_alias_preserves_rows_and_coordinates(
             rows: list[tuple[object, dt.date, object]] = []
             for city, bucket, count in result.rows:
                 assert isinstance(bucket, dt.datetime)
-                assert bucket.time().replace(tzinfo=None) == dt.time()
+                if backend.dialect == Dialect.CLICKHOUSE:
+                    assert bucket.utcoffset() is not None
+                    bucket = bucket.astimezone(dt.UTC)
+                else:
+                    assert bucket.tzinfo is None
+                assert bucket.time() == dt.time()
                 rows.append((city, bucket.date(), count))
             if ordered:
                 assert rows == expected
@@ -1144,6 +1158,721 @@ def test_native_unmasked_catalog_ratio_keeps_independently_masked_operands(
         (constant, constant, None if empty else 15)
     ]
     assert [meta.masked for meta in compiled.column_meta] == [True, True, False]
+
+
+@pytest.fixture(scope="module", params=["seconds", "micros"])
+def instant_window_sources(
+    backend: _Backend, request: pytest.FixtureRequest
+) -> tuple[dict[str, Cube], list[tuple[dt.datetime, str, int]]]:
+    from semql.model import TimePartition, TimePartitionedSource
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("native timestamp binding witness")
+    pivot = dt.datetime(2024, 1, 2, tzinfo=dt.UTC)
+    facts = [
+        (pivot - dt.timedelta(days=1), "shared", 2),
+        (pivot - dt.timedelta(seconds=2), "prior_only", 3),
+        (pivot - dt.timedelta(seconds=1), "shared", 5),
+        (pivot, "shared", 7),
+        (pivot + dt.timedelta(seconds=1), "shared", 17),
+        (pivot + dt.timedelta(seconds=2), "current_only", 19),
+        (pivot + dt.timedelta(hours=2), "current_only", 29),
+        (pivot + dt.timedelta(hours=12), "current_only", 23),
+        (pivot + dt.timedelta(days=1), "outside", 1000),
+    ]
+    if request.param == "micros":
+        facts.extend(
+            [
+                (pivot + dt.timedelta(microseconds=1), "shared", 11),
+                (pivot + dt.timedelta(microseconds=2), "current_only", 13),
+            ]
+        )
+    token = uuid.uuid4().hex
+    sources: list[TimePartitionedSource] = []
+    for name, start, end in (
+        ("prior", None, pivot),
+        ("current", pivot, pivot + dt.timedelta(days=1)),
+        ("outside", pivot + dt.timedelta(days=1), None),
+    ):
+        table = backend.prefix + "instant_window_" + token + "_" + name
+        selected = [
+            (stamp, region, amount)
+            for stamp, region, amount in facts
+            if (start is None or start <= stamp) and (end is None or stamp < end)
+        ]
+        if backend.dialect == Dialect.CLICKHOUSE:
+            timestamp = (
+                "DateTime64(6, 'Asia/Kolkata')"
+                if request.param == "micros"
+                else "DateTime('Asia/Kolkata')"
+            )
+            backend.setup(
+                f"CREATE TABLE {table} (at {timestamp}, region String, amount Int32) ENGINE=Memory"
+            )
+            # Source literals are owning-column wall clocks, while every query
+            # endpoint below denotes a UTC instant independently of this clock.
+            values = ",".join(
+                f"('{stamp.astimezone(ZoneInfo('Asia/Kolkata')).replace(tzinfo=None)}',"
+                f"'{region}',{amount})"
+                for stamp, region, amount in selected
+            )
+        else:
+            backend.setup(f"CREATE TABLE {table} (at TIMESTAMPTZ, region VARCHAR, amount INTEGER)")
+            values = ",".join(
+                f"('{stamp.isoformat()}','{region}',{amount})" for stamp, region, amount in selected
+            )
+        backend.setup(f"INSERT INTO {table} VALUES {values}")
+        sources.append(
+            TimePartitionedSource(
+                name=name,
+                table=table,
+                range_start=None if start is None else start.isoformat(),
+                range_end=None if end is None else end.isoformat(),
+            )
+        )
+    cube = Cube(
+        name="instant_events",
+        alias="i",
+        dialect=backend.dialect,
+        timezone="Asia/Kolkata",
+        physical_sources=sources,
+        time_partition=TimePartition(time_dimension="at"),
+        dimensions=[Dimension(name="region", sql="{i}.region", type="string")],
+        time_dimensions=[TimeDimension(name="at", sql="{i}.at")],
+        measures=[Measure(name="amount", sql="{i}.amount", agg="sum", unit="currency")],
+    )
+    return {cube.name: cube}, facts
+
+
+def _native_instant_window_artifacts(
+    backend: _Backend,
+    query: SemanticQuery,
+    catalog: dict[str, Cube],
+    *,
+    dialects: dict[Dialect, DialectStrategy] | None = None,
+) -> collections.abc.Iterator[
+    tuple[collections.abc.Iterable[collections.abc.Sequence[Any]], CompiledQuery]
+]:
+    from semql.federate import FederatedPlan
+
+    logical = to_logical_plan(query, catalog)
+    source = catalog["instant_events"]
+    if source.physical_sources:
+        logical = apply_partition_to_plan(logical, source)
+    for compiled in (
+        compile_query(query, catalog, dialects=dialects),
+        compile_plan(logical, catalog, dialects=dialects),
+    ):
+        executed = backend.adapter.execute(compiled.sql, compiled.params)
+        assert executed.columns == compiled.columns
+        yield executed.rows, compiled
+    if query.compare is not None:
+        return
+    plan = compile_federated_query(query, catalog, dialects=dialects)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    result = Engine(adapters={backend.dialect: backend.adapter}).run(restored)
+    assert result.columns == restored.columns
+    assert result.column_meta == restored.column_meta
+    assert result.analysis == restored.analysis
+    yield result.rows, restored.fragments[0]
+
+
+def _instant_comparison_bag(
+    facts: list[tuple[dt.datetime, str, int]],
+    current: tuple[dt.datetime, dt.datetime],
+    prior: tuple[dt.datetime, dt.datetime],
+) -> Counter[tuple[object, ...]]:
+    populations: list[dict[str, int]] = []
+    for start, end in (current, prior):
+        totals: dict[str, int] = {}
+        for stamp, region, amount in facts:
+            if start <= stamp < end:
+                totals[region] = totals.get(region, 0) + amount
+        populations.append(totals)
+    now, before = populations
+    return Counter(
+        (
+            region,
+            now.get(region),
+            before.get(region),
+            now.get(region, 0) - before.get(region, 0),
+            (
+                Fraction((now[region] - before[region]) * 100, before[region])
+                if region in now and before.get(region, 0) > 0
+                else None
+            ),
+        )
+        for region in now.keys() | before.keys()
+    )
+
+
+def _assert_instant_comparison_rows(
+    rows: collections.abc.Iterable[collections.abc.Sequence[Any]],
+    expected: Counter[tuple[object, ...]],
+) -> None:
+    observed: Counter[tuple[object, ...]] = Counter()
+    ratios = {row[:4]: row[4] for row in expected}
+    for row in rows:
+        # CH JSON quotes Int64 SUMs; PG returns exact integer totals and NUMERIC
+        # percentages. Preserve exact totals, NULLs and duplicate row counts.
+        key = (row[0], *(None if value is None else Decimal(str(value)) for value in row[1:4]))
+        observed[key] += 1
+        assert key in ratios
+        ratio = ratios[key]
+        percentage = row[4]
+        if ratio is None:
+            assert percentage is None
+            continue
+        assert isinstance(ratio, Fraction)
+        if isinstance(percentage, Decimal):
+            assert percentage.is_finite()
+            exponent = percentage.as_tuple().exponent
+            assert isinstance(exponent, int)
+            actual = Fraction(percentage)
+            tolerance = Fraction(10) ** exponent / 2
+        elif isinstance(percentage, float):
+            assert math.isfinite(percentage)
+            actual = Fraction.from_float(percentage)
+            tolerance = Fraction.from_float(math.ulp(percentage)) * 2
+        else:
+            assert isinstance(percentage, int)
+            actual = Fraction(percentage)
+            tolerance = Fraction(0)
+        assert abs(actual - ratio) <= tolerance
+    assert observed == Counter({row[:4]: count for row, count in expected.items()})
+
+
+@pytest.mark.parametrize(("axis_type", "year"), [("date", 2024), ("date", 2200), ("time", 2024)])
+@pytest.mark.parametrize("mode", ["plain", "dense", "previous_period", "explicit"])
+def test_clickhouse_bound_builtin_codec_delegate_preserves_exact_window_bags(
+    backend: _Backend, axis_type: Literal["date", "time"], year: int, mode: str
+) -> None:
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("native ClickHouse bound-codec ownership witness")
+    table = backend.prefix + "bound_time_codec_" + uuid.uuid4().hex
+    clock = ZoneInfo("Asia/Kolkata")
+    physical_type = "Date32" if axis_type == "date" else "DateTime64(6, 'Asia/Kolkata')"
+    backend.setup(
+        f"CREATE TABLE {table} "
+        f"(occurred_at {physical_type}, region String, amount Int32) ENGINE=Memory"
+    )
+    facts = [
+        (dt.datetime(year, 1, day, tzinfo=dt.UTC), "all", amount)
+        for day, amount in ((1, 5), (2, 17), (3, 29))
+    ]
+    for stamp, region, amount in facts:
+        literal = (
+            stamp.date().isoformat()
+            if axis_type == "date"
+            else str(stamp.astimezone(clock).replace(tzinfo=None))
+        )
+        backend.setup(f"INSERT INTO {table} VALUES ('{literal}','{region}',{amount})")
+    cube = Cube(
+        name="instant_events",
+        table=table,
+        alias="i",
+        dialect=Dialect.CLICKHOUSE,
+        timezone="Asia/Kolkata",
+        dimensions=[Dimension(name="region", sql="{i}.region", type="string")],
+        measures=[Measure(name="amount", sql="{i}.amount", agg="sum")],
+        time_dimensions=[TimeDimension(name="at", sql="{i}.occurred_at", type=axis_type)],
+    )
+    inner = ClickHouseDialect()
+
+    class Delegate:
+        def __getattr__(self, name: str) -> object:
+            return getattr(inner, name)
+
+    strategy = cast(DialectStrategy, Delegate())
+    start = dt.datetime(year, 1, 2, microsecond=1, tzinfo=dt.UTC)
+    end = start + dt.timedelta(days=1)
+    prior = (start - dt.timedelta(days=1), start)
+    compare: CompareWindow | None = None
+    if mode == "previous_period":
+        compare = CompareWindow(mode="previous_period")
+    elif mode == "explicit":
+        compare = CompareWindow(mode="explicit", range=(prior[0].isoformat(), prior[1].isoformat()))
+    query = SemanticQuery(
+        dimensions=[] if mode == "dense" else ["instant_events.region"],
+        measures=["instant_events.amount"],
+        time_dimension=TimeWindow(
+            dimension="instant_events.at",
+            range=(start.isoformat(), end.isoformat()),
+            granularity="day" if mode == "dense" else None,
+            fill_nulls_with=0 if mode == "dense" else None,
+        ),
+        compare=compare,
+    )
+    for rows, compiled in _native_instant_window_artifacts(
+        backend, query, {cube.name: cube}, dialects={Dialect.CLICKHOUSE: strategy}
+    ):
+        if compare is not None:
+            _assert_instant_comparison_rows(
+                rows, _instant_comparison_bag(facts, (start, end), prior)
+            )
+        elif mode == "plain":
+            assert Counter((region, Decimal(str(amount))) for region, amount in rows) == Counter(
+                [("all", 29)]
+            )
+        else:
+            observed: Counter[tuple[dt.datetime, Decimal]] = Counter()
+            for bucket, amount in rows:
+                if isinstance(bucket, str):
+                    bucket = dt.datetime.fromisoformat(bucket)
+                    if axis_type == "time":
+                        bucket = bucket.replace(tzinfo=clock)
+                assert isinstance(bucket, dt.datetime)
+                if axis_type == "time":
+                    assert bucket.tzinfo is not None
+                    bucket = bucket.astimezone(dt.UTC)
+                else:
+                    assert bucket.tzinfo is None
+                observed[(bucket, Decimal(str(amount)))] += 1
+            expected_buckets = (
+                [(dt.datetime(year, 1, 2), 0), (dt.datetime(year, 1, 3), 29)]
+                if axis_type == "date"
+                else [
+                    (dt.datetime(year, 1, 1, 18, 30, tzinfo=dt.UTC), 0),
+                    (dt.datetime(year, 1, 2, 18, 30, tzinfo=dt.UTC), 29),
+                ]
+            )
+            assert observed == Counter(expected_buckets)
+        assert compiled.analysis.result is not None
+        assert compiled.analysis.result.time_policy is not None
+        assert compiled.analysis.result.time_policy.timezone == (
+            None if axis_type == "date" else "Asia/Kolkata"
+        )
+        assert compiled.analysis.result.time_policy.alignment == (
+            mode if compare is not None else "half_open"
+        )
+
+
+@pytest.mark.parametrize("mode", ["previous_period", "explicit"])
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("2024-01-02", "2024-01-03"),
+        ("2024-01-02T05:30:00+05:30", "2024-01-02T19:00:00-05:00"),
+        ("2024-01-02T05:30:00.000001+05:30", "2024-01-01T19:00:00.000002-05:00"),
+        ("2024-01-02T05:30:00.000001+05:30", "2024-01-01T19:00:00.000003-05:00"),
+        ("2024-01-02T05:30:00.000001000+05:30", "2024-01-01T19:00:00.000003000-05:00"),
+        ("2024-01-02T00:00:00.000001+00:00", "2024-01-02T05:30:00.000001+05:30"),
+    ],
+    ids=[
+        "date-only",
+        "offset-equivalent",
+        "one-microsecond",
+        "two-microseconds",
+        "lossless-trailing-zeroes",
+        "empty",
+    ],
+)
+def test_native_instant_comparison_preserves_offsets_precision_and_provenance(
+    backend: _Backend,
+    instant_window_sources: tuple[dict[str, Cube], list[tuple[dt.datetime, str, int]]],
+    mode: str,
+    window: tuple[str, str],
+) -> None:
+    catalog, facts = instant_window_sources
+    endpoints = [dt.datetime.fromisoformat(value) for value in window]
+    start, end = (
+        value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
+        for value in endpoints
+    )
+    prior = (start - (end - start), start)
+    explicit_prior: tuple[str, str] | None = None
+    if mode == "explicit":
+        prior_offset = dt.timezone(dt.timedelta(hours=-4))
+        explicit_prior = (
+            prior[0].astimezone(prior_offset).isoformat(),
+            prior[1].astimezone(prior_offset).isoformat(),
+        )
+    query = SemanticQuery(
+        dimensions=["instant_events.region"],
+        measures=["instant_events.amount"],
+        time_dimension=TimeWindow(dimension="instant_events.at", range=window),
+        compare=CompareWindow(
+            mode=cast(Literal["explicit", "previous_period"], mode),
+            range=explicit_prior,
+        ),
+    )
+    expected = _instant_comparison_bag(facts, (start, end), prior)
+    for rows, compiled in _native_instant_window_artifacts(backend, query, catalog):
+        _assert_instant_comparison_rows(rows, expected)
+        assert compiled.columns == [
+            "region",
+            "amount_current",
+            "amount_prior",
+            "amount_delta",
+            "amount_pct_change",
+        ]
+        assert [(meta.name, meta.kind, meta.masked) for meta in compiled.column_meta] == [
+            (name, "dimension" if name == "region" else "computed", False)
+            for name in compiled.columns
+        ]
+        analysis = compiled.analysis
+        assert [output.sql_alias for output in analysis.outputs] == compiled.columns
+        assert analysis.result is not None and analysis.result.time_policy is not None
+        policy = analysis.result.time_policy
+        assert policy.alignment == mode
+        assert policy.timezone == "Asia/Kolkata"
+        assert policy.current_binding_ref is not None and policy.prior_binding_ref is not None
+        assert [
+            binding.operator
+            for binding in analysis.binding_dependencies
+            if binding.stage == "compare"
+        ] == [mode]
+        assert policy.null_policy == "delta_coalesce_zero_pct_prior_gt_zero"
+        assert set(compiled.physical_sources_hit) <= {"prior", "current"}
+        if backend.dialect == Dialect.CLICKHOUSE:
+            assert compiled.binding_requirements is not None
+            assert all(
+                item.logical_type == "time" and item.driver_type == "Int64"
+                for item in compiled.binding_requirements
+            )
+
+
+def test_native_comparison_plan_keeps_authoritative_instant_bounds(
+    backend: _Backend,
+    instant_window_sources: tuple[dict[str, Cube], list[tuple[dt.datetime, str, int]]],
+) -> None:
+    catalog, facts = instant_window_sources
+    plan = to_logical_plan(
+        SemanticQuery(
+            dimensions=["instant_events.region"],
+            measures=["instant_events.amount"],
+            time_dimension=TimeWindow(
+                dimension="instant_events.at", range=("2024-01-02", "2024-01-03")
+            ),
+            compare=CompareWindow(mode="previous_period"),
+        ),
+        catalog,
+    )
+    start = dt.datetime(2024, 1, 2, microsecond=1, tzinfo=dt.UTC)
+    end = start + dt.timedelta(microseconds=2)
+    prior = (start - (end - start), start)
+    assert plan.compare is not None
+    plan = dataclasses.replace(
+        plan,
+        compare=dataclasses.replace(
+            plan.compare,
+            current_range=(start.isoformat(), end.isoformat()),
+            prior_range=(prior[0].isoformat(), prior[1].isoformat()),
+        ),
+    )
+    compiled = compile_plan(apply_partition_to_plan(plan, catalog["instant_events"]), catalog)
+    result = backend.adapter.execute(compiled.sql, compiled.params)
+    _assert_instant_comparison_rows(
+        result.rows, _instant_comparison_bag(facts, (start, end), prior)
+    )
+    assert compiled.physical_sources_hit == ("prior", "current")
+    assert compiled.analysis.result is not None
+    assert compiled.analysis.result.time_policy is not None
+    assert compiled.analysis.result.time_policy.alignment == "previous_period"
+
+
+@pytest.mark.parametrize("fill", [None, 0])
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("2024-01-02T00:00:00.000001+00:00", "2024-01-02T02:00:00.000001+00:00"),
+        ("2024-01-02T05:30:00.000001+05:30", "2024-01-01T21:00:00.000001-05:00"),
+        ("2024-01-02T00:00:00.000001000+00:00", "2024-01-02T02:00:00.000001000+00:00"),
+        ("2024-01-02T00:00:00.000001", "2024-01-02T02:00:00.000001"),
+        ("2024-01-02T00:00:00.000001+00:00", "2024-01-02T05:30:00.000001+05:30"),
+    ],
+    ids=["utc", "offset-equivalent", "lossless-trailing-zeroes", "naive-utc", "empty"],
+)
+def test_native_instant_window_and_spine_share_exact_bounds_and_owning_clock(
+    backend: _Backend,
+    instant_window_sources: tuple[dict[str, Cube], list[tuple[dt.datetime, str, int]]],
+    fill: int | None,
+    window: tuple[str, str],
+) -> None:
+    catalog, facts = instant_window_sources
+    endpoints = [dt.datetime.fromisoformat(value) for value in window]
+    start, end = (
+        value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
+        for value in endpoints
+    )
+    clock = ZoneInfo("Asia/Kolkata")
+    totals: dict[dt.datetime, int] = {}
+    for stamp, _region, amount in facts:
+        if start <= stamp < end:
+            bucket = stamp.astimezone(clock).replace(minute=0, second=0, microsecond=0, tzinfo=None)
+            totals[bucket] = totals.get(bucket, 0) + amount
+    if fill is not None:
+        bucket = start.astimezone(clock).replace(minute=0, second=0, microsecond=0)
+        while start < end and bucket.astimezone(dt.UTC) < end:
+            totals.setdefault(bucket.replace(tzinfo=None), 0)
+            bucket += dt.timedelta(hours=1)
+    query = SemanticQuery(
+        measures=["instant_events.amount"],
+        time_dimension=TimeWindow(
+            dimension="instant_events.at",
+            range=window,
+            granularity="hour",
+            fill_nulls_with=fill,
+        ),
+    )
+    for rows, compiled in _native_instant_window_artifacts(backend, query, catalog):
+        observed: Counter[tuple[object, ...]] = Counter()
+        for bucket, amount in rows:
+            if isinstance(bucket, str):
+                bucket = dt.datetime.fromisoformat(bucket)
+            assert isinstance(bucket, dt.datetime)
+            if bucket.tzinfo is not None:
+                bucket = bucket.astimezone(clock).replace(tzinfo=None)
+            observed[(bucket, Decimal(str(amount)))] += 1
+        assert observed == Counter(totals.items())
+        assert [(meta.name, meta.kind) for meta in compiled.column_meta] == [
+            ("at_hour", "time"),
+            ("amount", "measure"),
+        ]
+        assert compiled.column_meta[0].storage_type == "time"
+        assert compiled.analysis.result is not None
+        assert compiled.analysis.result.time_policy is not None
+        policy = compiled.analysis.result.time_policy
+        assert policy.timezone == "Asia/Kolkata"
+        assert policy.fill_value == fill
+        assert policy.alignment == "half_open"
+        assert policy.prior_binding_ref is None
+        assert compiled.physical_sources_hit == ("current",)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_native_dense_clock_refusal_preserves_raw_and_explicit_clock_bags(
+    backend: _Backend, empty: bool
+) -> None:
+    # DuckDB gets a private session; PostgreSQL's task-owned connection is
+    # restored below. ClickHouse uses an explicitly different physical clock
+    # without changing server or query settings.
+    connection = duckdb.connect(":memory:") if backend.dialect == Dialect.DUCKDB else None
+    active = (
+        _Backend(Dialect.DUCKDB, DuckDBAdapter(connection), "", connection.execute)
+        if connection is not None
+        else backend
+    )
+    previous = None
+    table = active.prefix + "dense_clock_" + uuid.uuid4().hex
+    clock = "America/Los_Angeles" if active.dialect == Dialect.CLICKHOUSE else "America/New_York"
+    grain: Literal["day", "hour"] = "day" if active.dialect == Dialect.CLICKHOUSE else "hour"
+    window = (
+        ("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z")
+        if active.dialect == Dialect.CLICKHOUSE
+        else ("2024-11-03T05:00:00Z", "2024-11-03T07:00:00Z")
+    )
+    try:
+        if active.dialect == Dialect.CLICKHOUSE:
+            active.setup(
+                f"CREATE TABLE {table} "
+                "(occurred_at DateTime('America/Los_Angeles'), amount Int32) ENGINE=Memory"
+            )
+            if not empty:
+                active.setup(f"INSERT INTO {table} VALUES ('2023-12-31 17:00:00',17)")
+        else:
+            if active.dialect == Dialect.POSTGRES:
+                previous = next(iter(active.adapter.execute("SHOW TIME ZONE", {}).rows))[0]
+            active.setup("SET TIME ZONE 'America/New_York'")
+            active.setup(f"CREATE TABLE {table} (occurred_at TIMESTAMPTZ, amount INTEGER)")
+            if not empty:
+                active.setup(
+                    f"INSERT INTO {table} VALUES "
+                    "('2024-11-03T05:15:00Z',17),('2024-11-03T06:15:00Z',23)"
+                )
+        cube = Cube(
+            name="instant_events",
+            table=table,
+            alias="i",
+            dialect=active.dialect,
+            measures=[Measure(name="amount", sql="{i}.amount", agg="sum")],
+            time_dimensions=[TimeDimension(name="at", sql="{i}.occurred_at")],
+        )
+        raw = SemanticQuery(
+            measures=["instant_events.amount"],
+            time_dimension=TimeWindow(
+                dimension="instant_events.at", granularity=grain, range=window
+            ),
+        )
+        assert raw.time_dimension is not None
+        dense = raw.model_copy(
+            update={"time_dimension": raw.time_dimension.model_copy(update={"fill_nulls_with": 0})}
+        )
+
+        def bag(
+            rows: collections.abc.Iterable[collections.abc.Sequence[Any]], *, explicit: bool
+        ) -> Counter[tuple[dt.datetime, Decimal]]:
+            result: Counter[tuple[dt.datetime, Decimal]] = Counter()
+            for stamp, amount in rows:
+                if isinstance(stamp, str):
+                    stamp = dt.datetime.fromisoformat(stamp)
+                    assert active.dialect == Dialect.CLICKHOUSE
+                    stamp = stamp.replace(tzinfo=ZoneInfo(clock))
+                assert isinstance(stamp, dt.datetime)
+                if active.dialect == Dialect.CLICKHOUSE or not explicit:
+                    assert stamp.tzinfo is not None
+                    stamp = stamp.astimezone(dt.UTC)
+                else:
+                    assert stamp.tzinfo is None
+                result[(stamp, Decimal(str(amount)))] += 1
+            return result
+
+        expected_raw: list[tuple[dt.datetime, int]] = []
+        if not empty:
+            if active.dialect == Dialect.CLICKHOUSE:
+                expected_raw = [(dt.datetime(2023, 12, 31, 8, tzinfo=dt.UTC), 17)]
+            elif active.dialect == Dialect.POSTGRES:
+                expected_raw = [
+                    (dt.datetime(2024, 11, 3, 5, tzinfo=dt.UTC), 17),
+                    (dt.datetime(2024, 11, 3, 6, tzinfo=dt.UTC), 23),
+                ]
+            else:
+                # DuckDB's implicit session-hour truncation combines the fold.
+                expected_raw = [(dt.datetime(2024, 11, 3, 6, tzinfo=dt.UTC), 40)]
+        for rows, compiled in _native_instant_window_artifacts(
+            active, raw, {"instant_events": cube}
+        ):
+            assert bag(rows, explicit=False) == Counter(expected_raw)
+            assert compiled.analysis.result is not None
+            assert compiled.analysis.result.time_policy is not None
+            assert compiled.analysis.result.time_policy.timezone is None
+        for entrypoint in ("query", "plan", "federated"):
+            with pytest.raises(ContractError) as failure:
+                if entrypoint == "plan":
+                    compile_plan(to_logical_plan(dense, {cube.name: cube}), {cube.name: cube})
+                elif entrypoint == "federated":
+                    compile_federated_query(dense, {cube.name: cube})
+                else:
+                    compile_query(dense, {cube.name: cube})
+            assert failure.value.reason == "time_spine_clock_unproven"
+            assert not any(endpoint in str(failure.value.to_payload()) for endpoint in window)
+
+        declared = cube.model_copy(update={"timezone": clock})
+        if active.dialect == Dialect.CLICKHOUSE:
+            expected_filled = [
+                (dt.datetime(2023, 12, 31, 8, tzinfo=dt.UTC), 0 if empty else 17),
+                (dt.datetime(2024, 1, 1, 8, tzinfo=dt.UTC), 0),
+            ]
+            expected_explicit_raw = [] if empty else [expected_filled[0]]
+        else:
+            expected_filled = [(dt.datetime(2024, 11, 3, 1), 0 if empty else 40)]
+            expected_explicit_raw = [] if empty else expected_filled
+        for query, expected in ((raw, expected_explicit_raw), (dense, expected_filled)):
+            for rows, compiled in _native_instant_window_artifacts(
+                active, query, {declared.name: declared}
+            ):
+                assert bag(rows, explicit=True) == Counter(expected)
+                assert compiled.analysis.result is not None
+                assert compiled.analysis.result.time_policy is not None
+                assert compiled.analysis.result.time_policy.timezone == clock
+                assert compiled.analysis.result.time_policy.fill_value == (
+                    0 if query is dense else None
+                )
+    finally:
+        if previous is not None:
+            active.adapter.execute(
+                "SELECT set_config('TimeZone', %(zone)s, false)", {"zone": previous}
+            )
+        if connection is not None:
+            connection.close()
+
+
+@pytest.mark.parametrize("timestamp_type", ["TIMESTAMP", "TIMESTAMPTZ"])
+def test_postgres_naive_window_is_utc_independently_of_session_and_column_clock(
+    backend: _Backend,
+    instant_window_sources: tuple[dict[str, Cube], list[tuple[dt.datetime, str, int]]],
+    timestamp_type: str,
+) -> None:
+    if backend.dialect != Dialect.POSTGRES:
+        pytest.skip("PostgreSQL session-clock witness")
+    original, facts = instant_window_sources
+    table = backend.prefix + "session_window_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (at {timestamp_type}, region VARCHAR, amount INTEGER)")
+    aware = timestamp_type == "TIMESTAMPTZ"
+    values = ",".join(
+        f"('{(stamp if aware else stamp.replace(tzinfo=None)).isoformat()}','{region}',{amount})"
+        for stamp, region, amount in facts
+    )
+    backend.setup(f"INSERT INTO {table} VALUES {values}")
+    cube = original["instant_events"].model_copy(
+        update={"table": table, "physical_sources": [], "time_partition": None}
+    )
+    catalog = {"instant_events": cube}
+    query = SemanticQuery(
+        dimensions=["instant_events.region"],
+        measures=["instant_events.amount"],
+        time_dimension=TimeWindow(
+            dimension="instant_events.at", range=("2024-01-02", "2024-01-03")
+        ),
+    )
+    start, end = dt.datetime(2024, 1, 2, tzinfo=dt.UTC), dt.datetime(2024, 1, 3, tzinfo=dt.UTC)
+    totals: dict[str, int] = {}
+    for stamp, region, amount in facts:
+        if start <= stamp < end:
+            totals[region] = totals.get(region, 0) + amount
+    previous = next(iter(backend.adapter.execute("SHOW TIME ZONE", {}).rows))[0]
+    try:
+        for zone in ("Asia/Kolkata", "America/Los_Angeles"):
+            backend.adapter.execute(
+                "SELECT set_config('TimeZone', %(zone)s, false)", {"zone": zone}
+            )
+            for rows, compiled in _native_instant_window_artifacts(backend, query, catalog):
+                assert Counter(
+                    (region, Decimal(str(amount))) for region, amount in rows
+                ) == Counter(totals.items())
+                assert compiled.analysis.result is not None
+                assert compiled.analysis.result.time_policy is not None
+                assert compiled.analysis.result.time_policy.timezone == "Asia/Kolkata"
+    finally:
+        backend.adapter.execute(
+            "SELECT set_config('TimeZone', %(zone)s, false)", {"zone": previous}
+        )
+
+
+@pytest.mark.parametrize("comparison", [False, True])
+def test_postgres_backend_precision_keeps_prior_boundary_partition_and_original_bound(
+    backend: _Backend,
+    instant_window_sources: tuple[dict[str, Cube], list[tuple[dt.datetime, str, int]]],
+    comparison: bool,
+) -> None:
+    if backend.dialect != Dialect.POSTGRES:
+        pytest.skip("PostgreSQL native fractional rounding witness")
+    catalog, facts = instant_window_sources
+    raw_prior = ("2024-01-01T23:59:59Z", "2024-01-02T00:00:00.0000009Z")
+    current = ("2024-01-03T00:00:00Z", "2024-01-04T00:00:00Z")
+    query = SemanticQuery(
+        dimensions=["instant_events.region"],
+        measures=["instant_events.amount"],
+        time_dimension=TimeWindow(
+            dimension="instant_events.at", range=current if comparison else raw_prior
+        ),
+        compare=CompareWindow(mode="explicit", range=raw_prior) if comparison else None,
+    )
+    pivot = dt.datetime(2024, 1, 2, tzinfo=dt.UTC)
+    # PostgreSQL's native microsecond codec rounds .0000009 to .000001.
+    # Midnight belongs; a fact exactly one microsecond later does not.
+    prior = (pivot - dt.timedelta(seconds=1), pivot + dt.timedelta(microseconds=1))
+    expected = _instant_comparison_bag(
+        facts, (pivot + dt.timedelta(days=1), pivot + dt.timedelta(days=2)), prior
+    )
+    prior_totals: dict[str, int] = {}
+    for stamp, region, amount in facts:
+        if prior[0] <= stamp < prior[1]:
+            prior_totals[region] = prior_totals.get(region, 0) + amount
+    for rows, compiled in _native_instant_window_artifacts(backend, query, catalog):
+        assert raw_prior[1] in compiled.params.values()
+        assert {"prior", "current"} <= set(compiled.physical_sources_hit)
+        if comparison:
+            _assert_instant_comparison_rows(rows, expected)
+        else:
+            assert Counter((region, Decimal(str(amount))) for region, amount in rows) == Counter(
+                prior_totals.items()
+            )
+        assert compiled.analysis.result is not None
+        assert compiled.analysis.result.time_policy is not None
+        assert compiled.analysis.result.time_policy.alignment == (
+            "explicit" if comparison else "half_open"
+        )
 
 
 def test_compare_missing_prior_null_and_delta_policy(backend: _Backend) -> None:
@@ -2288,7 +3017,7 @@ def coordinate_catalog(backend: _Backend) -> dict[str, Cube]:
     table = backend.prefix + "coordinate_closure"
     backend.setup(
         f"CREATE TABLE {table} "
-        "(id Int32, name String, amount Float64, occurred_at DateTime) ENGINE=Memory"
+        "(id Int32, name String, amount Float64, occurred_at DateTime('UTC')) ENGINE=Memory"
         if backend.dialect == Dialect.CLICKHOUSE
         else f"CREATE TABLE {table} "
         "(id INTEGER, name VARCHAR, amount DOUBLE PRECISION, occurred_at TIMESTAMP)"
@@ -2304,6 +3033,7 @@ def coordinate_catalog(backend: _Backend) -> dict[str, Cube]:
             table=table,
             alias="o",
             dialect=backend.dialect,
+            timezone="UTC",
             dimensions=[
                 Dimension(name="id", sql="{o}.id", type="number"),
                 Dimension(
@@ -2318,7 +3048,14 @@ def coordinate_catalog(backend: _Backend) -> dict[str, Cube]:
                 Measure(name="amount", sql="{o}.amount", agg="sum"),
                 Measure(name="n", sql="*", agg="count"),
             ],
-            time_dimensions=[TimeDimension(name="at", sql="{o}.occurred_at")],
+            time_dimensions=[
+                TimeDimension(
+                    name="at",
+                    sql="{o}.occurred_at"
+                    if backend.dialect == Dialect.CLICKHOUSE
+                    else "({o}.occurred_at AT TIME ZONE 'UTC')",
+                )
+            ],
         )
     }
 
@@ -4383,7 +5120,7 @@ def test_comparison_null_group_identity(backend: _Backend) -> None:
     if backend.dialect == Dialect.CLICKHOUSE:
         backend.setup(
             f"CREATE TABLE {table} (region Nullable(String), amount Nullable(Float64), "
-            "occurred_at DateTime) ENGINE=Memory"
+            "occurred_at DateTime('UTC')) ENGINE=Memory"
         )
     else:
         backend.setup(
@@ -4424,7 +5161,7 @@ def test_comparison_null_group_identity(backend: _Backend) -> None:
         ("number", "INTEGER", "Int32", "0", "1"),
         ("bool", "BOOLEAN", "Bool", "FALSE", "TRUE"),
         ("date", "DATE", "Date", "'1970-01-01'", "'2020-01-01'"),
-        ("time", "TIMESTAMP", "DateTime", "'1970-01-01 00:00:00'", "'2020-01-01 00:00:00'"),
+        ("time", "TIMESTAMP", "DateTime('UTC')", "'1970-01-01 00:00:00'", "'2020-01-01 00:00:00'"),
         (
             "uuid",
             "UUID",
@@ -4446,7 +5183,7 @@ def test_nullable_comparison_keys_do_not_collide_with_typed_sentinels(
     if backend.dialect == Dialect.CLICKHOUSE:
         backend.setup(
             f"CREATE TABLE {table} (group_key Nullable({clickhouse_type}), "
-            "amount Nullable(Float64), occurred_at DateTime) ENGINE=Memory"
+            "amount Nullable(Float64), occurred_at DateTime('UTC')) ENGINE=Memory"
         )
     else:
         backend.setup(
@@ -7475,16 +8212,6 @@ def test_physical_discovery_recognizes_inactive_foreign_catalog_only_for_parsing
             }
         )
     viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
-    if declaration == "hidden-segment":
-        with pytest.raises(PlaceholderError):
-            compile_federated_query(
-                query,
-                catalog,
-                viewer=viewer,
-                scope_fns={"owned": owned},
-                mode=cast(FederationMode, mode),
-            )
-        return
     native = compile_query(
         SemanticQuery(
             dimensions=["customers.id", "customers.region"],
@@ -7506,8 +8233,11 @@ def test_physical_discovery_recognizes_inactive_foreign_catalog_only_for_parsing
     )
     foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
     assert foreign.physical_sources_hit == (() if outside_sources else ("archive", "current"))
-    assert "required_priority" not in foreign.sql
-    assert "rates_must_not_be_scanned" not in foreign.sql
+    for artifact in (native, *plan.fragments):
+        assert "rates" not in artifact.touched_cube_names
+        assert "required_priority" not in artifact.sql
+        assert "rates_must_not_be_scanned" not in artifact.sql
+        assert "ctx.unused" not in artifact.sql
     scanned = backend.adapter.execute(foreign.sql, foreign.params)
     key = scanned.columns.index("id")
     assert Counter(int(row[key]) for row in scanned.rows) == Counter(
@@ -8361,7 +9091,7 @@ def test_native_compare_order_analysis_binds_the_emitted_coordinate(
     ):
         table = f"{backend.prefix}compare_order_{token}_{name}"
         if backend.dialect == Dialect.CLICKHOUSE:
-            declaration = "(region String, amt Int32, ts DateTime) ENGINE=Memory"
+            declaration = "(region String, amt Int32, ts DateTime('UTC')) ENGINE=Memory"
         else:
             declaration = "(region VARCHAR, amt INTEGER, ts TIMESTAMP)"
         backend.setup(f"CREATE TABLE {table} {declaration}")
@@ -8576,7 +9306,7 @@ def aggregation_inputs_catalog(backend: _Backend) -> dict[str, Cube]:
         model_columns = "id Int32, capacity Nullable(Float64), active Int32, category String"
         observation_columns = (
             "id Int32, model_id Int32, bucket String, keep Int32, "
-            "value Nullable(Float64), occurred_at DateTime"
+            "value Nullable(Float64), occurred_at DateTime('UTC')"
         )
         suffix = " ENGINE=Memory"
     else:
@@ -11174,20 +11904,39 @@ def test_postgres_time_rollup_requires_physical_clock_and_exact_boundary(
         base = compile_query(query, {"timed": cube.model_copy(update={"rollups": []})})
         # Independent native population/group oracle, not agreement between
         # routes or just an equal grand total hiding a different bucket bag.
-        expected_amounts = (
-            [10, 20] if case == "submicrosecond-end" and shape == "window" else [expected]
-        )
+        if shape == "window" and case == "session-clock":
+            expected_amounts = [30]
+        elif shape == "window" and case in ("submicrosecond-end", "implicit-clock"):
+            expected_amounts = [10, 20]
+        else:
+            expected_amounts = [expected]
         base_amounts = [row["amount"] for row in backend.rows(base)]
         assert Counter(base_amounts) == Counter(expected_amounts)
         routed = compile_query(query, {"timed": cube})
         assert Counter(row["amount"] for row in backend.rows(routed)) == Counter(expected_amounts)
         assert routed.applied_rollup == (
-            "daily" if case in ("implicit-clock", "calendar-date") else None
+            "daily"
+            if case == "calendar-date" or (case == "implicit-clock" and shape != "window")
+            else None
         )
+        if shape == "window" and case in ("session-clock", "implicit-clock"):
+            expected_buckets = (
+                [(dt.datetime(2026, 1, 1), 30)]
+                if case == "session-clock"
+                else [
+                    (dt.datetime(2025, 12, 31, tzinfo=ZoneInfo("America/New_York")), 10),
+                    (dt.datetime(2026, 1, 1, tzinfo=ZoneInfo("America/New_York")), 20),
+                ]
+            )
+            for artifact in (base, routed):
+                assert Counter(
+                    (row["occurred_at_day"], row["amount"]) for row in backend.rows(artifact)
+                ) == Counter(expected_buckets)
         if case.startswith("submicrosecond"):
             endpoint = start if case.endswith("start") else end
-            assert endpoint in base.params.values()
-            assert endpoint in routed.params.values()
+            bound = endpoint + "+00:00" if shape == "window" else endpoint
+            assert bound in base.params.values()
+            assert bound in routed.params.values()
     finally:
         backend.adapter.execute(
             "SELECT set_config('TimeZone', %(zone)s, false)", {"zone": previous}
@@ -11529,7 +12278,11 @@ def test_partial_time_bucket_rollup_falls_back_to_native_base(
     token = uuid.uuid4().hex
     table = backend.prefix + "partial_bucket_base_" + token
     stored = backend.prefix + "partial_bucket_daily_" + token
-    timestamp = "DateTime" if backend.dialect == Dialect.CLICKHOUSE else "TIMESTAMP"
+    # Windows denote UTC instants. Flat/where controls retain their original
+    # native wall-clock codec, so their source uses that same server clock.
+    timestamp = "TIMESTAMP"
+    if backend.dialect == Dialect.CLICKHOUSE:
+        timestamp = "DateTime('UTC')" if shape == "window" else "DateTime"
     number = "Float64" if backend.dialect == Dialect.CLICKHOUSE else "DOUBLE PRECISION"
     suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
     backend.setup(f"CREATE TABLE {table} (occurred_at {timestamp}, amount {number}){suffix}")
@@ -11581,9 +12334,11 @@ def test_partial_time_bucket_rollup_falls_back_to_native_base(
         if not expected and shape != "window"
         else expected
     )
-    # ClickHouse's typed DateTime parameter and a source column may use
-    # different clocks; the declaration does not prove that they coincide.
-    proven_route = routed and backend.dialect in (Dialect.POSTGRES, Dialect.DUCKDB)
+    # PG/DuckDB timestamp windows have no physical/bucket-clock proof.
+    # Their ordinary flat/where codecs retain the separate session-clock proof.
+    proven_route = (
+        routed and shape != "window" and backend.dialect in (Dialect.POSTGRES, Dialect.DUCKDB)
+    )
     assert compiled.applied_rollup == ("daily" if proven_route else None)
     base = compile_query(query, {"timed": cube.model_copy(update={"rollups": []})})
     assert actual_rows == backend.rows(base)
@@ -12088,12 +12843,12 @@ def grouped_window_sources(
     )
     native_suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
     fact_columns = (
-        "id Int32, amount Float64, occurred_at DateTime, tenant String"
+        "id Int32, amount Float64, occurred_at DateTime('UTC'), tenant String"
         if backend.dialect == Dialect.CLICKHOUSE
         else "id INTEGER, amount DOUBLE PRECISION, occurred_at TIMESTAMP, tenant VARCHAR"
     )
     lookup_columns = (
-        "id Int32, region String, occurred_at DateTime, tenant String"
+        "id Int32, region String, occurred_at DateTime('UTC'), tenant String"
         if backend.dialect == Dialect.CLICKHOUSE
         else "id INTEGER, region VARCHAR, occurred_at TIMESTAMP, tenant VARCHAR"
     )
@@ -13435,6 +14190,8 @@ def test_grouped_time_window_matches_independent_population_without_implicit_tim
     )
     groups: dict[tuple[object, ...], list[int]] = {}
     for region, instant, amount in witnesses:
+        if backend.dialect == Dialect.CLICKHOUSE:
+            instant = instant.replace(tzinfo=dt.UTC)
         key: tuple[object, ...] = (region,)
         if selected_time:
             key += (instant,)
@@ -13448,21 +14205,34 @@ def test_grouped_time_window_matches_independent_population_without_implicit_tim
 
     def normalized(
         rows: collections.abc.Iterable[collections.abc.Sequence[object]],
+        *,
+        materialized: bool = False,
     ) -> Counter[tuple[object, ...]]:
-        # ClickHouse HTTP JSON exposes DateTime text; the merge materializes
-        # typed timestamps. Normalize only the requested temporal coordinates.
+        # The CH fixture explicitly owns a UTC timestamp type. HTTP prints its
+        # wall-clock text without the zone; typed materialization must retain
+        # aware instants, regardless of the merge session's display timezone.
         temporal_count = int(selected_time) + int(granularity is not None)
-        return Counter(
-            (
-                row[0],
-                *(
-                    dt.datetime.fromisoformat(value) if isinstance(value, str) else value
-                    for value in row[1 : 1 + temporal_count]
-                ),
-                *row[1 + temporal_count :],
+        bag: Counter[tuple[object, ...]] = Counter()
+        for row in rows:
+            coordinates: list[object] = []
+            for value in row[1 : 1 + temporal_count]:
+                if isinstance(value, str):
+                    assert not materialized
+                    value = dt.datetime.fromisoformat(value)
+                    if backend.dialect == Dialect.CLICKHOUSE:
+                        value = value.replace(tzinfo=dt.UTC)
+                if materialized and value is not None:
+                    assert isinstance(value, dt.datetime)
+                    if backend.dialect == Dialect.CLICKHOUSE:
+                        assert value.utcoffset() is not None
+                coordinates.append(value)
+            # Preserve exact numeric values when native JSON quotes UInt64.
+            metrics = tuple(
+                Decimal(value) if isinstance(value, str) else value
+                for value in row[1 + temporal_count :]
             )
-            for row in rows
-        )
+            bag[(row[0], *coordinates, *metrics)] += 1
+        return bag
 
     compiled = compile_query(query, native)
     native_rows = backend.rows(compiled)
@@ -13476,10 +14246,11 @@ def test_grouped_time_window_matches_independent_population_without_implicit_tim
     expected = expected_native.copy()
     if owner == "primary" and not empty_window:
         missing_key: tuple[object, ...] = (None,)
+        clock = dt.UTC if backend.dialect == Dialect.CLICKHOUSE else None
         if selected_time:
-            missing_key += (dt.datetime(2026, 1, 1, 4),)
+            missing_key += (dt.datetime(2026, 1, 1, 4, tzinfo=clock),)
         if granularity is not None:
-            missing_key += (dt.datetime(2026, 1, 1),)
+            missing_key += (dt.datetime(2026, 1, 1, tzinfo=clock),)
         expected[(*missing_key, 70, 1, 70)] += 1
     elif owner == "foreign":
         missing_lookup_key: tuple[object, ...] = (None,)
@@ -13492,7 +14263,7 @@ def test_grouped_time_window_matches_independent_population_without_implicit_tim
     plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
     restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
     result = engine.run(restored)
-    assert normalized(result.rows) == expected
+    assert normalized(result.rows, materialized=True) == expected
     expected_columns = ["area", *(["instant"] if selected_time else [])]
     if granularity is not None:
         expected_columns.append("instant" if selected_time else "at_day")

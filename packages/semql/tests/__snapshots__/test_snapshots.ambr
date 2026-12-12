@@ -3,7 +3,7 @@
   "SELECT COUNT(*) AS count FROM sessions AS s WHERE s.event_type = 'active' AND positionCaseInsensitive(s.app_name, {p0:String}) > 0"
 # ---
 # name: test_snap_clickhouse_time_truncation
-  "SELECT toStartOfHour(s.started_at) AS started_at_hour, COUNT(*) AS count FROM sessions AS s WHERE s.event_type = 'active' AND s.started_at >= {p0:DateTime} AND s.started_at < {p1:DateTime} GROUP BY started_at_hour"
+  "SELECT toStartOfHour(s.started_at) AS started_at_hour, COUNT(*) AS count FROM sessions AS s WHERE s.event_type = 'active' AND s.started_at >= fromUnixTimestamp64Micro({p0:Int64}, 'UTC') AND s.started_at < fromUnixTimestamp64Micro({p1:Int64}, 'UTC') GROUP BY started_at_hour"
 # ---
 # name: test_snap_count_distinct_non_additive_measure
   "SELECT s.app_name AS app_name, COUNT(DISTINCT s.user_id) AS unique_users FROM sessions AS s WHERE s.event_type = 'active' GROUP BY app_name"

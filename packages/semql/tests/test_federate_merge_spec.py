@@ -38,6 +38,7 @@ def _orders(dialect: Dialect = Dialect.POSTGRES) -> Cube:
     return Cube(
         name="orders",
         dialect=dialect,
+        timezone="UTC",
         table="orders",
         alias="o",
         primary_key="id",

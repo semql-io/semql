@@ -19,14 +19,19 @@ per measure.
 
 from __future__ import annotations
 
-from typing import cast
+import json
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime
+from typing import Literal, cast
 
 import duckdb
 import pytest
-from semql.backend import ClickHouseDialect, DialectStrategy, DuckDBDialect
-from semql.compile import compile_query
+from semql.backend import ClickHouseDialect, DialectStrategy, DuckDBDialect, PostgresDialect
+from semql.compile import compile_plan, compile_query
 from semql.errors import CompileError, ContractError
-from semql.federate import compile_federated_query
+from semql.federate import FederatedPlan, compile_federated_query
+from semql.logical import to_logical_plan
 from semql.model import (
     Cube,
     Dialect,
@@ -37,7 +42,7 @@ from semql.model import (
     TimeDimension,
     WeekStartLiteral,
 )
-from semql.spec import InlineDerived, SemanticQuery, TimeWindow
+from semql.spec import CompareWindow, Filter, InlineDerived, SemanticQuery, TimeWindow
 from sqlglot import exp, parse_one
 
 CONTEXT = {"schema": "test"}
@@ -47,6 +52,7 @@ def _pg_orders() -> Cube:
     return Cube(
         name="orders",
         dialect=Dialect.POSTGRES,
+        timezone="UTC",
         table="{schema}.orders",
         alias="o",
         measures=[
@@ -65,13 +71,26 @@ def _pg_orders() -> Cube:
 
 def _duckdb_orders() -> Cube:
     cube = _pg_orders()
-    return cube.model_copy(update={"dialect": Dialect.DUCKDB})
+    # The fixture stores UTC wall clocks in a naive TIMESTAMP column. Expose
+    # actual instants before the owning-clock truncation, whose AT TIME ZONE
+    # overload is intentionally different for TIMESTAMP and TIMESTAMPTZ.
+    return cube.model_copy(
+        update={
+            "dialect": Dialect.DUCKDB,
+            "time_dimensions": [
+                cube.time_dimensions[0].model_copy(
+                    update={"sql": "({o}.created_at AT TIME ZONE 'UTC')"}
+                )
+            ],
+        }
+    )
 
 
 def _ch_events() -> Cube:
     return Cube(
         name="events",
         dialect=Dialect.CLICKHOUSE,
+        timezone="UTC",
         table="{schema}.events",
         alias="e",
         measures=[Measure(name="count", sql="*", agg="count")],
@@ -104,6 +123,36 @@ def _q(
             fill_nulls_with=fill_nulls_with,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "dialect", [Dialect.POSTGRES, Dialect.DUCKDB, Dialect.CLICKHOUSE, Dialect.SNOWFLAKE]
+)
+@pytest.mark.parametrize("entrypoint", ["query", "plan", "federated"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_builtin_dense_timestamp_refuses_an_unproven_implicit_clock(
+    dialect: Dialect, entrypoint: str, empty: bool
+) -> None:
+    cube = _pg_orders().model_copy(update={"dialect": dialect, "timezone": None})
+    catalog = {"orders": cube}
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at",
+            granularity="day",
+            range=("2024-01-01", "2024-01-01" if empty else "2024-01-02"),
+            fill_nulls_with=0,
+        ),
+    )
+    with pytest.raises(ContractError) as failure:
+        if entrypoint == "plan":
+            compile_plan(to_logical_plan(query, catalog), catalog, context=CONTEXT)
+        elif entrypoint == "federated":
+            compile_federated_query(query, catalog, context=CONTEXT)
+        else:
+            compile_query(query, catalog, context=CONTEXT)
+    assert failure.value.reason == "time_spine_clock_unproven"
+    assert "2024" not in str(failure.value.to_payload())
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +217,66 @@ def test_duckdb_dense_fill_executes_and_returns_missing_daily_buckets() -> None:
         assert rows[-1][1] == 0
     finally:
         con.close()
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan", "federated"])
+@pytest.mark.parametrize("fill", [None, 0])
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("2024-01-01", "2024-01-04"),
+        ("2024-01-01T00:00:00", "2024-01-04T00:00:00"),
+        ("2024-01-01T05:30:00+05:30", "2024-01-03T19:00:00-05:00"),
+        ("2024-01-01", "2024-01-01"),
+    ],
+    ids=["date-only", "naive-utc", "offset-equivalent", "empty"],
+)
+def test_duckdb_owned_utc_window_preserves_daily_bags_in_a_non_utc_session(
+    entrypoint: str, fill: int | None, window: tuple[str, str]
+) -> None:
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("SET TimeZone = 'America/New_York'")
+        connection.execute("CREATE SCHEMA test")
+        connection.execute("CREATE TABLE test.orders (created_at TIMESTAMP, amount INTEGER)")
+        connection.execute(
+            "INSERT INTO test.orders VALUES ('2024-01-01 12:00:00',5),('2024-01-02 01:00:00',17)"
+        )
+        query = SemanticQuery(
+            measures=["orders.revenue"],
+            time_dimension=TimeWindow(
+                dimension="orders.created_at",
+                granularity="day",
+                range=window,
+                fill_nulls_with=fill,
+            ),
+        )
+        catalog = {"orders": _duckdb_orders()}
+        if entrypoint == "plan":
+            compiled = compile_plan(to_logical_plan(query, catalog), catalog, context=CONTEXT)
+        elif entrypoint == "federated":
+            plan = compile_federated_query(query, catalog, context=CONTEXT)
+            restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+            compiled = restored.fragments[0]
+        else:
+            compiled = compile_query(query, catalog, context=CONTEXT)
+        expected = (
+            []
+            if window[0] == window[1]
+            else [(datetime(2024, 1, 1), 5), (datetime(2024, 1, 2), 17)]
+        )
+        if fill is not None and expected:
+            expected.append((datetime(2024, 1, 3), 0))
+        assert Counter(connection.execute(compiled.sql, compiled.params).fetchall()) == Counter(
+            expected
+        )
+        assert compiled.columns == ["created_at_day", "revenue"]
+        assert compiled.analysis.result is not None
+        assert compiled.analysis.result.time_policy is not None
+        assert compiled.analysis.result.time_policy.timezone == "UTC"
+        assert compiled.analysis.result.time_policy.fill_value == fill
+        for value in compiled.params.values():
+            assert isinstance(value, str)
+            assert datetime.fromisoformat(value).tzinfo is not None
 
 
 @pytest.mark.parametrize(
@@ -338,7 +447,7 @@ def test_legacy_four_argument_spine_override_remains_authoritative(
         connection.execute("CREATE TABLE test.orders (created_at TIMESTAMP, amount INTEGER)")
         compiled = compile_query(
             query,
-            {"orders": _duckdb_orders()},
+            {"orders": _duckdb_orders().model_copy(update={"timezone": None})},
             context=CONTEXT,
             dialects={Dialect.DUCKDB: strategy},
         )
@@ -385,7 +494,9 @@ def test_bound_public_spine_delegates_resolve_their_actual_owner(empty: bool, cu
         emit_time_spine = inner.emit_time_spine
         emit_null_safe_eq = inner.emit_null_safe_eq
 
-    cube = _duckdb_orders().model_copy(update={"week_start": "sunday"})
+    cube = _duckdb_orders().model_copy(
+        update={"week_start": "sunday", "timezone": None if custom else "UTC"}
+    )
     query = SemanticQuery(
         measures=["orders.revenue"],
         time_dimension=TimeWindow(
@@ -602,7 +713,12 @@ def test_bigquery_subday_spine_buckets_in_window_instants_only_once(
     assert compiled.analysis.result.time_policy.timezone == timezone
 
 
-def test_date_window_does_not_override_a_custom_clickhouse_time_codec() -> None:
+@pytest.mark.parametrize("axis_type", ["date", "time"])
+@pytest.mark.parametrize("fill", [None, 0])
+@pytest.mark.parametrize("structural", [False, True])
+def test_time_window_does_not_override_a_custom_clickhouse_time_codec(
+    axis_type: Literal["date", "time"], fill: int | None, structural: bool
+) -> None:
     class CustomTimeCodec(ClickHouseDialect):
         def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
             placeholder = super().placeholder(name, dim_type)
@@ -610,25 +726,35 @@ def test_date_window_does_not_override_a_custom_clickhouse_time_codec() -> None:
                 placeholder.set("kind", "DateTime64(6)")
             return placeholder
 
+    codec = CustomTimeCodec()
+
+    class Delegate:
+        def __getattr__(self, name: str) -> object:
+            return getattr(codec, name)
+
+    strategy = cast(DialectStrategy, Delegate()) if structural else codec
     cube = _ch_events().model_copy(
-        update={"time_dimensions": [TimeDimension(name="ts", sql="{e}.ts", type="date")]}
+        update={"time_dimensions": [TimeDimension(name="ts", sql="{e}.ts", type=axis_type)]}
     )
     query = SemanticQuery(
         measures=["events.count"],
         time_dimension=TimeWindow(
             dimension="events.ts",
+            granularity="day" if fill is not None else None,
             range=("2026-01-01T00:00:00.000001", "2026-01-02T00:00:00.000001"),
+            fill_nulls_with=fill,
         ),
     )
     compiled = compile_query(
         query,
         {"events": cube},
         context=CONTEXT,
-        dialects={Dialect.CLICKHOUSE: CustomTimeCodec()},
+        dialects={Dialect.CLICKHOUSE: strategy},
     )
+    separator = " " if axis_type == "date" else "T"
     assert set(compiled.params.values()) == {
-        "2026-01-01 00:00:00.000001",
-        "2026-01-02 00:00:00.000001",
+        f"2026-01-01{separator}00:00:00.000001",
+        f"2026-01-02{separator}00:00:00.000001",
     }
     assert compiled.binding_requirements is not None
     for binding in compiled.binding_requirements:
@@ -637,6 +763,194 @@ def test_date_window_does_not_override_a_custom_clickhouse_time_codec() -> None:
         assert exp.DataType.build(binding.driver_type, dialect="clickhouse") == exp.DataType.build(
             "DateTime64(6)", dialect="clickhouse"
         )
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_postgres_owned_window_utc_binding_preserves_backend_fractional_digits(
+    custom: bool,
+) -> None:
+    class CustomCodec(PostgresDialect):
+        def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
+            return super().placeholder(name, dim_type)
+
+    window = ("2026-01-01T00:00:00.0000009", "2026-01-02T00:00:00.0000009")
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["orders.count"],
+            time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+            filters=[Filter(dimension="orders.created_at", op="gte", values=[window[0]])],
+        ),
+        {"orders": _pg_orders()},
+        context=CONTEXT,
+        dialects={Dialect.POSTGRES: CustomCodec()} if custom else None,
+    )
+    # Flat filters and custom codecs stay host-owned. Only the builtin window
+    # adds UTC, keeping the original digits for PostgreSQL's native rounding.
+    assert set(compiled.params.values()) == (
+        set(window) if custom else {window[0], *(value + "+00:00" for value in window)}
+    )
+
+
+@pytest.mark.parametrize("codec", ["builtin", "delegate", "custom"])
+def test_duckdb_owned_endpoint_binding_preserves_precision_and_custom_codecs(codec: str) -> None:
+    inner = DuckDBDialect()
+
+    class Delegate:
+        def __getattr__(self, name: str) -> object:
+            return getattr(inner, name)
+
+    class CustomCodec(Delegate):
+        def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
+            return inner.placeholder(name, dim_type)
+
+    strategy = (
+        inner
+        if codec == "builtin"
+        else cast(DialectStrategy, CustomCodec() if codec == "custom" else Delegate())
+    )
+    window = ("2026-01-01T00:00:00.0000009", "2026-01-02T00:00:00.0000009")
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["orders.count"],
+            time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+            filters=[Filter(dimension="orders.created_at", op="gte", values=[window[0]])],
+        ),
+        {"orders": _duckdb_orders()},
+        context=CONTEXT,
+        dialects={Dialect.DUCKDB: strategy},
+    )
+    assert set(compiled.params.values()) == (
+        set(window) if codec == "custom" else {window[0], *(value + "+00:00" for value in window)}
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan", "federated"])
+@pytest.mark.parametrize(
+    ("axis_type", "dialect"),
+    [("date", Dialect.POSTGRES), ("date", Dialect.CLICKHOUSE), ("time", Dialect.CLICKHOUSE)],
+)
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("2024-01-02T00:00:00.0000001Z", "2024-01-02T00:00:01Z"),
+        ("2024-01-02T00:00:00.0000011Z", "2024-01-02T00:00:01Z"),
+        ("2024-01-02", "2024-01-02T00:00:01.0000001Z"),
+        ("2024-01-02T00:00:00+01:00:00.0000001", "2024-01-03"),
+        ("2024-01-02T00:00:00-00:00:00.000001", "2024-01-03"),
+        ("2024-01-02T00:00:00+00:00:00.000001", "2024-01-03"),
+    ],
+)
+def test_time_window_refuses_precision_loss_before_binding_or_date_normalization(
+    entrypoint: str,
+    axis_type: Literal["date", "time"],
+    dialect: Dialect,
+    window: tuple[str, str],
+) -> None:
+    cube = _ch_events().model_copy(
+        update={
+            "dialect": dialect,
+            "time_dimensions": [TimeDimension(name="ts", sql="{e}.ts", type=axis_type)],
+        }
+    )
+    catalog = {"events": cube}
+    query = SemanticQuery(
+        measures=["events.count"],
+        time_dimension=TimeWindow(dimension="events.ts", range=window),
+    )
+    with pytest.raises(ContractError) as failure:
+        if entrypoint == "plan":
+            compile_plan(to_logical_plan(query, catalog), catalog, context=CONTEXT)
+        elif entrypoint == "federated":
+            compile_federated_query(query, catalog, context=CONTEXT)
+        else:
+            compile_query(query, catalog, context=CONTEXT)
+    assert failure.value.reason == "time_window_unrepresentable"
+    assert all(endpoint not in str(failure.value.to_payload()) for endpoint in window)
+    assert failure.value.__cause__ is None
+
+
+@pytest.mark.parametrize("mode", ["previous_period", "explicit"])
+@pytest.mark.parametrize(
+    ("axis_type", "dialect"),
+    [("date", Dialect.POSTGRES), ("date", Dialect.CLICKHOUSE), ("time", Dialect.CLICKHOUSE)],
+)
+@pytest.mark.parametrize("period", ["current", "prior"])
+def test_stored_comparison_plan_refuses_precision_loss_in_effective_periods(
+    mode: Literal["previous_period", "explicit"],
+    axis_type: Literal["date", "time"],
+    dialect: Dialect,
+    period: str,
+) -> None:
+    cube = _ch_events().model_copy(
+        update={
+            "dialect": dialect,
+            "time_dimensions": [TimeDimension(name="ts", sql="{e}.ts", type=axis_type)],
+        }
+    )
+    catalog = {"events": cube}
+    query = SemanticQuery(
+        measures=["events.count"],
+        time_dimension=TimeWindow(dimension="events.ts", range=("2024-01-02", "2024-01-03")),
+        compare=CompareWindow(
+            mode=mode, range=("2024-01-01", "2024-01-02") if mode == "explicit" else None
+        ),
+    )
+    plan = to_logical_plan(query, catalog)
+    assert plan.compare is not None
+    bad = ("2024-01-02T00:00:00.0000001Z", "2024-01-02T00:00:01Z")
+    changed = replace(
+        plan.compare,
+        current_range=bad if period == "current" else plan.compare.current_range,
+        prior_range=bad if period == "prior" else plan.compare.prior_range,
+    )
+    with pytest.raises(ContractError) as failure:
+        compile_plan(replace(plan, compare=changed), catalog, context=CONTEXT)
+    assert failure.value.reason == "time_window_unrepresentable"
+    assert all(endpoint not in str(failure.value.to_payload()) for endpoint in bad)
+
+
+@pytest.mark.parametrize("fill", [None, 0])
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("1899-12-31T23:59:59.999999+00:00", "1900-01-02"),
+        ("2299-12-31", "2300-01-01"),
+        ("1900-01-01T00:00:00+01:00", "1900-01-02"),
+    ],
+)
+def test_clickhouse_instant_window_refuses_unrepresentable_utc_bounds(
+    fill: int | None, window: tuple[str, str]
+) -> None:
+    query = SemanticQuery(
+        measures=["events.count"],
+        time_dimension=TimeWindow(
+            dimension="events.ts",
+            granularity="day" if fill is not None else None,
+            range=window,
+            fill_nulls_with=fill,
+        ),
+    )
+    with pytest.raises(ContractError) as failure:
+        compile_query(query, {"events": _ch_events()}, context=CONTEXT)
+    assert failure.value.reason == "time_window_unrepresentable"
+    assert not any(endpoint in str(failure.value.to_payload()) for endpoint in window)
+
+
+def test_clickhouse_ordinary_time_filters_keep_their_native_codec() -> None:
+    endpoint = "2026-01-01 00:00:00"
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["events.count"],
+            filters=[Filter(dimension="events.ts", op="gte", values=[endpoint])],
+        ),
+        {"events": _ch_events()},
+        context=CONTEXT,
+    )
+    assert compiled.params == {"p0": endpoint}
+    assert compiled.binding_requirements is not None
+    assert [(item.logical_type, item.driver_type) for item in compiled.binding_requirements] == [
+        ("time", "DateTime")
+    ]
 
 
 def test_clickhouse_dense_calendar_backend_range_refuses_without_endpoint_disclosure() -> None:
@@ -749,6 +1063,7 @@ def test_fill_nulls_emits_spine_snowflake() -> None:
     cube = Cube(
         name="orders",
         dialect=Dialect.SNOWFLAKE,
+        timezone="UTC",
         table="{schema}.orders",
         alias="o",
         measures=[Measure(name="count", sql="*", agg="count")],

@@ -40,7 +40,7 @@ from typing import Literal, cast
 from semql._resolve import _ResolvedFields, walk_query_fields
 from semql.cnf import to_cnf
 from semql.errors import CompileError, ContractError, JoinPathError
-from semql.instant import parse_instant
+from semql.instant import parse_microsecond_instant
 from semql.model import (
     Cube,
     Dialect,
@@ -573,8 +573,8 @@ def to_logical_plan(
             # Subtract instants, never offset-local wall clocks. This is also
             # the authoritative interval for emission and physical routing.
             try:
-                cs = parse_instant(current_range[0]).astimezone(UTC)
-                ce = parse_instant(current_range[1]).astimezone(UTC)
+                cs = parse_microsecond_instant(current_range[0]).astimezone(UTC)
+                ce = parse_microsecond_instant(current_range[1]).astimezone(UTC)
                 prior_start = cs - (ce - cs)
             except (ValueError, OverflowError):
                 raise ContractError(

@@ -88,6 +88,22 @@ produce an empty interval. Unrepresentable prior intervals raise a structured
 compile error without exposing or clipping endpoints; explicit comparison ranges
 and existing calendar-bucket period matching remain unchanged.
 
+Built-in PostgreSQL and DuckDB timestamp windows bind offset-free endpoints as
+UTC without discarding backend-owned fractional digits. Built-in ClickHouse
+windows bind exact integer UTC microseconds. Ordinary scalar filters and custom
+parameter codecs keep their existing contracts. SemQL-owned normalization
+refuses fractional precision or offsets that Python cannot represent losslessly;
+partition routing retains potentially relevant sources when endpoint precision
+cannot be established instead of pruning through truncated values.
+
+Clock-dependent built-in timestamp spines require an explicit `Cube.timezone`;
+an unproven implicit clock raises `time_spine_clock_unproven`. DATE/calendar
+spines, BigQuery's built-in UTC convention and custom public spine implementations
+retain their separate contracts. A timestamp SQL expression used with a bucket
+timezone must represent instants. For known naive-UTC PostgreSQL/DuckDB storage,
+expose it as such—for example, `{t}.created_at AT TIME ZONE 'UTC'`—rather than
+assuming the cube's bucket timezone assigns a storage timezone.
+
 Unzoned ClickHouse DateTime64(0–6) values retain their naive civil coordinates
 through JSON-restored execution, merge keys and synchronous/asynchronous streams.
 Date32 remains a date. NULL/empty results retain their declared physical types.
@@ -505,3 +521,8 @@ bucket coverage, compatible binding and grouping clocks, and exact boundary
 precision. Unproven or partial bounds fall back to the base table; they do not
 make an otherwise valid query fail. Direct `pick_rollup` callers can pass the
 compiler's strategy overrides with the optional keyword-only `dialects` argument.
+
+In particular, offset-free PostgreSQL/DuckDB timestamp-window bounds bind as UTC;
+they no longer establish alignment with session-clock bucket truncation.
+Timestamp-window rollups without clock proof fall back to the base table.
+Ordinary predicates and DATE/calendar rollup eligibility remain separate.

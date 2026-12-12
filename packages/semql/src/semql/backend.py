@@ -50,7 +50,7 @@ from sqlglot import exp
 from semql.dialect import dialect_for as sqlglot_dialect_for
 from semql.dialect import placeholder_for
 from semql.errors import ContractError
-from semql.instant import parse_instant
+from semql.instant import parse_microsecond_instant, utc_naive_endpoint
 from semql.introspect import build_meta_values
 from semql.model import Cube, DerivedTable, Dialect, PhysicalTable, WeekStartLiteral
 
@@ -1276,9 +1276,10 @@ class MetaDialect:
 
 
 def _builtin_clickhouse_time_codec(strategy: DialectStrategy) -> bool:
+    placeholder_method = strategy.placeholder
     return (
-        isinstance(strategy, ClickHouseDialect)
-        and type(strategy).placeholder is ClickHouseDialect.placeholder
+        isinstance(getattr(placeholder_method, "__self__", None), ClickHouseDialect)
+        and getattr(placeholder_method, "__func__", None) is ClickHouseDialect.placeholder
     )
 
 
@@ -1341,10 +1342,18 @@ def calendar_time_bucket(
     week_start: WeekStartLiteral,
 ) -> exp.Expression:
     """DATE buckets are calendar coordinates, not session-zoned instants."""
-    if isinstance(strategy, ClickHouseDialect) and type(strategy).trunc is ClickHouseDialect.trunc:
+    trunc_method = strategy.trunc
+    owner = getattr(trunc_method, "__self__", None)
+    if (
+        isinstance(owner, ClickHouseDialect)
+        and getattr(trunc_method, "__func__", None) is ClickHouseDialect.trunc
+    ):
         return _clickhouse_calendar_bucket(granularity, value, week_start)
-    if isinstance(strategy, BigQueryDialect) and type(strategy).trunc is BigQueryDialect.trunc:
-        return strategy.bucket(
+    if (
+        isinstance(owner, BigQueryDialect)
+        and getattr(trunc_method, "__func__", None) is BigQueryDialect.trunc
+    ):
+        return owner.bucket(
             granularity,
             exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP")),
             "DATETIME",
@@ -1368,7 +1377,7 @@ def date_window_coordinates(
         endpoints: list[exp.Expression] = []
         for endpoint in bounds:
             try:
-                instant = parse_instant(endpoint).astimezone(UTC)
+                instant = parse_microsecond_instant(endpoint).astimezone(UTC)
                 delta = instant - _UTC_EPOCH
             except (ValueError, OverflowError):
                 raise ContractError(
@@ -1395,12 +1404,54 @@ def date_window_coordinates(
     )
 
 
+def bind_time_window_endpoint(
+    strategy: DialectStrategy, value: str, bind: ParamBinder
+) -> exp.Expression:
+    """Bind an instant without DateTime's clock, precision or parser limits.
+
+    Ordinary filters and programmer-owned codecs keep their existing contract.
+    The builtin PostgreSQL and DuckDB codecs make naive bounds explicitly UTC
+    without changing their fractional precision or column-inferred type.
+    The builtin ClickHouse codec lowers exact UTC microseconds into an explicitly
+    UTC DateTime64 expression, shared by predicates and spines.
+    """
+    placeholder_method = strategy.placeholder
+    owner = getattr(placeholder_method, "__self__", None)
+    if (
+        isinstance(owner, (PostgresDialect, DuckDBDialect))
+        and getattr(placeholder_method, "__func__", None) is _StdSqlDialect.placeholder
+    ):
+        # Bound builtin delegates retain the same codec ownership even through
+        # a structural wrapper. A custom placeholder implementation stays raw.
+        return bind(utc_naive_endpoint(value), "time")
+    if not _builtin_clickhouse_time_codec(strategy):
+        return bind(value, "time")
+    try:
+        instant = parse_microsecond_instant(value).astimezone(UTC)
+        if not 1900 <= instant.year <= 2299:
+            raise ValueError
+        delta = instant - _UTC_EPOCH
+    except (ValueError, OverflowError):
+        raise ContractError(
+            "TimeWindow exceeds ClickHouse's representable UTC timestamp range.",
+            reason="time_window_unrepresentable",
+            stage="compile",
+        ) from None
+    micros = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    placeholder = bind(micros, "time")
+    placeholder.set("kind", "Int64")
+    return exp.Anonymous(
+        this="fromUnixTimestamp64Micro",
+        expressions=[placeholder, exp.Literal.string("UTC")],
+    )
+
+
 def bind_spine_endpoint(
     strategy: DialectStrategy, value: str, bind: ParamBinder, *, calendar: bool
 ) -> exp.Expression:
     if calendar and _builtin_clickhouse_time_codec(strategy):
         try:
-            instant = parse_instant(value).astimezone(UTC)
+            instant = parse_microsecond_instant(value).astimezone(UTC)
             supported = 1900 <= instant.year <= 2299
         except (ValueError, OverflowError):
             supported = False
@@ -1414,7 +1465,9 @@ def bind_spine_endpoint(
         # Bind exact text before the DateTime64 cast; a DateTime placeholder
         # would reject fractional seconds or wrap a supported high DATE first.
         return bind(value, "string")
-    return bind(value, "time")
+    if calendar:
+        return bind(value, "time")
+    return bind_time_window_endpoint(strategy, value, bind)
 
 
 def emit_time_spine(
@@ -1443,6 +1496,22 @@ def emit_time_spine(
         # owns that implementation; custom four-argument overrides still take
         # the authoritative public path below.
         owner = getattr(method, "__self__", None)
+        if (
+            not calendar
+            and timezone is None
+            and getattr(owner, "dialect", None)
+            in (Dialect.POSTGRES, Dialect.DUCKDB, Dialect.CLICKHOUSE, Dialect.SNOWFLAKE)
+        ):
+            # A timestamp's physical/session clock is not declared by the
+            # logical type. UTC bounds alone cannot establish the bucket clock;
+            # even a session-zoned match can lose an ambiguous DST hour.
+            # BigQuery's builtin timestamp clock is UTC. Custom public spine
+            # emitters retain their own policy through the separate path below.
+            raise ContractError(
+                "Dense timestamp filling requires an explicit cube timezone.",
+                reason="time_spine_clock_unproven",
+                stage="compile",
+            )
         emit = cast(
             Callable[..., exp.Expression],
             getattr(owner, "_emit_time_spine_with_policy"),  # noqa: B009

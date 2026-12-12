@@ -79,6 +79,7 @@ from semql.backend import (
     ClickHouseDialect,
     DialectStrategy,
     bind_spine_endpoint,
+    bind_time_window_endpoint,
     calendar_time_bucket,
     date_window_coordinates,
     dialect_for,
@@ -104,7 +105,7 @@ from semql.errors import (
     ResolveError,
     UnknownIdentifierError,
 )
-from semql.instant import parse_instant
+from semql.instant import InstantPrecisionError, parse_microsecond_instant
 from semql.introspect import PolicyFn, ScopeFn, viewer_sees
 from semql.logical import (
     FAN_OUT_SENSITIVE_AGGS,
@@ -149,7 +150,13 @@ MAX_UNGROUPED_ROWS = 1000
 def _date_window_endpoint(value: str) -> str:
     """Compare DATE midnights and range instants on the same UTC clock."""
     try:
-        instant = parse_instant(value)
+        instant = parse_microsecond_instant(value)
+    except InstantPrecisionError:
+        raise ContractError(
+            "DATE TimeWindow requires exact microsecond endpoints.",
+            reason="time_window_unrepresentable",
+            stage="compile",
+        ) from None
     except ValueError:
         # TimeWindow deliberately leaves malformed endpoints to the backend.
         # Preserve that bound-value contract, never interpolate its contents.
@@ -1281,15 +1288,18 @@ def _check_field_visibility(
         refs.append(f.dimension)
     if q.where is not None:
         refs.extend(_walk_where_dims(q.where))
-    # Completed-output clauses bind aliases before looking up declarations.
-    # Input predicates above must retain their ordinary catalog meaning.
-    for hf in q.having:
-        refs.append(q.aliases.get(hf.dimension, hf.dimension))
+    # Comparison clauses bind only completed Project outputs and their facets
+    # through _resolve_compare_outer_ref. Their selected declarations and every
+    # alias target are gated above; a qualified emitted coordinate is not a
+    # catalog/View field. Ordinary clauses can also name unselected fields.
+    if q.compare is None:
+        for hf in q.having:
+            refs.append(q.aliases.get(hf.dimension, hf.dimension))
+        for ref, _direction in q.order:
+            refs.append(q.aliases.get(ref, ref))
     if q.rank is not None:
         refs.extend(q.aliases.get(ref, ref) for ref in q.rank.partition_by)
         refs.extend(q.aliases.get(order.field, order.field) for order in q.rank.order_by)
-    for ref, _direction in q.order:
-        refs.append(q.aliases.get(ref, ref))
     for ir in q.derived_measures:
         # InlineDerived operands are qualified ``cube.measure`` refs
         # (or unqualified names that resolve to the touched cubes).
@@ -2603,8 +2613,8 @@ class _CompileEnv:
                     self.strategy, coordinate, time_range, self.bind
                 )
             else:
-                start_bound = self.bind(time_range[0], "time")
-                end_bound = self.bind(time_range[1], "time")
+                start_bound = bind_time_window_endpoint(self.strategy, time_range[0], self.bind)
+                end_bound = bind_time_window_endpoint(self.strategy, time_range[1], self.bind)
             where_terms.append(exp.GTE(this=coordinate.copy(), expression=start_bound))
             where_terms.append(exp.LT(this=coordinate, expression=end_bound))
 

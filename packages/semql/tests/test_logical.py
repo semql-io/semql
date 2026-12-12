@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Literal
 
 import pytest
@@ -227,6 +228,11 @@ def test_compare_sets_compare_split_node() -> None:
             ("2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
         ),
         (
+            ("2026-01-02T05:00:00.000001000+05:00", "2026-01-02T19:00:00.000003000-05:00"),
+            ("2026-01-02T00:00:00.000001+00:00", "2026-01-03T00:00:00.000003+00:00"),
+            ("2025-12-31T23:59:59.999999+00:00", "2026-01-02T00:00:00.000001+00:00"),
+        ),
+        (
             ("0001-01-01T02:00:00+01:00", "0001-01-01T02:30:00+01:00"),
             ("0001-01-01T01:00:00+00:00", "0001-01-01T01:30:00+00:00"),
             ("0001-01-01T00:30:00+00:00", "0001-01-01T01:00:00+00:00"),
@@ -277,6 +283,12 @@ def test_previous_period_uses_common_utc_instants(
         ("0001-01-01T00:00:00+05:00", "0001-01-02T00:00:00+05:00"),
         ("9999-12-30T23:00:00-02:00", "9999-12-31T23:00:00-02:00"),
         ("not-an-instant", "2026-01-03"),
+        ("2026-01-02T00:00:00.0000001Z", "2026-01-03"),
+        ("2026-01-02T00:00:00,0000001Z", "2026-01-03"),
+        ("2026-01-02", "2026-01-03T00:00:00.0000001Z"),
+        ("2026-01-02T00:00:00+01:00:00.0000001", "2026-01-03"),
+        ("2026-01-02T00:00:00-00:00:00.000001", "2026-01-03"),
+        ("2026-01-02T00:00:00+00:00:00.000001", "2026-01-03"),
     ],
 )
 def test_previous_period_unrepresentable_bounds_are_typed_and_sanitized(
@@ -324,11 +336,11 @@ def test_comparison_mode_survives_authoritative_plan_range_rewrites(
         ),
     )
     compiled = compile_plan(rewritten, catalog)
-    assert set(compiled.params.values()) == {
-        "2026-03-02",
-        "2026-03-03",
-        "2024-07-01",
-        "2024-08-01",
+    assert {datetime.fromisoformat(value) for value in compiled.params.values()} == {
+        datetime(2026, 3, 2, tzinfo=UTC),
+        datetime(2026, 3, 3, tzinfo=UTC),
+        datetime(2024, 7, 1, tzinfo=UTC),
+        datetime(2024, 8, 1, tzinfo=UTC),
     }
     restored = CompiledQuery.model_validate(json.loads(json.dumps(compiled.model_dump())))
     assert restored.analysis.result is not None
