@@ -10021,6 +10021,876 @@ def native_ungrouped_facts(backend: _Backend, multiplying_lookup: Cube) -> Cube:
     return _bag_facts_cube().model_copy(update={"dialect": backend.dialect, "table": table})
 
 
+@pytest.fixture(scope="module")
+def grouped_window_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[
+    tuple[dict[str, Cube], dict[str, Cube], Engine, duckdb.DuckDBPyConnection]
+]:
+    """Several instants per region, boundary rows and an absent foreign witness."""
+    facts_values = (
+        "(1,10,'2026-01-01 01:00:00','visible'),"
+        "(1,20,'2026-01-01 02:00:00','visible'),"
+        "(2,30,'2026-01-02 03:00:00','visible'),"
+        "(3,90,'2026-01-03 00:00:00','visible'),"
+        "(4,80,'2025-12-31 23:59:59','visible'),"
+        "(99,70,'2026-01-01 04:00:00','visible'),"
+        "(1,500,'2026-01-01 05:00:00','hidden')"
+    )
+    lookup_values = (
+        "(1,'Shared','2026-01-01 06:00:00','visible'),"
+        "(2,'Shared','2026-01-02 07:00:00','visible'),"
+        "(3,'Shared','2026-01-03 00:00:00','visible'),"
+        "(4,'Shared','2025-12-31 23:59:59','visible')"
+    )
+    native_suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    fact_columns = (
+        "id Int32, amount Float64, occurred_at DateTime, tenant String"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, amount DOUBLE PRECISION, occurred_at TIMESTAMP, tenant VARCHAR"
+    )
+    lookup_columns = (
+        "id Int32, region String, occurred_at DateTime, tenant String"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, region VARCHAR, occurred_at TIMESTAMP, tenant VARCHAR"
+    )
+    backend.setup(f"CREATE TABLE {backend.prefix}window_facts ({fact_columns}){native_suffix}")
+    backend.setup(f"CREATE TABLE {backend.prefix}window_lookup ({lookup_columns}){native_suffix}")
+    backend.setup(f"INSERT INTO {backend.prefix}window_facts VALUES {facts_values}")
+    backend.setup(f"INSERT INTO {backend.prefix}window_lookup VALUES {lookup_values}")
+    facts = Cube(
+        name="window_facts",
+        table=backend.prefix + "window_facts",
+        alias="f",
+        dialect=backend.dialect,
+        dimensions=[
+            Dimension(name="id", sql="{f}.id", type="number"),
+            Dimension(name="tenant", sql="{f}.tenant", type="string"),
+            Dimension(name="stamp", sql="{f}.occurred_at", type="time"),
+        ],
+        measures=[
+            Measure(name="amount", sql="{f}.amount", agg="sum", unit="currency"),
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="mean", sql="{f}.amount", agg="avg"),
+        ],
+        time_dimensions=[
+            TimeDimension(name="at", sql="{f}.occurred_at", display_name="Event Time")
+        ],
+        joins=[Join(to="window_lookup", on="{f}.id = {l}.id", relationship="many_to_one")],
+    )
+    lookup = Cube(
+        name="window_lookup",
+        table=backend.prefix + "window_lookup",
+        alias="l",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{l}.id", type="number"),
+            Dimension(name="region", sql="{l}.region", type="string"),
+            Dimension(name="tenant", sql="{l}.tenant", type="string"),
+            Dimension(name="stamp", sql="{l}.occurred_at", type="time"),
+        ],
+        time_dimensions=[
+            TimeDimension(name="at", sql="{l}.occurred_at", display_name="Lookup Time")
+        ],
+    )
+    native = {cube.name: cube for cube in (facts, lookup)}
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE window_facts "
+            "(id INTEGER, amount DOUBLE, occurred_at TIMESTAMP, tenant VARCHAR)"
+        )
+        connection.execute(
+            "CREATE TABLE window_lookup "
+            "(id INTEGER, region VARCHAR, occurred_at TIMESTAMP, tenant VARCHAR)"
+        )
+        connection.execute(f"INSERT INTO window_facts VALUES {facts_values}")
+        connection.execute(f"INSERT INTO window_lookup VALUES {lookup_values}")
+        # The primary fact is native for primary windows, and DuckDB for foreign
+        # windows. The caller swaps the other source, never translates its SQL.
+        local = {
+            name: cube.model_copy(update={"dialect": Dialect.DUCKDB, "table": name})
+            for name, cube in native.items()
+        }
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter}
+            if backend.dialect != Dialect.DUCKDB
+            else {Dialect.DUCKDB: DuckDBAdapter(connection)},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        yield native, local, engine, connection
+
+
+@pytest.fixture(scope="module")
+def date_window_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], dict[str, Cube], Engine]]:
+    fact_columns = (
+        "id Int32, amount Float64, occurred_on Date, tenant String"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, amount DOUBLE PRECISION, occurred_on DATE, tenant VARCHAR"
+    )
+    lookup_columns = (
+        "id Int32, region String, occurred_on Date"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, region VARCHAR, occurred_on DATE"
+    )
+    suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    fact_values = (
+        "(1,10,'2026-01-01','visible'),(1,15,'2026-01-01','visible'),"
+        "(2,20,'2026-01-02','visible'),(3,90,'2026-01-03','visible'),"
+        "(99,70,'2026-01-01','visible'),(1,500,'2026-01-01','hidden')"
+    )
+    lookup_values = "(1,'Shared','2026-01-01'),(2,'Shared','2026-01-02'),(3,'Shared','2026-01-03')"
+    for name, columns, values in (
+        ("date_window_facts", fact_columns, fact_values),
+        ("date_window_lookup", lookup_columns, lookup_values),
+    ):
+        backend.setup(f"CREATE TABLE {backend.prefix}{name} ({columns}){suffix}")
+        backend.setup(f"INSERT INTO {backend.prefix}{name} VALUES {values}")
+    facts = Cube(
+        name="date_window_facts",
+        table=backend.prefix + "date_window_facts",
+        alias="f",
+        dialect=backend.dialect,
+        # DATE axes are calendar coordinates, not instants to shift into the
+        # cube timezone (nor the provider session's independently chosen zone).
+        timezone="America/Los_Angeles",
+        security_sql="{f}.tenant = 'visible'",
+        required_filters=["tenant"],
+        dimensions=[
+            Dimension(name="id", sql="{f}.id", type="number"),
+            Dimension(name="tenant", sql="{f}.tenant", type="string"),
+            Dimension(name="stamp", sql="{f}.occurred_on", type="date", required_roles=["reader"]),
+        ],
+        time_dimensions=[
+            TimeDimension(name="day", sql="{f}.occurred_on", type="date", required_roles=["reader"])
+        ],
+        measures=[
+            Measure(name="amount", sql="{f}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        joins=[Join(to="date_window_lookup", on="{f}.id = {l}.id", relationship="many_to_one")],
+    )
+    lookup = Cube(
+        name="date_window_lookup",
+        table=backend.prefix + "date_window_lookup",
+        alias="l",
+        dialect=backend.dialect,
+        timezone="America/Los_Angeles",
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{l}.id", type="number"),
+            Dimension(name="region", sql="{l}.region", type="string"),
+            Dimension(name="stamp", sql="{l}.occurred_on", type="date", required_roles=["reader"]),
+        ],
+        time_dimensions=[
+            TimeDimension(name="day", sql="{l}.occurred_on", type="date", required_roles=["reader"])
+        ],
+    )
+    native = {cube.name: cube for cube in (facts, lookup)}
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE date_window_facts "
+            "(id INTEGER, amount DOUBLE, occurred_on DATE, tenant VARCHAR)"
+        )
+        connection.execute(
+            "CREATE TABLE date_window_lookup (id INTEGER, region VARCHAR, occurred_on DATE)"
+        )
+        connection.execute(f"INSERT INTO date_window_facts VALUES {fact_values}")
+        connection.execute(f"INSERT INTO date_window_lookup VALUES {lookup_values}")
+        local = {
+            name: cube.model_copy(update={"dialect": Dialect.DUCKDB, "table": name})
+            for name, cube in native.items()
+        }
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter}
+            if backend.dialect != Dialect.DUCKDB
+            else {Dialect.DUCKDB: DuckDBAdapter(connection)},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        yield native, local, engine
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["primary", "foreign"])
+@pytest.mark.parametrize(
+    ("selected_date", "granularity"), [(False, None), (True, None), (False, "day")]
+)
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("2026-01-01T00:00:00", "2026-01-01T12:00:00"),
+        ("2026-01-01T12:00:00", "2026-01-03T00:00:00"),
+        ("2026-01-01T00:00:00", "2026-01-02T00:00:00"),
+        ("2026-01-01", "2026-01-02"),
+        ("2026-01-01T00:00:00+00:00", "2026-01-01T05:00:00+05:00"),
+        ("2026-01-01T05:00:00+05:00", "2026-01-01T17:00:00+05:00"),
+        ("2025-12-31T19:00:00-05:00", "2026-01-01T07:00:00-05:00"),
+    ],
+    ids=[
+        "subday-upper",
+        "subday-lower",
+        "exclusive-end",
+        "date-only",
+        "offset-equal",
+        "offset-positive",
+        "offset-negative",
+    ],
+)
+def test_date_axis_window_keeps_timestamp_bounds_and_declared_date_projection(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+    mode: str,
+    owner: str,
+    selected_date: bool,
+    granularity: Literal["day"] | None,
+    window: tuple[str, str],
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    native, local, engine = date_window_sources
+    timed = "date_window_facts" if owner == "primary" else "date_window_lookup"
+    query = SemanticQuery(
+        dimensions=["date_window_lookup.region", *([f"{timed}.stamp"] if selected_date else [])],
+        measures=["date_window_facts.amount", "date_window_facts.n"],
+        aliases={"calendar_day": f"{timed}.stamp"} if selected_date else {},
+        filters=[Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])],
+        time_dimension=TimeWindow(dimension=f"{timed}.day", granularity=granularity, range=window),
+    )
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+    endpoints = [dt.datetime.fromisoformat(value) for value in window]
+    start, end = (
+        value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
+        for value in endpoints
+    )
+    facts = [(1, 10, 1), (1, 15, 1), (2, 20, 2), (3, 90, 3), (99, 70, 1)]
+    lookup_days = {1: 1, 2: 2, 3: 3}
+
+    def expected_rows(*, federated: bool) -> Counter[tuple[object, ...]]:
+        groups: dict[tuple[object, ...], list[int]] = {}
+        for key, amount, fact_day in facts:
+            foreign_day = lookup_days.get(key)
+            axis_day = fact_day if owner == "primary" else foreign_day
+            admitted = (
+                axis_day is not None
+                and start <= dt.datetime(2026, 1, axis_day, tzinfo=dt.UTC) < end
+            )
+            if owner == "primary" and not admitted:
+                continue
+            if not federated and (foreign_day is None or not admitted):
+                continue
+            if owner == "foreign" and not admitted:
+                foreign_day = None
+            group: tuple[object, ...] = ("Shared" if foreign_day is not None else None,)
+            if selected_date:
+                projected = fact_day if owner == "primary" else foreign_day
+                group += (dt.date(2026, 1, projected) if projected is not None else None,)
+            if granularity is not None:
+                bucket_day = fact_day if owner == "primary" else foreign_day
+                group += (dt.datetime(2026, 1, bucket_day) if bucket_day is not None else None,)
+            groups.setdefault(group, []).append(amount)
+        return Counter((*key, sum(values), len(values)) for key, values in groups.items())
+
+    def normalized(
+        rows: collections.abc.Iterable[collections.abc.Sequence[object]],
+    ) -> Counter[tuple[object, ...]]:
+        out: Counter[tuple[object, ...]] = Counter()
+        for row in rows:
+            values = tuple(row)
+            if selected_date and isinstance(row[1], str):
+                values = (row[0], dt.date.fromisoformat(row[1]), *row[2:])
+            elif granularity is not None and isinstance(row[1], str):
+                values = (row[0], dt.datetime.fromisoformat(row[1]), *row[2:])
+            out[values] += 1
+        return out
+
+    compiled = compile_query(query, native, viewer=viewer)
+    native_rows = backend.rows(compiled)
+    assert normalized(tuple(row.values()) for row in native_rows) == expected_rows(federated=False)
+    if selected_date:
+        assert compiled.column_meta[1].storage_type == "date"
+    if backend.dialect == Dialect.DUCKDB:
+        return
+    catalog = {
+        "date_window_facts": native["date_window_facts"]
+        if owner == "primary"
+        else local["date_window_facts"],
+        "date_window_lookup": local["date_window_lookup"]
+        if owner == "primary"
+        else native["date_window_lookup"],
+    }
+    plan = compile_federated_query(query, catalog, viewer=viewer, mode=cast(FederationMode, mode))
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    result = engine.run(restored)
+    assert normalized(result.rows) == expected_rows(federated=True)
+    if granularity is not None and mode == "raw_rows":
+        source = plan.merge_spec.dimensions[-1].sources[0]
+        meta = next(
+            meta
+            for meta in plan.fragments[source.fragment_index].column_meta
+            if meta.name == source.column_name
+        )
+        assert meta.storage_type == "date"
+    assert result.columns == compiled.columns
+    assert [meta.name for meta in result.column_meta] == result.columns
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    if selected_date:
+        assert result.column_meta[1].storage_type == "date"
+        projection = plan.merge_spec.dimensions[1].sources[0]
+        meta = next(
+            meta
+            for meta in plan.fragments[projection.fragment_index].column_meta
+            if meta.name == projection.column_name
+        )
+        assert meta.storage_type == "date"
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["primary", "foreign"])
+def test_date_axis_window_bucket_is_a_zone_free_calendar_coordinate_without_group_aliases(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+    mode: str,
+    owner: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    native, local, engine = date_window_sources
+    timed = "date_window_facts" if owner == "primary" else "date_window_lookup"
+    query = SemanticQuery(
+        dimensions=["date_window_lookup.region"],
+        measures=["date_window_facts.amount", "date_window_facts.n"],
+        filters=[Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])],
+        time_dimension=TimeWindow(
+            dimension=f"{timed}.day",
+            granularity="day",
+            range=("2026-01-01T05:00:00+05:00", "2026-01-01T17:00:00+05:00"),
+        ),
+    )
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+    midnight = dt.datetime(2026, 1, 1)
+
+    def calendar_rows(
+        rows: collections.abc.Iterable[collections.abc.Sequence[object]],
+    ) -> Counter[tuple[object, ...]]:
+        out: Counter[tuple[object, ...]] = Counter()
+        for row in rows:
+            bucket = dt.datetime.fromisoformat(row[1]) if isinstance(row[1], str) else row[1]
+            # Never strip a meaningful zone to make native and merge agree.
+            # A declared DATE bucket must be a zone-free midnight coordinate.
+            assert bucket is None or isinstance(bucket, dt.datetime) and bucket.tzinfo is None
+            out[(row[0], bucket, *row[2:])] += 1
+        return out
+
+    compiled = compile_query(query, native, viewer=viewer, group_by_alias=False)
+    expected: Counter[tuple[object, ...]] = Counter([("Shared", midnight, 25, 2)])
+    assert calendar_rows(tuple(row.values()) for row in backend.rows(compiled)) == expected
+    if backend.dialect == Dialect.DUCKDB:
+        return
+    catalog = {
+        "date_window_facts": native["date_window_facts"]
+        if owner == "primary"
+        else local["date_window_facts"],
+        "date_window_lookup": local["date_window_lookup"]
+        if owner == "primary"
+        else native["date_window_lookup"],
+    }
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=viewer,
+        group_by_alias=False,
+        mode=cast(FederationMode, mode),
+    )
+    result = engine.run(plan)
+    expected[(None, midnight, 70, 1) if owner == "primary" else (None, None, 180, 3)] += 1
+    assert calendar_rows(result.rows) == expected
+    assert result.analysis.result is not None
+    assert result.analysis.result.time_policy is not None
+    assert result.analysis.result.time_policy.timezone is None
+
+
+@pytest.mark.parametrize(
+    ("window", "bucket", "amount", "count"),
+    [
+        (
+            ("2026-01-01T19:00:00-05:00", "2026-01-02T00:00:00-05:00"),
+            "2026-01-02",
+            20,
+            1,
+        ),
+        (
+            ("2026-01-03T05:00:00+05:00", "2026-01-03T10:00:00+05:00"),
+            "2026-01-03",
+            90,
+            1,
+        ),
+        (
+            ("2026-01-03T19:00:00-05:00", "2026-01-04T00:00:00-05:00"),
+            "2026-01-04",
+            0,
+            0,
+        ),
+        (
+            ("2026-01-04T05:00:00+05:00", "2026-01-04T10:00:00+05:00"),
+            "2026-01-04",
+            0,
+            0,
+        ),
+    ],
+    ids=[
+        "negative-offset-fact",
+        "positive-offset-fact",
+        "negative-offset-empty",
+        "positive-offset-empty",
+    ],
+)
+def test_date_axis_window_dense_fill_uses_the_same_effective_utc_interval(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+    window: tuple[str, str],
+    bucket: str,
+    amount: int,
+    count: int,
+) -> None:
+    native, _local, _engine = date_window_sources
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["date_window_facts.amount", "date_window_facts.n"],
+            filters=[Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])],
+            time_dimension=TimeWindow(
+                dimension="date_window_facts.day",
+                granularity="day",
+                range=window,
+                fill_nulls_with=0,
+            ),
+        ),
+        native,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+    )
+    expected_bucket = dt.datetime.fromisoformat(bucket)
+    rows = backend.rows(compiled)
+    observed: Counter[tuple[object, ...]] = Counter()
+    for row in rows:
+        value = row["day_day"]
+        value = dt.datetime.fromisoformat(value) if isinstance(value, str) else value
+        assert isinstance(value, dt.datetime) and value.tzinfo is None
+        observed[(value, row["amount"], row["n"])] += 1
+    assert observed == Counter([(expected_bucket, amount, count)])
+    assert compiled.columns == ["day_day", "amount", "n"]
+
+
+def test_date_axis_window_compare_normalizes_each_actual_effective_period(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+) -> None:
+    native, _local, _engine = date_window_sources
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["date_window_facts.amount"],
+            filters=[Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])],
+            time_dimension=TimeWindow(
+                dimension="date_window_facts.day",
+                granularity="day",
+                range=("2026-01-01T19:00:00-05:00", "2026-01-02T19:00:00-05:00"),
+            ),
+            compare=CompareWindow(mode="previous_period"),
+        ),
+        native,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+    )
+    assert compiled.columns == [
+        "day_day",
+        "amount_current",
+        "amount_prior",
+        "amount_delta",
+        "amount_pct_change",
+    ]
+    observed: Counter[tuple[object, ...]] = Counter()
+    for row in backend.rows(compiled):
+        bucket = row["day_day"]
+        bucket = dt.datetime.fromisoformat(bucket) if isinstance(bucket, str) else bucket
+        assert isinstance(bucket, dt.datetime) and bucket.tzinfo is None
+        observed[(bucket, *(row[name] for name in compiled.columns[1:]))] += 1
+    # Comparison joins actual bucket coordinates, not relative period positions.
+    # Current January 2 contributes 20; prior January 1 contributes 10 + 15 + 70.
+    # The hidden 500 must not enter either period.
+    assert observed == Counter(
+        [
+            (dt.datetime(2026, 1, 2), 20, None, 20, None),
+            (dt.datetime(2026, 1, 1), None, 95, -95, None),
+        ]
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["primary", "foreign"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_date_window_keeps_real_date_predicates_and_authorization_guards(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+    mode: str,
+    owner: str,
+    flat: bool,
+) -> None:
+    from semql.errors import FilterTypeError
+    from semql.federate import FederationMode
+
+    native, local, engine = date_window_sources
+    timed = "date_window_facts" if owner == "primary" else "date_window_lookup"
+    tenant = Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])
+    selected_day = Filter(dimension=f"{timed}.stamp", op="eq", values=["2026-01-01"])
+    query = SemanticQuery(
+        dimensions=["date_window_lookup.region"],
+        measures=["date_window_facts.amount", "date_window_facts.n"],
+        filters=[tenant, selected_day] if flat else [tenant],
+        where=None if flat else BoolExpr(op="and", children=[selected_day, selected_day]),
+        time_dimension=TimeWindow(
+            dimension=f"{timed}.day", range=("2026-01-01T00:00:00", "2026-01-03T00:00:00")
+        ),
+    )
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+    compiled = compile_query(query, native, viewer=viewer)
+    assert Counter(tuple(row.values()) for row in backend.rows(compiled)) == Counter(
+        [("Shared", 25, 2)]
+    )
+    catalog = (
+        native
+        if backend.dialect == Dialect.DUCKDB
+        else {
+            "date_window_facts": native["date_window_facts"]
+            if owner == "primary"
+            else local["date_window_facts"],
+            "date_window_lookup": local["date_window_lookup"]
+            if owner == "primary"
+            else native["date_window_lookup"],
+        }
+    )
+    plan = compile_federated_query(query, catalog, viewer=viewer, mode=cast(FederationMode, mode))
+    result = (
+        backend.adapter.execute(plan.fragments[0].sql, plan.fragments[0].params)
+        if backend.dialect == Dialect.DUCKDB
+        else engine.run(plan)
+    )
+    expected: Counter[tuple[str | None, int, int]] = Counter([("Shared", 25, 2)])
+    if backend.dialect != Dialect.DUCKDB and owner == "primary":
+        expected[(None, 70, 1)] += 1
+    assert Counter(tuple(row) for row in result.rows) == expected
+
+    with pytest.raises(CompileError, match="day|stamp"):
+        compile_federated_query(
+            query,
+            catalog,
+            viewer=AuthContext(viewer_id="guest", roles=["guest"]),
+            mode=cast(FederationMode, mode),
+        )
+    # A window cannot discharge the separate owning cube's flat-filter gate.
+    without_tenant = query.model_copy(update={"filters": [selected_day] if flat else []})
+    with pytest.raises(CompileError, match="tenant"):
+        compile_federated_query(
+            without_tenant, catalog, viewer=viewer, mode=cast(FederationMode, mode)
+        )
+    invalid = selected_day.model_copy(update={"values": [1]})
+    invalid_query = query.model_copy(
+        update={
+            "filters": [tenant, invalid] if flat else [tenant],
+            "where": None if flat else BoolExpr(op="and", children=[invalid, selected_day]),
+        }
+    )
+    with pytest.raises(FilterTypeError):
+        compile_federated_query(
+            invalid_query, catalog, viewer=viewer, mode=cast(FederationMode, mode)
+        )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["primary", "foreign"])
+@pytest.mark.parametrize(
+    ("selected_time", "granularity"), [(False, None), (True, None), (False, "day")]
+)
+@pytest.mark.parametrize("empty_window", [False, True])
+def test_grouped_time_window_matches_independent_population_without_implicit_time_grain(
+    backend: _Backend,
+    grouped_window_sources: tuple[
+        dict[str, Cube], dict[str, Cube], Engine, duckdb.DuckDBPyConnection
+    ],
+    mode: str,
+    owner: str,
+    selected_time: bool,
+    granularity: Literal["day"] | None,
+    empty_window: bool,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    native, local, engine, _connection = grouped_window_sources
+    time_cube = f"window_{'facts' if owner == 'primary' else 'lookup'}"
+    time_ref = f"{time_cube}.at"
+    stamp_ref = f"{time_cube}.stamp"
+    query = SemanticQuery(
+        dimensions=["window_lookup.region", *([stamp_ref] if selected_time else [])],
+        measures=["window_facts.amount", "window_facts.n", "window_facts.mean"],
+        aliases={
+            "area": "window_lookup.region",
+            **({"instant": stamp_ref} if selected_time else {}),
+        },
+        filters=[Filter(dimension="window_facts.tenant", op="eq", values=["visible"])],
+        time_dimension=TimeWindow(
+            dimension=time_ref,
+            granularity=granularity,
+            range=("2027-01-01", "2027-01-03") if empty_window else ("2026-01-01", "2026-01-03"),
+        ),
+    )
+    # Independent numeric oracle for the native INNER join. Federation's LEFT
+    # lookup applies the window to its owner before joining: absent and
+    # out-of-window lookups retain primary contributions in the NULL group,
+    # independently of whether the window also requests a bucket.
+    witnesses = (
+        [
+            ("Shared", dt.datetime(2026, 1, 1, 1 if owner == "primary" else 6), 10),
+            ("Shared", dt.datetime(2026, 1, 1, 2 if owner == "primary" else 6), 20),
+            ("Shared", dt.datetime(2026, 1, 2, 3 if owner == "primary" else 7), 30),
+        ]
+        if not empty_window
+        else []
+    )
+    groups: dict[tuple[object, ...], list[int]] = {}
+    for region, instant, amount in witnesses:
+        key: tuple[object, ...] = (region,)
+        if selected_time:
+            key += (instant,)
+        if granularity is not None:
+            key += (instant.replace(hour=0),)
+        groups.setdefault(key, []).append(amount)
+    expected_native = Counter(
+        (*key, sum(values), len(values), sum(values) / len(values))
+        for key, values in groups.items()
+    )
+
+    def normalized(
+        rows: collections.abc.Iterable[collections.abc.Sequence[object]],
+    ) -> Counter[tuple[object, ...]]:
+        # ClickHouse HTTP JSON exposes DateTime text; the merge materializes
+        # typed timestamps. Normalize only the requested temporal coordinates.
+        temporal_count = int(selected_time) + int(granularity is not None)
+        return Counter(
+            (
+                row[0],
+                *(
+                    dt.datetime.fromisoformat(value) if isinstance(value, str) else value
+                    for value in row[1 : 1 + temporal_count]
+                ),
+                *row[1 + temporal_count :],
+            )
+            for row in rows
+        )
+
+    compiled = compile_query(query, native)
+    native_rows = backend.rows(compiled)
+    assert normalized(tuple(row.values()) for row in native_rows) == expected_native
+    if backend.dialect == Dialect.DUCKDB:
+        return
+    catalog = {
+        "window_facts": native["window_facts"] if owner == "primary" else local["window_facts"],
+        "window_lookup": local["window_lookup"] if owner == "primary" else native["window_lookup"],
+    }
+    expected = expected_native.copy()
+    if owner == "primary" and not empty_window:
+        missing_key: tuple[object, ...] = (None,)
+        if selected_time:
+            missing_key += (dt.datetime(2026, 1, 1, 4),)
+        if granularity is not None:
+            missing_key += (dt.datetime(2026, 1, 1),)
+        expected[(*missing_key, 70, 1, 70)] += 1
+    elif owner == "foreign":
+        missing_lookup_key: tuple[object, ...] = (None,)
+        if selected_time:
+            missing_lookup_key += (None,)
+        if granularity is not None:
+            missing_lookup_key += (None,)
+        total, count = (300, 6) if empty_window else (240, 3)
+        expected[(*missing_lookup_key, total, count, total / count)] += 1
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    result = engine.run(restored)
+    assert normalized(result.rows) == expected
+    expected_columns = ["area", *(["instant"] if selected_time else [])]
+    if granularity is not None:
+        expected_columns.append("instant" if selected_time else "at_day")
+    expected_columns += ["amount", "n", "mean"]
+    assert result.columns == compiled.columns == expected_columns
+    assert [meta.name for meta in result.column_meta] == result.columns
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert result.analysis.result is not None
+    assert len(result.analysis.result.grain_node_ids) == 1 + selected_time + (
+        granularity is not None
+    )
+    assert result.analysis.result.time_policy is not None
+    assert result.analysis.result.time_policy.granularity == granularity
+    if granularity is None:
+        assert all(meta.kind != "time" for meta in result.column_meta)
+    else:
+        assert result.column_meta[1].kind == "time"
+    assert plan.merge_spec.cross_partition_clauses == ()
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_filter_only_window_keeps_explicit_temporal_where_after_the_lookup(
+    backend: _Backend,
+    grouped_window_sources: tuple[
+        dict[str, Cube], dict[str, Cube], Engine, duckdb.DuckDBPyConnection
+    ],
+    mode: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("federation needs a native foreign lookup")
+    native, local, engine, connection = grouped_window_sources
+    catalog = {"window_facts": local["window_facts"], "window_lookup": native["window_lookup"]}
+    query = SemanticQuery(
+        dimensions=["window_lookup.region"],
+        measures=["window_facts.amount", "window_facts.n"],
+        aliases={"area": "window_lookup.region"},
+        filters=[Filter(dimension="window_facts.tenant", op="eq", values=["visible"])],
+        where=BoolExpr(
+            op="or",
+            children=[
+                Filter(dimension="window_lookup.at", op="lt", values=["2026-01-02T00:00:00"]),
+                Filter(dimension="window_facts.id", op="eq", values=[99]),
+            ],
+        ),
+        time_dimension=TimeWindow(
+            dimension="window_lookup.at",
+            range=("2026-01-01", "2026-01-03"),
+        ),
+    )
+    # This request predicate is post-join (unlike the source-local window).
+    # Its OR admits the missing witness 99 but not the rejected matches 3/4.
+    oracle = connection.execute(
+        "SELECT l.region, SUM(f.amount), COUNT(*) FROM window_facts f "
+        "LEFT JOIN (SELECT * FROM window_lookup WHERE occurred_at >= '2026-01-01' "
+        "AND occurred_at < '2026-01-03') l ON f.id = l.id "
+        "WHERE f.tenant = 'visible' AND (l.occurred_at < '2026-01-02' OR f.id = 99) "
+        "GROUP BY l.region"
+    ).fetchall()
+    expected = Counter([("Shared", 30, 2), (None, 70, 1)])
+    assert Counter(oracle) == expected
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    assert plan.merge_spec.cross_partition_clauses
+    for clause in plan.merge_spec.cross_partition_clauses:
+        for _negated, index, column, op, _values in clause:
+            if op == "lt":
+                meta = next(
+                    meta for meta in plan.fragments[index].column_meta if meta.name == column
+                )
+                assert meta.storage_type == "time"
+    result = engine.run(FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump()))))
+    assert Counter(tuple(row) for row in result.rows) == expected
+    assert result.columns == ["area", "amount", "n"]
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("empty_primary", [False, True])
+@pytest.mark.parametrize("window", [("2026-01-01", "2026-02-01"), ("2028-01-01", "2028-02-01")])
+@pytest.mark.parametrize("mask_region", [False, True])
+def test_filter_only_window_prunes_owning_sources_without_changing_authorized_left_population(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    empty_primary: bool,
+    window: tuple[str, str],
+    mask_region: bool,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    original, engine = physical_residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "physical_sources": [
+                source.model_copy(
+                    update={
+                        "range_start": "2025-01-01" if source.name == "archive" else "2026-01-01",
+                        "range_end": "2026-01-01" if source.name == "archive" else "2027-01-01",
+                    }
+                )
+                for source in customers.physical_sources
+            ],
+            "dimensions": [
+                dimension.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": "'HIDDEN'",
+                    }
+                )
+                if mask_region and dimension.name == "region"
+                else dimension
+                for dimension in customers.dimensions
+            ],
+        }
+    )
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[Filter(dimension="residual_facts.id", op="eq", values=[-1])]
+        if empty_primary
+        else [],
+        time_dimension=TimeWindow(dimension="customers.created_at", range=window),
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", tenant="acme", roles=["reader"]),
+        scope_fns={"owned": owned},
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    in_range = window[0] == "2026-01-01"
+    assert foreign.physical_sources_hit == (("current",) if in_range else ())
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    assert Counter(tuple(row) for row in scanned.rows) == (
+        Counter([("HIDDEN" if mask_region else "Shared", 10)]) if in_range else Counter()
+    )
+    result = engine.run(FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump()))))
+    expected: Counter[tuple[object, ...]] = Counter()
+    if not empty_primary:
+        expected = (
+            Counter([("HIDDEN" if mask_region else "Shared", 10, 2), (None, 140, 4)])
+            if in_range
+            else Counter([(None, 150, 6)])
+        )
+    assert Counter(tuple(row) for row in result.rows) == expected
+    assert result.columns == ["region", "amount", "n"]
+    assert [meta.name for meta in result.column_meta] == result.columns
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert result.column_meta[0].masked == mask_region
+    assert result.analysis.result is not None
+    assert len(result.analysis.result.grain_node_ids) == 1
+
+    # Synthetic window/filter coordinates cannot discharge a required flat
+    # filter on the owning backend, nor waive that cube's row scope.
+    required = dict(catalog)
+    required["customers"] = catalog["customers"].model_copy(
+        update={"required_filters": ["company_id"]}
+    )
+    with pytest.raises(CompileError, match="company_id"):
+        compile_federated_query(
+            query,
+            required,
+            viewer=AuthContext(viewer_id="reader", tenant="acme", roles=["reader"]),
+            scope_fns={"owned": owned},
+            mode=cast(FederationMode, mode),
+        )
+
+
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
 @pytest.mark.parametrize("owner", ["primary", "foreign"])
 @pytest.mark.parametrize("timezone", ["UTC", "America/Los_Angeles"])

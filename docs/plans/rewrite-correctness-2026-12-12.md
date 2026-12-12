@@ -418,3 +418,39 @@ with 146 explicitly inapplicable cells skipped. The prior-only comparison
 oracle preserves NULL percentage change for a missing current operand.
 Ruff, mypy and Pyright passed for nine changed files; API comparison against
 the current default branch found no breaks.
+
+### Filter-only federation window repair proof
+
+Initial native execution reproduced missing-column distributive failures and
+timestamp-split raw-row groups for grouped windows with no granularity.
+Both federation modes now keep these windows filter-only through fragments,
+merge projections, public metadata and semantic analysis. Independently
+selected timestamps retain their aliases and grouping, and the original
+owning window still drives physical pruning.
+
+Existing source-local foreign windows retain absent/out-of-window host facts
+through LEFT lookup for both filter-only and bucketed windows. This boundary is
+established by the existing fully-pruned foreign-source regression; the repair
+does not invent a filter-only membership policy. Actual request predicates
+continue to use post-join truth semantics and typed temporal dependencies.
+
+Follow-up native DATE fixtures reproduced timestamp bounds being coerced to
+DATE, including non-midnight upper/lower endpoints. Raw fragments now use the
+ordinary TimeWindow path independently of projected dependency types. DATE
+endpoints normalize to UTC before binding and use explicit timestamp comparison
+coordinates, preserving offset-equivalent instants. DATE buckets use the
+model's zone-free calendar contract rather than session-zoned overloads.
+Ordinary DATE predicates, declared projection types/roles and global codecs
+remain unchanged. Predicates and dense time spines share each effective
+normalized interval; comparison periods normalize independently. UTC conversion
+overflow or underflow produces a structured compile refusal without disclosing
+the endpoint or clamping it. Comparison witnesses retain actual bucket matching,
+including both unmatched period rows rather than relative bucket alignment.
+
+Targeted verification passed 762 federation/compiler/analysis/planning/engine
+callers and 475 native cases, with 50 explicitly inapplicable cells skipped.
+Cases cover both modes and owners, selected timestamps, aliases, sub-day and
+offset-equivalent bounds, exact exclusive ends, empty ranges/inputs, buckets,
+calendar coordinates, temporal residuals, physical pruning, masks, scopes and
+required-filter refusals. Ruff, mypy and Pyright passed for four changed files;
+API comparison found no breaking changes.

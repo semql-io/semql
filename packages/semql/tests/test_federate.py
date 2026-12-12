@@ -700,10 +700,166 @@ def test_raw_rows_supports_time_dimension() -> None:
     assert time_out.time_grain == "day"
     # Output column name reflects the bucketed grain.
     assert "created_at_day" in plan.columns
-    # Fragment received the range as fragment-side filters on the raw
-    # timestamp column (so the fragment doesn't pull every row).
+    # The owning fragment retains the ordinary TimeWindow bounds, independently
+    # of the raw timestamp projected for merge-side bucketing.
     primary = plan.fragments[0]
     assert "2026-01-01" in str(primary.params.values()) or "2026-01-01" in primary.sql
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["orders", "customers"])
+@pytest.mark.parametrize("selected_timestamp", [False, True])
+def test_grouped_filter_only_window_has_only_requested_output_grain(
+    mode: str, owner: str, selected_timestamp: bool
+) -> None:
+    orders = _orders()
+    customers = _customers().model_copy(
+        update={
+            "time_dimensions": [
+                TimeDimension(name="created_at", sql="{c}.created_at"),
+            ]
+        }
+    )
+    cubes = {"orders": orders, "customers": customers}
+    timed = cubes[owner]
+    cubes[owner] = timed.model_copy(
+        update={
+            "dimensions": [
+                *timed.dimensions,
+                Dimension(name="timestamp", sql=f"{{{timed.alias}}}.created_at", type="time"),
+            ]
+        }
+    )
+    stamp = f"{owner}.timestamp"
+    query = SemanticQuery(
+        dimensions=["customers.region", *([stamp] if selected_timestamp else [])],
+        measures=["orders.revenue", "orders.count", "orders.avg_amount"],
+        # A filter-only TimeDimension name is not a selected output and must
+        # not reserve an alias against a separately selected timestamp.
+        aliases={"created_at": stamp} if selected_timestamp else {},
+        time_dimension=TimeWindow(
+            dimension=f"{owner}.created_at",
+            range=("2026-01-01T01:30:00", "2026-01-02T02:45:00"),
+        ),
+    )
+    plan = compile_federated_query(query, cubes, mode=mode)  # type: ignore[arg-type]
+    expected_columns = [
+        "region",
+        *(["created_at"] if selected_timestamp else []),
+        "revenue",
+        "count",
+        "avg_amount",
+    ]
+    assert plan.columns == expected_columns
+    assert [meta.name for meta in plan.column_meta] == expected_columns
+    assert [output.sql_alias for output in plan.analysis.outputs] == expected_columns
+    assert [output.output_name for output in plan.merge_spec.dimensions] == expected_columns[
+        : 1 + selected_timestamp
+    ]
+    assert plan.analysis.result is not None
+    assert len(plan.analysis.result.grain_node_ids) == 1 + selected_timestamp
+    assert all(output.time_grain is None for output in plan.merge_spec.dimensions)
+    assert plan.analysis.result.time_policy is not None
+    assert plan.analysis.result.time_policy.granularity is None
+    assert plan.analysis.result.time_policy.alignment == "half_open"
+    assert plan.merge_spec.cross_partition_clauses == ()
+    for output in plan.merge_spec.dimensions:
+        for source in output.sources:
+            assert source.column_name in plan.fragments[source.fragment_index].columns
+    if selected_timestamp:
+        assert plan.column_meta[1].storage_type == "time"
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("9999-12-31T22:00:00+00:00", "9999-12-31T23:30:00-01:00"),
+        ("0001-01-01T00:30:00+01:00", "0001-01-01T02:00:00+00:00"),
+    ],
+    ids=["utc-overflow", "utc-underflow"],
+)
+@pytest.mark.parametrize("entrypoint", ["native", "distributive", "raw_rows"])
+def test_date_axis_window_utc_conversion_range_errors_are_structured(
+    window: tuple[str, str], entrypoint: str
+) -> None:
+    from semql.errors import CompileError
+
+    orders = _orders().model_copy(
+        update={
+            "time_dimensions": [TimeDimension(name="created_at", sql="{o}.created_at", type="date")]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+    )
+    catalog = _catalog(
+        orders, _customers(Dialect.POSTGRES if entrypoint == "native" else Dialect.BIGQUERY)
+    )
+    with pytest.raises(CompileError, match="UTC") as error:
+        if entrypoint == "native":
+            compile_query(query, catalog)
+        else:
+            compile_federated_query(query, catalog, mode=entrypoint)  # type: ignore[arg-type]
+    assert all(value not in str(error.value) for value in window)
+
+
+@pytest.mark.parametrize(
+    ("window", "normalized"),
+    [
+        (
+            ("9999-12-31T22:00:00+00:00", "9999-12-31T22:30:00-01:00"),
+            ("9999-12-31 22:00:00", "9999-12-31 23:30:00"),
+        ),
+        (
+            ("0001-01-01T01:00:00+01:00", "0001-01-01T02:00:00+00:00"),
+            ("0001-01-01 00:00:00", "0001-01-01 02:00:00"),
+        ),
+    ],
+    ids=["legal-max-year", "legal-min-year"],
+)
+@pytest.mark.parametrize("entrypoint", ["native", "distributive", "raw_rows"])
+def test_date_axis_window_utc_conversion_preserves_legal_calendar_boundaries(
+    window: tuple[str, str], normalized: tuple[str, str], entrypoint: str
+) -> None:
+    orders = _orders().model_copy(
+        update={
+            "time_dimensions": [TimeDimension(name="created_at", sql="{o}.created_at", type="date")]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+    )
+    catalog = _catalog(
+        orders, _customers(Dialect.POSTGRES if entrypoint == "native" else Dialect.BIGQUERY)
+    )
+    if entrypoint == "native":
+        compiled = compile_query(query, catalog)
+    else:
+        compiled = compile_federated_query(
+            query,
+            catalog,
+            mode=entrypoint,  # type: ignore[arg-type]
+        ).fragments[0]
+    assert tuple(compiled.params.values()) == normalized
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_filter_only_time_axis_is_not_an_aliasable_output(mode: str) -> None:
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at", range=("2026-01-01", "2026-02-01")
+        ),
+        aliases={"instant": "orders.created_at"},
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(query, _federated_catalog(), mode=mode)  # type: ignore[arg-type]
+    assert error.value.reason == "alias_target_not_selected"
 
 
 def test_raw_rows_single_partition_where_routes_to_fragment() -> None:

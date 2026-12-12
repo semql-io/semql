@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from dataclasses import replace as _dc_replace
+from datetime import UTC
 from decimal import Decimal
 from itertools import chain
 from typing import Any, Literal, cast
@@ -94,6 +95,7 @@ from semql.errors import (
     ResolveError,
     UnknownIdentifierError,
 )
+from semql.instant import parse_instant
 from semql.introspect import PolicyFn, ScopeFn, viewer_sees
 from semql.logical import (
     FAN_OUT_SENSITIVE_AGGS,
@@ -133,6 +135,23 @@ from semql.spec import (
 )
 
 MAX_UNGROUPED_ROWS = 1000
+
+
+def _date_window_endpoint(value: str) -> str:
+    """Compare DATE midnights and range instants on the same UTC clock."""
+    try:
+        instant = parse_instant(value)
+    except ValueError:
+        # TimeWindow deliberately leaves malformed endpoints to the backend.
+        # Preserve that bound-value contract, never interpolate its contents.
+        return value
+    try:
+        instant = instant.astimezone(UTC)
+    except OverflowError as exc:
+        raise CompileError(
+            "DATE TimeWindow endpoint is outside the supported UTC calendar range."
+        ) from exc
+    return instant.replace(tzinfo=None).isoformat(sep=" ")
 
 
 ColumnKind = Literal["measure", "dimension", "time", "computed"]
@@ -2238,6 +2257,12 @@ class _CompileEnv:
             )
         return agg
 
+    def effective_time_range(self, time_range: tuple[str, str]) -> tuple[str, str]:
+        """Normalize one effective DATE window for every emission consumer."""
+        if self.time_dim is None or self.time_dim.type != "date":
+            return time_range
+        return (_date_window_endpoint(time_range[0]), _date_window_endpoint(time_range[1]))
+
     def build_inner(
         self,
         time_range: tuple[str, str],
@@ -2248,7 +2273,8 @@ class _CompileEnv:
 
         Filter values bind via ``self.bind`` so they dedupe across the
         current / prior compare-mode CTEs; only the per-CTE time-window
-        binds differ.
+        binds differ. ``time_range`` is the effective range normalized once
+        by the caller, shared with any outer time-spine emission.
 
         Comparison periods supply a private coordinate for every Project
         column. Their grouping keys remain unmasked until period matching;
@@ -2390,6 +2416,21 @@ class _CompileEnv:
                 out.extend(self.physical_sources_matched.get(cube.name, ()))
         return tuple(out)
 
+    def _time_bucket_expr(
+        self, cube: Cube, field: TimeDimension, granularity: str
+    ) -> exp.Expression:
+        value = self.parse(field.sql)
+        if field.type == "date":
+            # DATE is a zone-free calendar coordinate. Disambiguate timestamp
+            # truncation so backend overloads cannot attach a session timezone.
+            value = exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP"))
+        return self.strategy.trunc(
+            granularity,
+            value,
+            cube.timezone if field.type != "date" else None,
+            week_start=cube.week_start,
+        )
+
     def dimension_expr(self, cube: Cube, field: Dimension) -> exp.Expression:
         projection = self.predicate_projections.get(f"{cube.name}.{field.name}")
         if projection is not None:
@@ -2397,12 +2438,7 @@ class _CompileEnv:
             if isinstance(predicate, TimeWindow):
                 assert isinstance(source, TimeDimension)
                 assert predicate.granularity is not None
-                return self.strategy.trunc(
-                    predicate.granularity,
-                    self.parse(source.sql),
-                    cube.timezone if source.type != "date" else None,
-                    week_start=cube.week_start,
-                )
+                return self._time_bucket_expr(cube, source, predicate.granularity)
             return self.filter_term(predicate, source)
         return self.parse(field.sql)
 
@@ -2438,16 +2474,7 @@ class _CompileEnv:
                 assert granularity is not None
                 expr = self.masked_field_expr(
                     col.field,
-                    self.strategy.trunc(
-                        granularity,
-                        self.parse(col.field.sql),
-                        # A date has no zone to shift into; only timestamps
-                        # get the cube's timezone applied.
-                        self.plan.aggregate.time.cube.timezone
-                        if col.field.type != "date"
-                        else None,
-                        week_start=self.plan.aggregate.time.cube.week_start,
-                    ),
+                    self._time_bucket_expr(self.plan.aggregate.time.cube, col.field, granularity),
                     col_name,
                 )
             elif isinstance(col.field, Measure):
@@ -2496,16 +2523,24 @@ class _CompileEnv:
             where_terms.append(self.parse(segment.sql))
 
         if self.time_dim is not None:
+            start_bound: exp.Expression = self.bind(time_range[0], "time")
+            end_bound: exp.Expression = self.bind(time_range[1], "time")
+            if self.time_dim.type == "date":
+                # An untyped string compared with DATE can be coerced to DATE,
+                # discarding a sub-day endpoint before comparison. Window bounds
+                # are timestamps even when the declared axis/output is DATE.
+                start_bound = exp.Cast(this=start_bound, to=exp.DataType.build("TIMESTAMP"))
+                end_bound = exp.Cast(this=end_bound, to=exp.DataType.build("TIMESTAMP"))
             where_terms.append(
                 exp.GTE(
                     this=self.parse(self.time_dim.sql),
-                    expression=self.bind(time_range[0], "time"),
+                    expression=start_bound,
                 )
             )
             where_terms.append(
                 exp.LT(
                     this=self.parse(self.time_dim.sql),
-                    expression=self.bind(time_range[1], "time"),
+                    expression=end_bound,
                 )
             )
 
@@ -2637,20 +2672,9 @@ class _CompileEnv:
                     None,
                 )
                 if td is not None:
-                    # A date has no zone to shift into; only timestamps get
-                    # the cube's timezone applied.
-                    tz = (
-                        None
-                        if isinstance(td, TimeDimension) and td.type == "date"
-                        else aggregate.time.cube.timezone
-                    )
+                    assert isinstance(td, TimeDimension)
                     sel = sel.group_by(
-                        self.strategy.trunc(
-                            granularity,
-                            self.parse(td.sql),
-                            tz,
-                            week_start=aggregate.time.cube.week_start,
-                        ),
+                        self._time_bucket_expr(aggregate.time.cube, td, granularity),
                         copy=False,
                     )
         return sel
@@ -2835,8 +2859,12 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         elif projection.kind == "time":
             time_coordinate = binding
 
-    current_inner = env.build_inner(env.plan.compare.current_range, private_columns=private_columns)
-    prior_inner = env.build_inner(env.plan.compare.prior_range, private_columns=private_columns)
+    current_inner = env.build_inner(
+        env.effective_time_range(env.plan.compare.current_range), private_columns=private_columns
+    )
+    prior_inner = env.build_inner(
+        env.effective_time_range(env.plan.compare.prior_range), private_columns=private_columns
+    )
     outer = exp.Select().with_("current", current_inner, copy=False)
     outer = outer.with_("prior", prior_inner, copy=False)
 
@@ -3518,7 +3546,9 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
 
     assert env.plan.time_window is None or env.time_dim is not None
     time_range_for_query: tuple[str, str] | None = (
-        env.plan.time_window.range if env.plan.time_window is not None else None
+        env.effective_time_range(env.plan.time_window.range)
+        if env.plan.time_window is not None
+        else None
     )
     select_node = env.build_inner(time_range_for_query or ("", ""))
 
@@ -4384,8 +4414,8 @@ def compile_federated_fragment(
     for scan in env.plan.scans:
         source_cube = source_catalog.get(scan.cube.name, scan.cube)
         if source_cube.physical_sources:
-            # Raw-row fragments express time bounds as ordinary filters.
-            # Apply the same owner/axis rule to the original window here.
+            # Fragment windows are filter-only; routing still uses the original
+            # window's owning declaration and physical-source axis.
             env.physical_sources_matched[source_cube.name] = tuple(
                 source.name for source in select_physical_sources(source_cube, source_time_window)
             )

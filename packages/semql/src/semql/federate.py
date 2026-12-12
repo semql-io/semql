@@ -714,9 +714,9 @@ def _build_partition_sub_query(
             sub_dimensions.append(ref)
             dim_columns[ref] = field_of(ref)
 
-    # Time dimension: include if it resolves to this partition. The
-    # time window itself stays on the fragment that owns the time dim
-    # (it doesn't need to be re-applied at merge).
+    # Filtering belongs to the owning fragment, including foreign lookups.
+    # Only a bucket introduces an output/grouping coordinate. Separately
+    # requested timestamp dimensions keep their ordinary projection above.
     sub_time_dim: TimeWindow | None = None
     time_projections: dict[
         str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
@@ -725,18 +725,14 @@ def _build_partition_sub_query(
         td_cube = _resolve_field_to_cube(q.time_dimension.dimension, catalog)
         if td_cube.name in partition_names:
             sub_time_dim = q.time_dimension
-        if td_cube.name in partition_names and not q.ungrouped:
-            # Add the bucketed time column to dim_columns so the merge
-            # step can group by it. The compiler aliases it
-            # ``<td_name>_<granularity>`` when granularity is set, else
-            # ``<td_name>``.
+        if (
+            td_cube.name in partition_names
+            and not q.ungrouped
+            and q.time_dimension.granularity is not None
+        ):
             td_name = field_of(q.time_dimension.dimension)
-            if q.time_dimension.granularity is not None:
-                td_col = f"{td_name}_{q.time_dimension.granularity}"
-            else:
-                td_col = td_name
-            dim_columns[q.time_dimension.dimension] = td_col
-            if preserve_rows and q.time_dimension.granularity is not None:
+            dim_columns[q.time_dimension.dimension] = f"{td_name}_{q.time_dimension.granularity}"
+            if preserve_rows:
                 # Keep owning-backend bucketing (timezone/week-start included)
                 # while preserving every matching lookup occurrence. A normal
                 # ungrouped TimeWindow only filters and does not project a bucket.
@@ -1114,16 +1110,17 @@ def _build_distributive_spec(
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
 
     time_output: _TimeOutput | None = None
-    if q.time_dimension is not None and not q.ungrouped:
+    if (
+        q.time_dimension is not None
+        and q.time_dimension.granularity is not None
+        and not q.ungrouped
+    ):
         idx = cube_to_idx[_resolve_field_to_cube(q.time_dimension.dimension, catalog).name]
         td_col = partitions[idx].dim_columns[q.time_dimension.dimension]
         # Distributive buckets in the fragment; the merge passes the
         # column through (grain None).
         time_alias = _output_name(q, q.time_dimension.dimension)
-        if (
-            time_alias == field_of(q.time_dimension.dimension)
-            and q.time_dimension.granularity is not None
-        ):
+        if time_alias == field_of(q.time_dimension.dimension):
             time_alias += "_" + q.time_dimension.granularity
         time_output = (time_alias, FragmentColumn(idx, td_col), None)
 
@@ -1748,26 +1745,33 @@ def _build_partition_sub_query_raw_rows(
     time_col: str | None = None
     time_grain: str | None = None
     time_dim_ref: str | None = None
-    extra_filters: list[Filter] = []
+    sub_time_dim: TimeWindow | None = None
     if q.time_dimension is not None:
         td_cube = _resolve_field_to_cube(q.time_dimension.dimension, catalog)
         if td_cube.name in partition_names:
-            td_name = field_of(q.time_dimension.dimension)
-            td_field = next(t for t in td_cube.time_dimensions if t.name == td_name)
-            time_dimensions = synthetic_dims.setdefault(td_cube.name, [])
-            raw_name = _synthetic_dimension_name(td_cube, _raw_time_col(td_name), time_dimensions)
-            time_dimensions.append(Dimension(name=raw_name, sql=td_field.sql, type="time"))
-            if not q.ungrouped:
+            # Window bounds use the ordinary timestamp binding contract,
+            # independently of the declared DATE/time projection type.
+            sub_time_dim = q.time_dimension.model_copy(
+                update={"granularity": None, "fill_nulls_with": None}
+            )
+            if not q.ungrouped and q.time_dimension.granularity is not None:
+                td_name = field_of(q.time_dimension.dimension)
+                td_field = next(t for t in td_cube.time_dimensions if t.name == td_name)
+                time_dimensions = synthetic_dims.setdefault(td_cube.name, [])
+                raw_name = _synthetic_dimension_name(
+                    td_cube, _raw_time_col(td_name), time_dimensions
+                )
+                time_dimensions.append(
+                    Dimension(
+                        name=raw_name,
+                        sql=td_field.sql,
+                        type=td_field.type,
+                        required_roles=td_field.required_roles,
+                    )
+                )
                 time_col, time_grain = raw_name, q.time_dimension.granularity
                 time_dim_ref = q.time_dimension.dimension
                 sub_dimensions.append(f"{td_cube.name}.{raw_name}")
-            start, end = q.time_dimension.range
-            extra_filters.append(
-                Filter(dimension=f"{td_cube.name}.{raw_name}", op="gte", values=[start])
-            )
-            extra_filters.append(
-                Filter(dimension=f"{td_cube.name}.{raw_name}", op="lt", values=[end])
-            )
 
     if synthetic_dims:
         for i, cube in enumerate(partition_cubes):
@@ -1776,7 +1780,6 @@ def _build_partition_sub_query_raw_rows(
                     update={"dimensions": [*cube.dimensions, *extra]}
                 )
 
-    sub_filters = extra_filters
     sub_segments = [s for s in q.segments if cube_of(s) in partition_names]
     partition_catalog = {cube.name: cube for cube in partition_cubes}
     bridge_columns: dict[str, str] = {}
@@ -1821,7 +1824,7 @@ def _build_partition_sub_query_raw_rows(
     sub_query = SemanticQuery(
         measures=[],
         dimensions=[*presence_refs, *sub_dimensions],
-        filters=sub_filters,
+        time_dimension=sub_time_dim,
         segments=sub_segments,
         ungrouped=True,
     )
@@ -1857,7 +1860,11 @@ def _build_raw_rows_spec(
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
 
     time_output: _TimeOutput | None = None
-    if q.time_dimension is not None and not q.ungrouped:
+    if (
+        q.time_dimension is not None
+        and q.time_dimension.granularity is not None
+        and not q.ungrouped
+    ):
         idx = cube_to_idx[_resolve_field_to_cube(q.time_dimension.dimension, catalog).name]
         plan = partitions[idx]
         assert plan.time_col is not None
@@ -2051,7 +2058,11 @@ def _compile_raw_rows(
 
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
-    if q.time_dimension is not None and not q.ungrouped:
+    if (
+        q.time_dimension is not None
+        and q.time_dimension.granularity is not None
+        and not q.ungrouped
+    ):
         td_name = field_of(q.time_dimension.dimension)
         plan = partitions[cube_to_idx[cube_of(q.time_dimension.dimension)]]
         # Raw-rows buckets at merge, so the output column carries the grain.
@@ -2561,7 +2572,11 @@ def _merge_spec_validate(data: dict[str, object]) -> MergeSpec:
 
 def _validate_federated_aliases(q: SemanticQuery, resolved: _ResolvedFields) -> None:
     selected = set(q.dimensions) | set(q.measures)
-    if q.time_dimension is not None and not q.ungrouped:
+    if (
+        q.time_dimension is not None
+        and q.time_dimension.granularity is not None
+        and not q.ungrouped
+    ):
         selected.add(q.time_dimension.dimension)
     collisions = output_column_collisions(
         [dim.name for _, dim in resolved.dim_fields],
@@ -2571,11 +2586,14 @@ def _validate_federated_aliases(q: SemanticQuery, resolved: _ResolvedFields) -> 
         output_alias(cube.name, field.name, collisions)
         for cube, field in [*resolved.dim_fields, *resolved.measure_fields]
     }
-    if q.time_dimension is not None and not q.ungrouped and resolved.time_dim is not None:
+    if (
+        q.time_dimension is not None
+        and q.time_dimension.granularity is not None
+        and not q.ungrouped
+        and resolved.time_dim is not None
+    ):
         time_name = resolved.time_output_name or resolved.time_dim.name
-        if q.time_dimension.granularity is not None:
-            time_name += f"_{q.time_dimension.granularity}"
-        base_names.add(time_name)
+        base_names.add(f"{time_name}_{q.time_dimension.granularity}")
     for alias, ref in q.aliases.items():
         if ref not in selected:
             raise FederationError(
@@ -3081,7 +3099,11 @@ def compile_federated_query(
     partitions = _finalize_partition_columns(partitions, fragments)
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
-    if q.time_dimension is not None and not q.ungrouped:
+    if (
+        q.time_dimension is not None
+        and q.time_dimension.granularity is not None
+        and not q.ungrouped
+    ):
         ref = q.time_dimension.dimension
         # Distributive already buckets in the fragment, so the merge
         # passes the dimension column through under its bucketed name
@@ -3091,7 +3113,7 @@ def compile_federated_query(
         # and the assembler can't find the meta (granularity != None).
         td_meta = _merge_meta_for_dim(ref, partitions, fragments, cube_to_idx)
         td_alias = _output_name(q, ref)
-        if td_alias == field_of(ref) and q.time_dimension.granularity is not None:
+        if td_alias == field_of(ref):
             td_alias += "_" + q.time_dimension.granularity
         time_output = (
             td_alias,

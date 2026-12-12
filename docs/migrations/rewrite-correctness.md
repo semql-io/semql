@@ -36,6 +36,23 @@ TimeWindows filter rows without adding a bucket column, matching native SQL
 and semantic analysis; internal fragments of grouped queries still preserve
 their requested time buckets.
 
+A grouped TimeWindow with `granularity=None` is also filter-only in both
+federation modes. It adds no timestamp output or grouping key. A timestamp
+selected independently as a dimension keeps its output alias and grouping;
+actual bucketed windows still add their requested bucket.
+
+Foreign TimeWindows retain their existing source-local semantics through LEFT
+lookup, including absent or out-of-window host rows. Granularity does not move
+that window into a post-join filter. Explicit request predicates retain their
+post-join truth semantics and typed temporal dependencies.
+
+DATE-axis windows preserve timestamp precision in their bounds, including
+offset-equivalent instants and exclusive endpoints. DATE buckets remain
+zone-free calendar coordinates rather than inheriting a database session's
+timezone. Dense spines use the same normalized interval as their predicates.
+Endpoints outside the supported UTC timestamp range produce a compile error.
+Ordinary DATE predicates and declared DATE output types are unchanged.
+
 ## Physical-source time windows
 
 Source pruning applies only when the window resolves to that cube's declared

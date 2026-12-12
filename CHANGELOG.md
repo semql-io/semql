@@ -84,6 +84,11 @@ packages version in lockstep. Format loosely follows
   accepted duplicate alias targets and dimension synonyms. Keep comparison
   projection, metadata and semantic ordering aligned; reject collisions between
   dimension aliases and generated comparison facets.
+- Keep grouped federation windows with no granularity filter-only: do not add a
+  timestamp output or grouping key. Independently selected timestamps keep their
+  aliases and grouping; foreign windows retain their source-local population.
+- Preserve sub-day and offset-equivalent DATE-window bounds without changing
+  ordinary DATE predicates. DATE buckets remain zone-free calendar coordinates.
 - Match comparison groups before masking their public dimension values, avoiding
   cross-products between groups with identical displayed masks. Keep HAVING
   bindings aligned with emitted metrics and semantic analysis.
