@@ -2,16 +2,137 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from semql import Cube, Dialect, Dimension, Measure, SemanticQuery, compile_federated_query
 from semql.errors import ContractError
 from semql.federate import FragmentColumn, MergeKeyRequirement
-from semql_engine import AdapterResult, Engine
+from semql_engine import AdapterResult, DuckDBMergeEngine, Engine
 from semql_engine.merge import render_merge_sql
+
+
+def _clock_plan() -> Any:
+    cube = Cube(
+        name="clocks",
+        table="clocks",
+        alias="c",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="at", sql="{c}.at", type="time")],
+    )
+    return compile_federated_query(
+        SemanticQuery(dimensions=["clocks.at"]),
+        {cube.name: cube},
+    )
+
+
+@pytest.mark.parametrize(
+    ("declared", "value", "expected"),
+    [
+        (
+            "DateTime('UTC')",
+            "2026-01-01 00:00:00",
+            dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+        ),
+        (
+            "Nullable(DateTime('America/Los_Angeles'))",
+            "2026-01-01 00:00:00",
+            dt.datetime(2026, 1, 1, 8, tzinfo=dt.UTC),
+        ),
+        (
+            "DateTime64(3, 'America/Los_Angeles')",
+            "2026-01-01 00:00:00.123",
+            dt.datetime(2026, 1, 1, 8, microsecond=123_000, tzinfo=dt.UTC),
+        ),
+        (
+            "DateTime64(3, 'America/Los_Angeles')",
+            "2026-01-01 00:00:00.1230000",
+            dt.datetime(2026, 1, 1, 8, microsecond=123_000, tzinfo=dt.UTC),
+        ),
+        (
+            "LowCardinality(Nullable(DateTime64(6, 'America/Los_Angeles')))",
+            dt.datetime(
+                2026, 1, 1, 10, microsecond=123456, tzinfo=dt.timezone(dt.timedelta(hours=2))
+            ),
+            dt.datetime(2026, 1, 1, 8, microsecond=123456, tzinfo=dt.UTC),
+        ),
+        (
+            "DateTime('America/Los_Angeles')",
+            dt.datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=ZoneInfo("America/New_York")),
+            dt.datetime(2026, 11, 1, 6, 30, tzinfo=dt.UTC),
+        ),
+    ],
+    ids=[
+        "utc-http",
+        "local-http",
+        "fractional-http",
+        "trailing-zero-precision",
+        "aware-sdk-different-zone",
+        "aware-sdk-fold",
+    ],
+)
+def test_zoned_clickhouse_values_materialize_as_their_original_instants(
+    declared: str,
+    value: str | dt.datetime,
+    expected: dt.datetime,
+) -> None:
+    result = DuckDBMergeEngine().merge(
+        [AdapterResult(columns=["at"], rows=[(value,)], column_types=[declared])],
+        _clock_plan().merge_spec,
+    )
+    rows = list(result.rows)
+    assert len(rows) == 1
+    timestamp = rows[0][0]
+    assert isinstance(timestamp, dt.datetime) and timestamp.tzinfo is not None
+    assert timestamp.astimezone(dt.UTC) == expected
+
+
+@pytest.mark.parametrize(
+    ("declared", "value", "reason"),
+    [
+        (
+            "DateTime('America/New_York')",
+            "2026-11-01 01:30:00",
+            "physical_schema_incompatible",
+        ),
+        (
+            "DateTime('America/New_York')",
+            "2026-03-08 02:30:00",
+            "physical_schema_incompatible",
+        ),
+        (
+            "DateTime64(9, 'UTC')",
+            "2026-01-01 00:00:00.000000001",
+            "physical_schema_unsupported",
+        ),
+        (
+            "DateTime64(3, 'UTC')",
+            "2026-01-01 00:00:00.1234567",
+            "physical_schema_incompatible",
+        ),
+    ],
+    ids=[
+        "ambiguous-wall-time",
+        "nonexistent-wall-time",
+        "nanosecond-precision",
+        "mismatched-value-precision",
+    ],
+)
+def test_zoned_temporal_values_without_a_lossless_instant_refuse(
+    declared: str,
+    value: str,
+    reason: str,
+) -> None:
+    with pytest.raises(ContractError) as error:
+        DuckDBMergeEngine().merge(
+            [AdapterResult(columns=["at"], rows=[(value,)], column_types=[declared])],
+            _clock_plan().merge_spec,
+        )
+    assert error.value.reason == reason
 
 
 def _plan() -> Any:
@@ -80,6 +201,80 @@ class _Merge:
     def merge(self, fragment_results: list[AdapterResult], spec: Any) -> AdapterResult:
         self.calls += 1
         return AdapterResult(columns=self.columns, rows=[])
+
+
+def test_zoned_merge_keys_detect_equal_instants_across_http_and_sdk_codecs() -> None:
+    plan = _clock_plan()
+    adapter = _Rows(
+        ["at"],
+        [
+            ("2026-01-01 00:00:00",),
+            (dt.datetime(2026, 1, 1, 10, tzinfo=dt.timezone(dt.timedelta(hours=2))),),
+        ],
+    )
+    adapter.column_types = ["DateTime('America/Los_Angeles')"]
+    plan = replace(
+        plan,
+        merge_spec=replace(
+            plan.merge_spec,
+            merge_key_requirements=(MergeKeyRequirement(0, ("at",)),),
+        ),
+    )
+    with pytest.raises(ContractError) as error:
+        Engine(adapters={Dialect.DUCKDB: adapter}).run(plan)
+    assert error.value.reason == "merge_key_uniqueness_violation"
+
+
+def test_distinct_dst_fold_instants_survive_key_validation_and_cached_execution() -> None:
+    zone = ZoneInfo("America/New_York")
+    values = [
+        dt.datetime(2026, 11, 1, 1, 30, fold=0, tzinfo=zone),
+        dt.datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=zone),
+    ]
+    plan = _clock_plan()
+    plan = replace(
+        plan,
+        merge_spec=replace(
+            plan.merge_spec,
+            merge_key_requirements=(MergeKeyRequirement(0, ("at",)),),
+        ),
+    )
+    adapter = _Rows(["at"], [(value,) for value in values])
+    adapter.column_types = ["DateTime('America/New_York')"]
+    engine = Engine(
+        adapters={Dialect.DUCKDB: adapter},
+        merge_engine=DuckDBMergeEngine(),
+        cache_size=2,
+    )
+    expected = [
+        dt.datetime(2026, 11, 1, 5, 30, tzinfo=dt.UTC),
+        dt.datetime(2026, 11, 1, 6, 30, tzinfo=dt.UTC),
+    ]
+    for _ in range(2):
+        result = engine.run(plan)
+        assert sorted(row[0].astimezone(dt.UTC) for row in result.rows) == expected
+        assert result.validation_evidence[0].status == "validated"
+    streamed = list(engine.iter_rows(plan))
+    assert sorted(row["at"].astimezone(dt.UTC) for row in streamed) == expected
+    assert adapter.calls == 1
+
+
+@pytest.mark.parametrize("fold", [0, 1])
+def test_same_dst_fold_instant_in_another_zone_refuses_duplicate_merge_key(fold: int) -> None:
+    value = dt.datetime(2026, 11, 1, 1, 30, fold=fold, tzinfo=ZoneInfo("America/New_York"))
+    adapter = _Rows(["at"], [(value,), (value.astimezone(dt.UTC),)])
+    adapter.column_types = ["DateTime('America/New_York')"]
+    plan = _clock_plan()
+    plan = replace(
+        plan,
+        merge_spec=replace(
+            plan.merge_spec,
+            merge_key_requirements=(MergeKeyRequirement(0, ("at",)),),
+        ),
+    )
+    with pytest.raises(ContractError) as error:
+        Engine(adapters={Dialect.DUCKDB: adapter}, merge_engine=DuckDBMergeEngine()).run(plan)
+    assert error.value.reason == "merge_key_uniqueness_violation"
 
 
 def test_known_composite_merge_key_violation_rejects_before_custom_join() -> None:

@@ -281,3 +281,57 @@ HAVING/ORDER output coordinates and semantic lineage. Interleaved symmetric
 measure selections retain request order through recipes, metadata and clauses;
 mapping is by qualified identity, not a zip against fact-order outputs.
 API comparison against the current default branch reported no breaking changes.
+
+### Predicate equivalence and planning repair proof
+
+Independent native reproductions confirmed all four defects: automatic
+semi-join selection lost unmatched/NULL-key facts under small/unknown hints;
+protected ClickHouse string, fractional-decimal and custom numeric predicates
+used incompatible truth; PostgreSQL backslash patterns removed qualifying rows
+before the merge; and widths 4/8/10 produced 16/256/1024 synthetic clauses.
+A bounded width-16 subprocess exceeded its deadline before repair.
+
+Automatic planning now shares source/merge equivalence and NULL-rejection
+premises and requires nonmultiplying lookups. Incompatible protected predicates
+refuse before execution without exposing raw values. Backslash patterns remain
+merge-only. Original NULL tests lower to compact merge truth operations;
+ordinary comparison UNKNOWN remains UNKNOWN under Boolean composition.
+
+The coordinated artifact version is now 5, including independent executor
+guards and legacy-v3/v4 rejection across execution, streaming, cohort and
+semi-join paths. Query filter vocabulary and package release versions are
+unchanged. Final targeted checks passed 420 compiler/caller tests, 702 native
+cases with 564 explicitly inapplicable backend cells skipped, Ruff/mypy/Pyright
+for 15 files and API comparison against main. The bounded 16-leaf subprocess
+checks and native full-row, multiplicity, privacy, Boolean and matching oracles
+all passed. Native payload-growth assertions cover the generated residual;
+the separate wide-request test retains a full-artifact size/deadline guard.
+
+A native timezone-aware result regression exposed DuckDB's missing `pytz`
+runtime requirement during `fetchall`. Declare it and `tzdata` in `semql-engine`
+through the package manager rather than stripping timezone information or
+depending on incidental development or system timezone packages. `tzdata`
+supplies the standard-library decoder's database on Windows/minimal systems.
+These are narrow runtime dependencies, not new backend providers or frameworks.
+
+Follow-up native oracles exposed fallback defects beyond the original four:
+collapsing duplicate lookup occurrences changed `(SUM, COUNT, AVG)` from
+`(100, 4, 25)` to `(90, 3, 30)`, and ordinary COUNT returned NULL instead of zero
+over empty qualifying input. Preserve source row bags, represent ordinary
+partial-count recomposition explicitly, and retain distinct dimension-only
+result projections separately. Existing absent symmetric fact counts remain
+NULL; do not introduce an implicit zero-fill policy.
+
+The public ungrouped row cap is validated before federation decomposition.
+Native and federated ungrouped TimeWindows retain filtering without phantom
+bucket columns; internal bag-preserving fragments of grouped queries retain
+their owning backend's bucket and clock. UTC-aware native fixtures exercise
+this distinction.
+
+Zoned ClickHouse timestamp materialization preserves instants, and merge-key
+validation compares UTC instants rather than Python's fold-sensitive local-time
+equality. Materialized execution and lazy async streaming share prepared
+decoding, including ambiguity/precision refusal and cleanup/cancellation.
+Both final test commands ran with `PYTHONTZPATH=''`, exercising the declared
+timezone-data package instead of a system database. Large follow-up source
+review cleared all predicate-slice findings after these repairs.

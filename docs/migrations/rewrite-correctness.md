@@ -6,10 +6,12 @@ entity-deduplicated average. Query input schemas and release versions are unchan
 
 ## Federation artifact upgrade
 
-Federation artifacts now use version **4**. Upgrade `semql` and `semql-engine`
-together and recompile stored version-3 plans; changing a serialized version
-number is not a migration. Third-party executors must understand the new final
-mask-constant operation before accepting these plans.
+Federation artifacts now use version **5**. Upgrade `semql` and `semql-engine`
+together and recompile stored version-3 or version-4 plans; changing a serialized
+version number is not a migration. Third-party executors must understand final
+mask constants, compact NULL-aware truth operations, partial-count
+recomposition and distinct result projections before accepting these plans.
+These operations do not extend the query's public filter vocabulary.
 
 Masked measures retain their output mask and masking metadata after federation,
 including raw-row execution, empty inputs, and custom mask constants. A mask is
@@ -23,7 +25,39 @@ standalone operand alongside the ratio must still return the operand's mask,
 not an internal calculation value. This is output masking, not a new transitive
 masking policy.
 
+Zoned ClickHouse timestamps retain their instants through materialized and
+streaming execution. Adapters must supply offset-aware values for ambiguous
+local clocks; ambiguous/nonexistent naive clocks and unsupported precision
+refuse instead of being guessed or truncated. Runtime timezone dependencies
+are included by `semql-engine`, without requiring a system timezone database.
+
+Public ungrouped limits apply before federation decomposition. Ungrouped
+TimeWindows filter rows without adding a bucket column, matching native SQL
+and semantic analysis; internal fragments of grouped queries still preserve
+their requested time buckets.
+
 ## Predicate and authorization contracts
+
+Automatic semi-join planning now requires the same predicate-equivalence and
+NULL-extension premises as ordinary federation, plus a nonmultiplying lookup.
+Source-size hints cannot select a different qualifying population.
+
+Fallback fragments retain matching-row occurrences, even when a lookup has
+duplicate labels. Ordinary partial COUNT recomposition returns zero over empty
+qualifying input; SUM remains NULL. This does not zero-fill absent symmetric
+fact states, whose existing NULL behavior is retained. Dimension-only queries
+keep their requested distinct result grain separately from internal row bags.
+
+PostgreSQL `contains` patterns with backslashes stay merge-only. A protected
+residual predicate whose owning-backend truth is not equivalent now refuses
+with `residual_predicate_not_equivalent` before execution; it does not export
+the protected raw value. Use equivalent supported predicates or a catalog
+definition with compatible semantics. Backend-local required filters still
+must execute safely on their owning source.
+
+Masked NULL-test residuals use compact internal truth operations, preserving
+missing foreign rows, real NULLs and Boolean negation without synthetic
+exponential CNF expansion.
 
 CNF normalization preserves supported Boolean predicates under SQL's three-valued
 logic. Normalization alone does **not** authorize predicate movement: a

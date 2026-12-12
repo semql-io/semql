@@ -150,8 +150,9 @@ def test_stale_cohort_plan_is_rejected_before_io(db: duckdb.DuckDBPyConnection) 
 
 
 @pytest.mark.parametrize("stage", ["source", "measurement"])
+@pytest.mark.parametrize("legacy_version", [3, 4])
 def test_stale_federated_cohort_stage_refuses_before_selection_io(
-    db: duckdb.DuckDBPyConnection, stage: str
+    db: duckdb.DuckDBPyConnection, stage: str, legacy_version: int
 ) -> None:
     calls: list[str] = []
 
@@ -162,12 +163,17 @@ def test_stale_federated_cohort_stage_refuses_before_selection_io(
 
     plan = _plan()
     if stage == "source":
-        plan = replace(plan, source=replace(plan.source, plan=replace(plan.source.plan, version=3)))
+        plan = replace(
+            plan,
+            source=replace(plan.source, plan=replace(plan.source.plan, version=legacy_version)),
+        )
     else:
         measurement = plan.measurements[0]
         plan = replace(
             plan,
-            measurements=(replace(measurement, plan=replace(measurement.plan, version=3)),),
+            measurements=(
+                replace(measurement, plan=replace(measurement.plan, version=legacy_version)),
+            ),
         )
     with pytest.raises(ExecutionContractError) as error:
         run_cohort(plan, Engine(adapters={Dialect.DUCKDB: CountingAdapter(db)}))

@@ -9,6 +9,10 @@ filtering precedes final aggregation. Named segments remain source-local.
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+import textwrap
 from collections.abc import Mapping
 from typing import cast
 
@@ -79,6 +83,80 @@ def _customers(dialect: Dialect = Dialect.BIGQUERY) -> Cube:
 
 def _catalog() -> dict[str, Cube]:
     return {c.name: c for c in (_orders(), _customers())}
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("cross_backend", [False, True])
+@pytest.mark.parametrize("limit", [None, 1001])
+def test_public_row_listing_cap_precedes_all_federation_compile_paths(
+    mode: str,
+    cross_backend: bool,
+    limit: int | None,
+) -> None:
+    query = SemanticQuery(
+        dimensions=["orders.id", "customers.region"] if cross_backend else ["orders.id"],
+        ungrouped=True,
+        limit=limit,
+    )
+    with pytest.raises(CompileError, match="Ungrouped query requires limit <= 1000"):
+        compile_federated_query(query, _catalog(), mode=cast(FederationMode, mode))
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_wide_masked_not_null_or_has_a_bounded_linear_residual(mode: str) -> None:
+    # A 16-leaf public request previously became 65,536 synthetic clauses.
+    # Keep a subprocess deadline so a regression cannot exhaust the test run.
+    script = textwrap.dedent(
+        """
+        import json
+        import sys
+        from semql import (
+            AuthContext, BoolExpr, Cube, Dialect, Dimension, Filter, Join,
+            Measure, SemanticQuery, compile_federated_query,
+        )
+        lookup = Cube(
+            name="lookup", table="lookup", alias="l", dialect=Dialect.POSTGRES,
+            dimensions=[
+                Dimension(name="id", sql="{l}.id", type="number"),
+                *[Dimension(name=f"x{i}", sql="{l}.value", type="string",
+                            required_roles=["reader"], mask_roles=["reader"])
+                  for i in range(16)],
+            ],
+        )
+        fact = Cube(
+            name="fact", table="fact", alias="f", dialect=Dialect.DUCKDB,
+            dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+            measures=[Measure(name="n", sql="*", agg="count")],
+            joins=[Join(to="lookup", on="{f}.id = {l}.id", relationship="many_to_one")],
+        )
+        query = SemanticQuery(
+            dimensions=["fact.id"], measures=["fact.n"],
+            where=BoolExpr(op="or", children=[
+                Filter(dimension=f"lookup.x{i}", op="not_null") for i in range(16)
+            ]),
+        )
+        plan = compile_federated_query(
+            query, {"fact": fact, "lookup": lookup},
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]), mode=sys.argv[1],
+        )
+        print(json.dumps({
+            "clauses": len(plan.merge_spec.cross_partition_clauses),
+            "literals": sum(map(len, plan.merge_spec.cross_partition_clauses)),
+            "bytes": len(json.dumps(plan.model_dump())),
+        }))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, mode],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    evidence = json.loads(result.stdout)
+    assert evidence["clauses"] == 1
+    assert evidence["literals"] == 16
+    assert evidence["bytes"] < 150_000
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])

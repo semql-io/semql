@@ -11,11 +11,12 @@ measures + dimensions). A ``bridge_merge`` decision leaves the filter in place
 for :func:`~semql.federate.compile_federated_query`.
 
 Why: a flat cross-source filter already federates via *bridge-merge* — ship
-every fact row into the merge layer and join against the matching dimension
-rows. A semi-join instead resolves the foreign filter to a value list and pushes
-``key IN (...)`` into the fact fragment, so the fact scan is selective. Both
-return identical rows (see ``semql-engine/tests/test_autoplan_equivalence.py``);
-the choice is about cost.
+every fact row into the merge layer and LEFT-join dimension rows, then evaluate
+the foreign residual. A semi-join instead resolves the foreign filter to a
+value list and pushes ``key IN (...)`` into the fact fragment. This is
+equivalent only when the foreign conjunction rejects NULL extension, its
+source and merge predicates agree, and the lookup side is declared unique.
+These semantic premises precede every cost/size hint.
 
 Strategy rule (P2 — operator + ``size_hint`` heuristic):
 - non-distributive measure (not sum/count/avg) -> ``semi_join`` (bridge-merge
@@ -45,14 +46,18 @@ The rewritten query carries ``semi_joins`` and must be compiled with
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
 from semql.federate import (
     _Bridge,  # pyright: ignore[reportPrivateUsage]
     _find_bridges,  # pyright: ignore[reportPrivateUsage]
+    _safe_foreign_conjunction,  # pyright: ignore[reportPrivateUsage]
 )
-from semql.model import Cube, GranularityLiteral, Lookup
+from semql.model import Cube, Dialect, GranularityLiteral, Lookup
 from semql.spec import Filter, FilterOp, SemanticQuery, SemiJoin
+
+if TYPE_CHECKING:
+    from semql.backend import DialectStrategy
 
 Strategy = Literal["semi_join", "bridge_merge", "attach"]
 """Cross-source pushdown strategy. P1/P2 emit ``semi_join`` / ``bridge_merge``;
@@ -65,8 +70,8 @@ SEMI_JOIN_MAX = 10_000
 
 # Aggregations federation can re-aggregate at the merge (distributive across
 # sources). Anything else (count_distinct, min, max, median, ratio, …) is
-# refused by bridge-merge — see federate.py — so it must use semi-join, which
-# keeps the aggregation on the primary backend.
+# refused by distributive bridge-merge — see federate.py. When semantically
+# eligible, semi-join keeps the aggregation on the primary backend.
 _DISTRIBUTIVE_AGGS = frozenset({"sum", "count", "avg"})
 
 # Operators that bound the resolved key set to "few" — a selective filter the
@@ -124,8 +129,8 @@ def _orient(bridge: _Bridge, foreign: str) -> tuple[str, str]:
 
 def _all_measures_distributive(q: SemanticQuery, catalog: dict[str, Cube]) -> bool:
     """True iff every measure aggregates distributively (sum/count/avg) — the
-    precondition for bridge-merge. An unresolvable measure counts as
-    non-distributive (conservative: forces the safe semi-join path)."""
+    precondition for distributive bridge-merge. An unresolvable measure counts
+    as non-distributive; semantic eligibility is checked before this heuristic."""
     for ref in q.measures:
         cube = catalog.get(_cube_of(ref))
         if cube is None:
@@ -259,8 +264,12 @@ def autoplan(
     semi_join_max: int = SEMI_JOIN_MAX,
     lookups: dict[str, Lookup] | None = None,
     collapse_unrequested_grain: bool = False,
+    dialects: dict[Dialect, DialectStrategy] | None = None,
 ) -> AutoPlan:
     """Plan cross-source filter pushdown for ``q``. See module docstring.
+
+    ``dialects`` must match the strategies supplied to compilation, including
+    custom parameter codecs; an unproven predicate stays in the LEFT lookup.
 
     ``collapse_unrequested_grain=True`` first applies
     :func:`collapse_unrequested_grain` to ``q`` (silently — the returned
@@ -323,18 +332,31 @@ def autoplan(
             # P1 doesn't plan indirect paths — leave it for federation.
             continue
         ffilters = filters_by_cube[fcube]
-        strategy, reason = _decide_strategy(
-            fcube,
-            ffilters,
-            distributive=distributive,
-            size_hint=catalog[fcube].size_hint,
-            semi_join_max=semi_join_max,
-            lookups=lookups,
+        clauses = [[(False, filt)] for filt in ffilters]
+        safe = _safe_foreign_conjunction(clauses, catalog, dialects)
+        lookup_unique = (
+            bridge.relationship == "one_to_one"
+            or (bridge.left_cube.name != fcube and bridge.relationship == "many_to_one")
+            or (bridge.left_cube.name == fcube and bridge.relationship == "one_to_many")
         )
+        if not lookup_unique or len(safe) != len(clauses):
+            strategy: Strategy = "bridge_merge"
+            reason = (
+                f"{fcube!r} requires LEFT-lookup residual evaluation: semi-join conversion "
+                "needs a unique lookup, NULL rejection, and equivalent source/merge predicates."
+            )
+        else:
+            strategy, reason = _decide_strategy(
+                fcube,
+                ffilters,
+                distributive=distributive,
+                size_hint=catalog[fcube].size_hint,
+                semi_join_max=semi_join_max,
+                lookups=lookups,
+            )
         decisions.append(CrossSourceDecision(foreign_cube=fcube, strategy=strategy, reason=reason))
         if strategy != "semi_join":
-            # bridge_merge: leave the foreign filter in place; federation's
-            # bridge-merge (now INNER for filter-only, Gap C) handles it.
+            # Preserve LEFT lookup plus the complete post-join residual.
             continue
         outer_key, inner_key = _orient(bridge, fcube)
         injected.append(

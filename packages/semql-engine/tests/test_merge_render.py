@@ -162,7 +162,8 @@ _EXPECTED: dict[str, tuple[str, dict[str, object]]] = {
         {},
     ),
     "distributive_count": (
-        f'SELECT "f1"."region" AS "region", SUM("f0"."count") AS "count"{_J} GROUP BY 1',
+        f'SELECT "f1"."region" AS "region", COALESCE(SUM("f0"."count"), 0) AS "count"{_J} '
+        "GROUP BY 1",
         {},
     ),
     "distributive_avg": (
@@ -177,7 +178,7 @@ _EXPECTED: dict[str, tuple[str, dict[str, object]]] = {
     ),
     "distributive_multi_measure": (
         'SELECT "f1"."region" AS "region", SUM("f0"."revenue") AS "revenue", '
-        'SUM("f0"."count") AS "count"' + _J + " GROUP BY 1",
+        'COALESCE(SUM("f0"."count"), 0) AS "count"' + _J + " GROUP BY 1",
         {},
     ),
     "distributive_order_limit": (

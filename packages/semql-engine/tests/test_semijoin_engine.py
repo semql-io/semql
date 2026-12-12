@@ -136,16 +136,22 @@ def _semi_join_query(op: str = "in") -> SemanticQuery:
 
 
 @pytest.mark.parametrize("stale", ["wrapper", "inner", "later_inner"])
-def test_stale_semi_join_artifacts_refuse_before_any_inner_io(stale: str) -> None:
+@pytest.mark.parametrize("legacy_version", [3, 4])
+def test_stale_semi_join_artifacts_refuse_before_any_inner_io(
+    stale: str, legacy_version: int
+) -> None:
     plan = compile_semi_join_query(_semi_join_query(), _catalog())
     if stale == "wrapper":
         plan = replace(plan, version=99)
     elif stale == "inner":
-        plan = replace(plan, inner_plans=(replace(plan.inner_plans[0], version=3),))
+        plan = replace(plan, inner_plans=(replace(plan.inner_plans[0], version=legacy_version),))
     else:
         plan = replace(
             plan,
-            inner_plans=(plan.inner_plans[0], replace(plan.inner_plans[0], version=3)),
+            inner_plans=(
+                plan.inner_plans[0],
+                replace(plan.inner_plans[0], version=legacy_version),
+            ),
             bindings=(plan.bindings[0], plan.bindings[0]),
         )
     # No adapters: a premature first-stage execution would fail differently,

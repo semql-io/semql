@@ -13,6 +13,7 @@ metadata cube bridged on ``activity.employee_id = employees.id``.
 
 from __future__ import annotations
 
+import pytest
 from semql import (
     Cube,
     Dialect,
@@ -333,3 +334,44 @@ def test_mixed_foreign_cubes_route_independently() -> None:
     assert len(result.query.semi_joins) == 1
     assert result.query.semi_joins[0].select == "employees.id"
     assert result.query.filters == [Filter(dimension="projects.tier", op="contains", values=["go"])]
+
+
+@pytest.mark.parametrize("size_hint", [None, 1, SEMI_JOIN_MAX + 1])
+@pytest.mark.parametrize("measure", ["active_secs", "distinct_emps"])
+def test_null_accepting_lookup_is_not_rewritten_even_for_non_distributive_measures(
+    size_hint: int | None, measure: str
+) -> None:
+    catalog = _catalog()
+    catalog["employees"] = catalog["employees"].model_copy(update={"size_hint": size_hint})
+    query = SemanticQuery(
+        measures=[f"activity.{measure}"],
+        filters=[Filter(dimension="employees.dept", op="is_null")],
+    )
+    result = autoplan(query, catalog)
+    assert result.query is query
+    assert result.decisions[0].strategy == "bridge_merge"
+    assert "NULL rejection" in result.decisions[0].reason
+
+
+@pytest.mark.parametrize("relationship", ["one_to_one", "many_to_one", "one_to_many"])
+def test_auto_semijoin_requires_a_unique_lookup_not_a_multiplying_bridge(
+    relationship: str,
+) -> None:
+    catalog = _catalog()
+    activity = catalog["activity"]
+    catalog["activity"] = activity.model_copy(
+        update={
+            "joins": [
+                activity.joins[0].model_copy(update={"relationship": relationship}),
+            ]
+        }
+    )
+    query = SemanticQuery(
+        measures=["activity.active_secs"],
+        filters=[Filter(dimension="employees.dept", op="eq", values=["Sales"])],
+    )
+    result = autoplan(query, catalog)
+    assert bool(result.query.semi_joins) == (relationship != "one_to_many")
+    if relationship == "one_to_many":
+        assert result.query is query
+        assert result.decisions[0].strategy == "bridge_merge"

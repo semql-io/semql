@@ -85,6 +85,8 @@ def _simple_agg(agg: str, src: FragmentColumn) -> exp.Expression:
     ref = _frag_col(src)
     if agg == "sum":
         return exp.Sum(this=ref)
+    if agg == "count_recomposed":
+        return exp.Coalesce(this=exp.Sum(this=ref), expressions=[exp.Literal.number(0)])
     if agg == "count":
         return exp.Count(this=ref)
     if agg == "count_distinct":
@@ -181,6 +183,10 @@ def _filter_predicate(
         return exp.Not(this=exp.Is(this=col, expression=exp.Null()))
     if op == "contains":
         return exp.ILike(this=col, expression=binder.placeholder("%" + str(vals[0]) + "%"))
+    if op == "is_true":
+        return exp.Is(this=col, expression=exp.true())
+    if op == "is_not_false":
+        return exp.Not(this=exp.Is(this=col, expression=exp.false()))
     raise ValueError(f"merge filter op {op!r} unsupported.")
 
 
@@ -231,6 +237,8 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     select = exp.select(*select_list).from_(
         exp.alias_(exp.to_table(f"frag_{primary}"), f"f{primary}")
     )
+    if spec.distinct:
+        select = select.distinct()
     join_type_for = {"left": "LEFT", "inner": "INNER", "full_outer": "FULL OUTER"}
     for b in spec.bridges:
         new_idx = b.right.fragment_index

@@ -1491,10 +1491,11 @@ class _CompileEnv:
         # reconstructs it from the plan to guarantee that.
         self._prebuilt_plan = plan
         self.catalog_context = catalog_context
-        # Federation may project predicate truth, never a masked raw value.
+        # Federation's private scalar projections retain predicate truth and
+        # owning-backend time buckets, never protected raw field values.
         # These are compiler-owned synthetic dimensions, not user SQL inputs.
         self.predicate_projections: dict[
-            str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]
+            str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
         ] = {}
         # Physical scans use the declared source vocabulary, not synthetic
         # fields introduced by federation above the source/UNION boundary.
@@ -1768,10 +1769,7 @@ class _CompileEnv:
         # ``q.time_dimension`` — same value, single source of truth.
         plan_time_window = self.plan.time_window
         self.has_time_breakdown: bool = (
-            self.time_cube is not None
-            and self.time_dim is not None
-            and plan_time_window is not None
-            and plan_time_window.granularity is not None
+            self.plan.aggregate is not None and self.plan.aggregate.time is not None
         )
         self.time_col_name: str | None = None
         if self.has_time_breakdown:
@@ -2287,6 +2285,15 @@ class _CompileEnv:
         projection = self.predicate_projections.get(f"{cube.name}.{field.name}")
         if projection is not None:
             predicate, source = projection
+            if isinstance(predicate, TimeWindow):
+                assert isinstance(source, TimeDimension)
+                assert predicate.granularity is not None
+                return self.strategy.trunc(
+                    predicate.granularity,
+                    self.parse(source.sql),
+                    cube.timezone if source.type != "date" else None,
+                    week_start=cube.week_start,
+                )
             return self.filter_term(predicate, source)
         return self.parse(field.sql)
 
@@ -3997,7 +4004,9 @@ def compile_plan(
 def compile_federated_fragment(
     q: SemanticQuery,
     catalog: dict[str, Cube],
-    predicate_projections: dict[str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]],
+    predicate_projections: dict[
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+    ],
     *,
     context: dict[str, str] | None,
     group_by_alias: bool,
@@ -4011,11 +4020,12 @@ def compile_federated_fragment(
     source_time_window: TimeWindow | None,
     _allow_unbounded_ungrouped: bool = False,
 ) -> CompiledQuery:
-    """Compile private residual-truth columns with ordinary typed value binds.
+    """Compile private scalar projections with ordinary typed value binds.
 
-    Projection and GROUP BY share the same predicate AST recipe. No raw
-    masked value crosses the backend boundary, and no value is interpolated
-    into catalog SQL. Authorization still runs on the owning source.
+    Predicate truth and owning-backend time buckets share the ordinary scalar
+    lowering in projection and GROUP BY. No raw masked value crosses the
+    backend boundary, and no value is interpolated into catalog SQL.
+    Authorization still runs on the owning source.
 
     The source catalog predates synthetic truth/time/raw-row dimensions.
     Keep those computations above each physical-source union; the declared

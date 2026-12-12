@@ -83,6 +83,8 @@ from semql.cnf import to_cnf as core_to_cnf
 from semql.compile import (
     ColumnMeta,
     CompiledQuery,
+    _humanize,  # pyright: ignore[reportPrivateUsage]
+    _validate_query_invariants,  # pyright: ignore[reportPrivateUsage]
     compile_federated_fragment,
     compile_query,
     field_is_masked,
@@ -90,7 +92,7 @@ from semql.compile import (
     uses_builtin_clickhouse_placeholder,
     visible_query_catalog,
 )
-from semql.errors import FederationError
+from semql.errors import CompileError, FederationError
 from semql.logical import (
     FactAgg,
     SymmetricAgg,
@@ -167,7 +169,8 @@ class DimensionOutput:
 # turn into a merge-side expression from the ``*_source`` columns alone.
 MergeAgg = Literal[
     "sum",  # SUM(source)
-    "count",  # COUNT(source) -- raw_rows; distributive folds count into sum
+    "count",  # COUNT(source) -- raw_rows
+    "count_recomposed",  # COALESCE(SUM(partial_count), 0)
     "min",  # MIN(source)
     "max",  # MAX(source)
     "avg",  # AVG(source) -- raw_rows
@@ -223,8 +226,10 @@ def _as_merge_agg(agg: str) -> MergeAgg:
 
 
 # A cross-partition residual clause resolved to fragment coordinates.
-# Each literal is ``(negated, fragment_index, column_name, op, values)``;
-# a clause is an OR of literals; the spec holds an AND of clauses. Plain
+# Each literal is ``(negated, fragment_index, column_name, op, values)``.
+# ``op`` is a query filter operation or the internal ``is_true`` /
+# ``is_not_false`` total Boolean tests for protected NULL-test projections.
+# A clause is an OR of literals; the spec holds an AND of clauses. Plain
 # hashable tuples so :class:`MergeSpec` stays frozen, and self-contained
 # so a renderer emits the post-join WHERE with no catalog lookup.
 _ResolvedCrossLiteral = tuple[bool, int, str, str, tuple[object, ...]]
@@ -246,6 +251,9 @@ class MergeSpec:
     merge_key_requirements: tuple[MergeKeyRequirement, ...] = ()
     observed_fact_sources: tuple[FragmentColumn, ...] = ()
     analysis: SemanticAnalysis = field(default_factory=SemanticAnalysis.unavailable)
+    # Internal fragments preserve occurrences. A dimension-only request still
+    # projects a distinct result unless the caller explicitly requested raw rows.
+    distinct: bool = False
 
 
 @dataclass(frozen=True)
@@ -267,9 +275,12 @@ class MergeKeyRequirement:
 # v3 adds exact materialized merge-key requirements, observed-fact
 # membership sources, and shared semantic analysis on federation artifacts.
 # v4 adds the explicit ``masked`` merge operation and MeasureOutput.mask_value.
-# A version-aware consumer declares its supported version independently; older
-# renderers that import the producer's version still refuse the unknown operation.
-FEDERATED_PLAN_VERSION = 4
+# v5 adds ``is_true`` / ``is_not_false`` residual operations for protected
+# NULL-test truth, including its missing-lookup default without Boolean expansion;
+# ``count_recomposed`` restores COUNT's zero identity; ``MergeSpec.distinct``
+# separates requested dimension-only grain from internal fragment row bags.
+# Consumers declare their supported version independently.
+FEDERATED_PLAN_VERSION = 5
 
 
 @dataclass(frozen=True)
@@ -597,9 +608,11 @@ class _PartitionPlan:
     # so the merge step can wire them up.
     bridge_columns: dict[str, str]
     predicate_projections: dict[
-        str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
     ] = field(
-        default_factory=dict[str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]]
+        default_factory=dict[
+            str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+        ]
     )
 
 
@@ -649,6 +662,7 @@ def _build_partition_sub_query(
     partition_names = {c.name for c in partition_cubes}
     dialect = partition_cubes[0].dialect
     is_primary = dialect is primary_partition
+    preserve_rows = not is_primary or q.ungrouped
 
     sub_measures: list[str] = []
     measure_columns: dict[str, str] = {}
@@ -704,10 +718,14 @@ def _build_partition_sub_query(
     # time window itself stays on the fragment that owns the time dim
     # (it doesn't need to be re-applied at merge).
     sub_time_dim: TimeWindow | None = None
+    time_projections: dict[
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+    ] = {}
     if q.time_dimension is not None:
         td_cube = _resolve_field_to_cube(q.time_dimension.dimension, catalog)
         if td_cube.name in partition_names:
             sub_time_dim = q.time_dimension
+        if td_cube.name in partition_names and not q.ungrouped:
             # Add the bucketed time column to dim_columns so the merge
             # step can group by it. The compiler aliases it
             # ``<td_name>_<granularity>`` when granularity is set, else
@@ -718,6 +736,30 @@ def _build_partition_sub_query(
             else:
                 td_col = td_name
             dim_columns[q.time_dimension.dimension] = td_col
+            if preserve_rows and q.time_dimension.granularity is not None:
+                # Keep owning-backend bucketing (timezone/week-start included)
+                # while preserving every matching lookup occurrence. A normal
+                # ungrouped TimeWindow only filters and does not project a bucket.
+                _owner, td_field = resolve_field(q.time_dimension.dimension, catalog)
+                assert isinstance(td_field, TimeDimension)
+                name = _synthetic_dimension_name(td_cube, f"__bucket_{td_name}")
+                synthetic = Dimension(
+                    name=name,
+                    sql=td_field.sql,
+                    type=td_field.type,
+                    required_roles=td_field.required_roles,
+                    display_name=td_field.display_name or _humanize(td_field.name),
+                )
+                ref = f"{td_cube.name}.{name}"
+                index = next(
+                    i for i, cube in enumerate(partition_cubes) if cube.name == td_cube.name
+                )
+                partition_cubes[index] = td_cube.model_copy(
+                    update={"dimensions": [*td_cube.dimensions, synthetic]}
+                )
+                dim_columns[q.time_dimension.dimension] = name
+                time_projections[ref] = (q.time_dimension, td_field)
+                sub_time_dim = q.time_dimension.model_copy(update={"granularity": None})
 
     # Segments route to the partition owning the segment's cube. A
     # segment's SQL references a single cube's alias, so it always
@@ -738,6 +780,10 @@ def _build_partition_sub_query(
             _append_dimension(sub_dimensions, ref, catalog)
             bridge_columns[ref] = b.right_dim
 
+    # Bridge-key resolution above uses the original declaration vocabulary.
+    # Add compiler-owned bucket coordinates only after resolving those keys.
+    sub_dimensions.extend(time_projections)
+
     # If we synthesised measures (avg decomposition), splice them into
     # a model_copy of the owning cube so the compiler can resolve them.
     if synthetic_measures:
@@ -755,6 +801,10 @@ def _build_partition_sub_query(
         dimensions=sub_dimensions,
         time_dimension=sub_time_dim,
         segments=sub_segments,
+        # Dimension-only foreign fragments are physical join inputs, not
+        # distinct user projections: equal lookup values can be separate
+        # matching rows, and each must weight the primary aggregate.
+        ungrouped=preserve_rows,
         # ``where`` is routed after partition construction
         # (``_route_predicates``); HAVING stays a merge-only
         # concern (``MergeSpec.having``) — fragments never see it in
@@ -770,6 +820,7 @@ def _build_partition_sub_query(
         avg_columns=avg_columns,
         dim_columns=dim_columns,
         bridge_columns=bridge_columns,
+        predicate_projections=time_projections,
     )
 
 
@@ -804,6 +855,9 @@ class _MergePartition(Protocol):
     cubes: list[Cube]
     dim_columns: dict[str, str]
     bridge_columns: dict[str, str]
+    predicate_projections: dict[
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+    ]
 
 
 def _build_merge_joins(
@@ -1038,6 +1092,7 @@ def _build_merge_spec(
         mode=mode,
         cross_partition_clauses=resolved_cross,
         merge_key_requirements=tuple(key_requirements),
+        distinct=not q.measures and not q.ungrouped,
     )
 
 
@@ -1051,19 +1106,26 @@ def _build_distributive_spec(
     *,
     cross_partition_clauses: _Cnf | None = None,
 ) -> MergeSpec:
-    """Distributive merge spec: fragments pre-aggregate (SUM / pre-counted
-    / decomposed AVG), so each measure re-aggregates with SUM at the merge
-    (``avg_recomposed`` for averages). Delegates assembly to
+    """Distributive merge spec: the primary pre-aggregates SUM / COUNT /
+    decomposed AVG. The merge sums partial states, restoring COUNT's zero
+    identity with ``count_recomposed`` and recomposing averages separately.
+    Delegates assembly to
     :func:`_build_merge_spec`."""
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
 
     time_output: _TimeOutput | None = None
-    if q.time_dimension is not None:
+    if q.time_dimension is not None and not q.ungrouped:
         idx = cube_to_idx[_resolve_field_to_cube(q.time_dimension.dimension, catalog).name]
         td_col = partitions[idx].dim_columns[q.time_dimension.dimension]
         # Distributive buckets in the fragment; the merge passes the
         # column through (grain None).
-        time_output = (td_col, FragmentColumn(idx, td_col), None)
+        time_alias = _output_name(q, q.time_dimension.dimension)
+        if (
+            time_alias == field_of(q.time_dimension.dimension)
+            and q.time_dimension.granularity is not None
+        ):
+            time_alias += "_" + q.time_dimension.granularity
+        time_output = (time_alias, FragmentColumn(idx, td_col), None)
 
     measure_outputs: dict[str, MeasureOutput] = {}
     for position, ref in enumerate(q.measures, start=len(output_column_meta) - len(q.measures)):
@@ -1096,7 +1158,7 @@ def _build_distributive_spec(
             col = plan.measure_columns[ref]
             measure_outputs[canonical_ref] = MeasureOutput(
                 output_name=output_name,
-                merge_agg="sum",
+                merge_agg="count_recomposed" if measure.agg == "count" else "sum",
                 source=FragmentColumn(idx, col),
                 column_meta=meta,
                 mask_value=measure.mask_value,
@@ -1132,8 +1194,22 @@ def _resolve_cross_clauses(
         for neg, f in clause:
             cube_name = cube_of(f.dimension)
             idx = cube_to_idx[cube_name]
-            col = partitions[idx].dim_columns[f.dimension]
-            resolved.append((neg, idx, col, f.op, tuple(f.values)))
+            partition = partitions[idx]
+            col = partition.dim_columns[f.dimension]
+            projection = partition.predicate_projections.get(f.dimension)
+            if (
+                projection is not None
+                and isinstance(projection[0], Filter)
+                and projection[0].op in ("is_null", "not_null")
+            ):
+                # The source projects a total Boolean for a real row. A missing
+                # lookup has no truth cell: IS NULL defaults TRUE, IS NOT NULL
+                # defaults FALSE. Keep that default inside a single literal,
+                # including under NOT, rather than distributing synthetic trees.
+                op = "is_not_false" if projection[0].op == "is_null" else "is_true"
+                resolved.append((neg, idx, col, op, ()))
+            else:
+                resolved.append((neg, idx, col, f.op, tuple(f.values)))
         out.append(tuple(resolved))
     return tuple(out)
 
@@ -1168,9 +1244,11 @@ class _RawRowPartitionPlan:
     time_grain: str | None = None
     time_dim_ref: str | None = None
     predicate_projections: dict[
-        str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
     ] = field(
-        default_factory=dict[str, tuple[Filter, Dimension | Measure | TimeDimension | Segment]]
+        default_factory=dict[
+            str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+        ]
     )
 
 
@@ -1257,19 +1335,25 @@ def _query_predicate(q: SemanticQuery) -> BoolExpr | Filter | None:
     return terms[0] if len(terms) == 1 else BoolExpr(op="and", children=terms)
 
 
-def _pushdown_scalar_filter(
+def _source_merge_predicate_equivalent(
     filt: Filter,
-    catalog: dict[str, Cube],
+    owner: Cube,
+    fld: Dimension | Measure | TimeDimension | Segment,
     dialects: dict[Dialect, DialectStrategy] | None,
 ) -> bool:
-    """Require equivalent source/merge scalar lowering before NULL proof."""
-    owner, fld = resolve_field(filt.dimension, catalog)
-    if not isinstance(fld, (Dimension, TimeDimension)):
+    """Shared premise for source filtering and protected truth projection."""
+    if (
+        owner.dialect is Dialect.POSTGRES
+        and filt.op == "contains"
+        and any("\\" in str(value) for value in filt.values)
+    ):
+        # PostgreSQL LIKE/ILIKE interprets backslash as an escape character;
+        # DuckDB's merge ILIKE treats it literally. The residual cannot restore
+        # matches already removed by the source, even when negated or in an OR.
         return False
     if owner.dialect is Dialect.CLICKHOUSE:
         if (
-            isinstance(fld, Dimension)
-            and fld.type == "number"
+            (isinstance(fld, Measure) or isinstance(fld, Dimension) and fld.type == "number")
             and filt.op not in ("is_null", "not_null")
             and not uses_builtin_clickhouse_placeholder(dialect_for(owner.dialect, dialects))
         ):
@@ -1290,6 +1374,18 @@ def _pushdown_scalar_filter(
                     if number != number.to_integral_value():
                         return False
     return True
+
+
+def _pushdown_scalar_filter(
+    filt: Filter,
+    catalog: dict[str, Cube],
+    dialects: dict[Dialect, DialectStrategy] | None,
+) -> bool:
+    """Require equivalent source/merge scalar lowering before NULL proof."""
+    owner, fld = resolve_field(filt.dimension, catalog)
+    return isinstance(fld, (Dimension, TimeDimension)) and _source_merge_predicate_equivalent(
+        filt, owner, fld, dialects
+    )
 
 
 def _safe_foreign_conjunction(
@@ -1381,7 +1477,7 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
             leaves.setdefault(cube_to_idx[cube_of(filt.dimension)], {})[filt.model_dump_json()] = (
                 filt
             )
-    replacements: dict[str, BoolExpr | Filter] = {}
+    replacements: dict[str, Filter] = {}
     out: list[Partition] = []
     for idx, p in enumerate(partitions):
         cubes = list(p.cubes)
@@ -1408,6 +1504,16 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
                 )
                 continue
             if masked or not isinstance(fld, Dimension):
+                if not isinstance(fld, TimeDimension) and not _source_merge_predicate_equivalent(
+                    filt, cube, fld, dialects
+                ):
+                    raise FederationError(
+                        f"Cannot preserve protected predicate truth for {filt.dimension!r} "
+                        f"with operator {filt.op!r} on {cube.dialect.value!r}. "
+                        "Use a source backend and parameter codec equivalent to the merge, "
+                        "or an authorized unmasked field so the merge can evaluate it.",
+                        reason="residual_predicate_not_equivalent",
+                    )
                 name = f"__where_{len(names)}"
                 while name in names:
                     name += "_"
@@ -1429,19 +1535,7 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
                     replacements[key] = filt.model_copy(update={"dimension": ref})
                 else:
                     projections[ref] = (filt, fld)
-                    truth = Filter(dimension=ref, op="eq", values=[True])
-                    if filt.op == "is_null":
-                        replacements[key] = BoolExpr(
-                            op="or",
-                            children=[truth, Filter(dimension=ref, op="is_null")],
-                        )
-                    elif filt.op == "not_null":
-                        replacements[key] = BoolExpr(
-                            op="and",
-                            children=[truth, Filter(dimension=ref, op="not_null")],
-                        )
-                    else:
-                        replacements[key] = truth
+                    replacements[key] = Filter(dimension=ref, op="eq", values=[True])
             else:
                 ref = _append_dimension(dimensions, f"{cube.name}.{fld.name}", source_catalog)
                 if ref != filt.dimension:
@@ -1485,17 +1579,10 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
                 predicate_projections=projections,
             )
         )
-    if not replacements:
-        return out, cross
-    branches: list[BoolExpr | Filter] = []
-    for clause in cross:
-        literals: list[BoolExpr | Filter] = []
-        for negated, filt in clause:
-            expr = replacements.get(filt.model_dump_json(), filt)
-            literals.append(BoolExpr(op="not", children=[expr]) if negated else expr)
-        branches.append(literals[0] if len(literals) == 1 else BoolExpr(op="or", children=literals))
-    combined = branches[0] if len(branches) == 1 else BoolExpr(op="and", children=branches)
-    return out, _to_cnf(combined)
+    return out, [
+        [(negated, replacements.get(filt.model_dump_json(), filt)) for negated, filt in clause]
+        for clause in cross
+    ]
 
 
 def _finalize_partition_columns[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
@@ -1511,6 +1598,9 @@ def _finalize_partition_columns[Partition: (_PartitionPlan, _RawRowPartitionPlan
             owner, resolved = resolve_field(ref, source_catalog)
             aliases[f"{owner.name}.{resolved.name}"] = aliases[ref]
         dim_columns = {**p.dim_columns, **aliases}
+        for ref, (projection, _field) in p.predicate_projections.items():
+            if isinstance(projection, TimeWindow):
+                dim_columns[projection.dimension] = aliases[ref]
         n_time = len(fragment.columns) - n_dims - len(p.sub_query.measures)
         if p.sub_query.time_dimension is not None and n_time:
             dim_columns[p.sub_query.time_dimension.dimension] = fragment.columns[n_dims]
@@ -1667,9 +1757,10 @@ def _build_partition_sub_query_raw_rows(
             time_dimensions = synthetic_dims.setdefault(td_cube.name, [])
             raw_name = _synthetic_dimension_name(td_cube, _raw_time_col(td_name), time_dimensions)
             time_dimensions.append(Dimension(name=raw_name, sql=td_field.sql, type="time"))
-            time_col, time_grain = raw_name, q.time_dimension.granularity
-            time_dim_ref = q.time_dimension.dimension
-            sub_dimensions.append(f"{td_cube.name}.{raw_name}")
+            if not q.ungrouped:
+                time_col, time_grain = raw_name, q.time_dimension.granularity
+                time_dim_ref = q.time_dimension.dimension
+                sub_dimensions.append(f"{td_cube.name}.{raw_name}")
             start, end = q.time_dimension.range
             extra_filters.append(
                 Filter(dimension=f"{td_cube.name}.{raw_name}", op="gte", values=[start])
@@ -1766,7 +1857,7 @@ def _build_raw_rows_spec(
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
 
     time_output: _TimeOutput | None = None
-    if q.time_dimension is not None:
+    if q.time_dimension is not None and not q.ungrouped:
         idx = cube_to_idx[_resolve_field_to_cube(q.time_dimension.dimension, catalog).name]
         plan = partitions[idx]
         assert plan.time_col is not None
@@ -1902,6 +1993,8 @@ def _merge_output_columns(
         output_name = _output_name(q, r)
         columns.append(output_name)
         meta.append(_output_meta(_merge_meta_for_measure(r, catalog, viewer), output_name))
+    if not columns:
+        raise CompileError("Compiled query has no SELECT projections.")
     return columns, meta
 
 
@@ -1958,7 +2051,7 @@ def _compile_raw_rows(
 
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
-    if q.time_dimension:
+    if q.time_dimension is not None and not q.ungrouped:
         td_name = field_of(q.time_dimension.dimension)
         plan = partitions[cube_to_idx[cube_of(q.time_dimension.dimension)]]
         # Raw-rows buckets at merge, so the output column carries the grain.
@@ -2218,8 +2311,9 @@ def _compile_cross_backend_symmetric(
             meta = _output_meta(next(m for m in frag.column_meta if m.name == m_name), output_name)
             # Each fragment already aggregated to the conformed key; the merge
             # sums per group (identity when grouping by the key, a real fold
-            # when grouping by a coarser bridge dimension). ``count`` reduces
-            # to a sum-of-counts, exactly as the distributive path does.
+            # when grouping by a coarser bridge dimension). Unlike ordinary
+            # COUNT recomposition, an absent fact state must stay NULL here:
+            # the symmetric population contract does not zero-fill missing facts.
             measure_outputs[canonical_ref] = MeasureOutput(
                 output_name=output_name,
                 merge_agg="masked" if meta.masked else "sum",
@@ -2327,6 +2421,7 @@ def _merge_spec_dump(spec: MergeSpec) -> dict[str, object]:
         "limit": spec.limit,
         "offset": spec.offset,
         "mode": spec.mode,
+        "distinct": spec.distinct,
         "cross_partition_clauses": [
             [list(literal) for literal in clause] for clause in spec.cross_partition_clauses
         ],
@@ -2426,6 +2521,7 @@ def _merge_spec_validate(data: dict[str, object]) -> MergeSpec:
         limit=cast(int | None, data.get("limit")),
         offset=cast(int | None, data.get("offset")),
         mode=cast(Literal["distributive", "raw_rows"], data["mode"]),
+        distinct=bool(data.get("distinct", False)),
         cross_partition_clauses=tuple(
             tuple(
                 (
@@ -2465,7 +2561,7 @@ def _merge_spec_validate(data: dict[str, object]) -> MergeSpec:
 
 def _validate_federated_aliases(q: SemanticQuery, resolved: _ResolvedFields) -> None:
     selected = set(q.dimensions) | set(q.measures)
-    if q.time_dimension is not None:
+    if q.time_dimension is not None and not q.ungrouped:
         selected.add(q.time_dimension.dimension)
     collisions = output_column_collisions(
         [dim.name for _, dim in resolved.dim_fields],
@@ -2475,7 +2571,7 @@ def _validate_federated_aliases(q: SemanticQuery, resolved: _ResolvedFields) -> 
         output_alias(cube.name, field.name, collisions)
         for cube, field in [*resolved.dim_fields, *resolved.measure_fields]
     }
-    if q.time_dimension is not None and resolved.time_dim is not None:
+    if q.time_dimension is not None and not q.ungrouped and resolved.time_dim is not None:
         time_name = resolved.time_dim.name
         if q.time_dimension.granularity is not None:
             time_name += f"_{q.time_dimension.granularity}"
@@ -2525,6 +2621,9 @@ def compile_federated_query(
     touched = list(resolved.touched)
     if not touched:
         raise FederationError("Empty query.", reason="empty")
+    # Public limits constrain the original request, not the decomposed scans.
+    # Only compiler-owned fragments may bypass the row-listing cap.
+    _validate_query_invariants(q, allow_unbounded_ungrouped=False)
     backends_seen = {c.dialect for c in touched}
     if len(backends_seen) > 1 and q.rank is not None:
         raise FederationError(
@@ -2767,7 +2866,9 @@ def compile_federated_query(
                 else:
                     source = physical_ref(output.source)
                     refs = (source,) if source is not None else ()
-                    if output.merge_agg == "sum" and operation == "count":
+                    if output.merge_agg == "count_recomposed" or (
+                        output.merge_agg == "sum" and operation == "count"
+                    ):
                         recipe = "sum_stored_partial_counts"
                     elif output.merge_agg == "sum":
                         recipe = "sum_partial_aggregates"
@@ -2973,13 +3074,14 @@ def compile_federated_query(
             catalog_context=catalog_context,
             source_catalog=catalog,
             source_time_window=q.time_dimension,
+            _allow_unbounded_ungrouped=True,
         )
         for p in partitions
     ]
     partitions = _finalize_partition_columns(partitions, fragments)
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
     time_output: tuple[str, ColumnMeta] | None = None
-    if q.time_dimension:
+    if q.time_dimension is not None and not q.ungrouped:
         ref = q.time_dimension.dimension
         # Distributive already buckets in the fragment, so the merge
         # passes the dimension column through under its bucketed name
@@ -2987,12 +3089,14 @@ def compile_federated_query(
         # for the bare dimension, so rename it to the bucketed output
         # column — otherwise the SELECT-list alias and its meta disagree
         # and the assembler can't find the meta (granularity != None).
-        td_col = partitions[cube_to_idx[cube_of(ref)]].dim_columns[ref]
         td_meta = _merge_meta_for_dim(ref, partitions, fragments, cube_to_idx)
         td_alias = _output_name(q, ref)
-        if td_alias == field_of(ref):
-            td_alias = td_col
-        time_output = (td_alias, dc_replace(td_meta, name=td_alias))
+        if td_alias == field_of(ref) and q.time_dimension.granularity is not None:
+            td_alias += "_" + q.time_dimension.granularity
+        time_output = (
+            td_alias,
+            dc_replace(td_meta, name=td_alias, kind="time", storage_type="time"),
+        )
     output_columns, output_column_meta = _merge_output_columns(
         q, catalog, partitions, fragments, time_output=time_output, viewer=viewer
     )

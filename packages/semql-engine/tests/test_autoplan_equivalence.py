@@ -5,14 +5,10 @@ The rewrite is sound only if it returns the rows the question actually asks for.
 These tests run the auto-planned semi-join path against two in-memory backends
 and assert the *correct* answer.
 
-They also pin a finding this safety net surfaced: the existing bridge-merge
-federation path returns a **different, wrong** answer for a filter-only foreign
-cube — it emits ``LEFT JOIN`` against the bridge fragment, so non-matching fact
-rows survive (Ops employee counted under a "Sales only" filter). That is the
-documented "filter-only queries bypass federation" gap, and it is precisely what
-the semi-join rewrite routes around. ``test_bridge_merge_diverges_*`` is a
-strict xfail: when federation is fixed to INNER-JOIN filter-only bridges it will
-XPASS and force us to re-converge the two paths.
+Bridge-merge preserves a LEFT lookup and applies foreign predicates after the
+join. Automatic IN conversion is valid only for a NULL-rejecting conjunction
+with equivalent source/merge lowering and a unique lookup. Native-provider
+NULL-extension, codec and pattern cases live in test_semantic_backend_conformance.py.
 
 Backends mirror ``test_semijoin_engine.py``: ``activity`` (BigQuery stand-in)
 carries the measure; ``employees`` (Postgres stand-in) is metadata, bridged on

@@ -13,11 +13,13 @@ the extra dep.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import re
 import time
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Iterator, Mapping
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
@@ -30,6 +32,7 @@ from semql import (
     SemanticQuery,
     compile_federated_query,
 )
+from semql.federate import FederatedPlan
 from semql_engine import (
     AdapterResult,
     AsyncDuckDBAdapter,
@@ -46,6 +49,196 @@ from semql_engine import (
 
 def _run[T](coro: Awaitable[T]) -> T:
     return asyncio.run(coro)  # type: ignore[arg-type]
+
+
+def _temporal_plan() -> FederatedPlan:
+    clocks = Cube(
+        name="clocks",
+        table="clocks",
+        alias="c",
+        dialect=Dialect.POSTGRES,
+        dimensions=[Dimension(name="at", sql="{c}.at", type="time")],
+    )
+    return compile_federated_query(
+        SemanticQuery(dimensions=["clocks.at"]),
+        {"clocks": clocks},
+    )
+
+
+class _TemporalIterator(Iterator[tuple[object, ...]]):
+    def __init__(self, values: list[object]) -> None:
+        self.values = values
+        self.consumed = 0
+        self.close_calls = 0
+
+    def __next__(self) -> tuple[object, ...]:
+        if self.consumed == len(self.values):
+            raise StopIteration
+        value = self.values[self.consumed]
+        self.consumed += 1
+        return (value,)
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _TemporalAdapter:
+    def __init__(self, values: list[object], declared: str) -> None:
+        self.values = values
+        self.declared = declared
+        self.iterators: list[_TemporalIterator] = []
+
+    async def execute(self, sql: str, params: Mapping[str, Any]) -> AdapterResult:
+        rows = _TemporalIterator(self.values)
+        self.iterators.append(rows)
+        return AdapterResult(columns=["at"], rows=rows, column_types=[self.declared])
+
+
+@pytest.mark.parametrize(
+    ("declared", "values", "expected"),
+    [
+        (
+            "DateTime('America/Los_Angeles')",
+            ["2026-01-01 00:00:00", "2026-01-01 01:00:00"],
+            [dt.datetime(2026, 1, 1, 8, tzinfo=dt.UTC), dt.datetime(2026, 1, 1, 9, tzinfo=dt.UTC)],
+        ),
+        (
+            "DateTime64(3, 'UTC')",
+            ["2026-01-01 00:00:00.123", "2026-01-01 00:00:01.456"],
+            [
+                dt.datetime(2026, 1, 1, microsecond=123000, tzinfo=dt.UTC),
+                dt.datetime(2026, 1, 1, 0, 0, 1, microsecond=456000, tzinfo=dt.UTC),
+            ],
+        ),
+        (
+            "DateTime('America/New_York')",
+            [
+                dt.datetime(2026, 11, 1, 1, 30, fold=0, tzinfo=ZoneInfo("America/New_York")),
+                dt.datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=ZoneInfo("America/New_York")),
+            ],
+            [
+                dt.datetime(2026, 11, 1, 5, 30, tzinfo=dt.UTC),
+                dt.datetime(2026, 11, 1, 6, 30, tzinfo=dt.UTC),
+            ],
+        ),
+    ],
+    ids=["http-local-clock", "http-fractional", "aware-sdk-folds"],
+)
+def test_async_temporal_fast_stream_matches_materialized_instants_without_read_ahead(
+    declared: str,
+    values: list[object],
+    expected: list[dt.datetime],
+) -> None:
+    plan = _temporal_plan()
+    adapter = _TemporalAdapter(values, declared)
+    engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
+
+    async def drive() -> None:
+        materialized = await engine.run(plan)
+        assert [row[0].astimezone(dt.UTC) for row in materialized.rows] == expected
+        stream = engine.iter_run(plan, chunk_rows=1)
+        try:
+            first = await stream.__anext__()
+            assert [row[0].astimezone(dt.UTC) for row in first] == expected[:1]
+            assert adapter.iterators[-1].consumed == 1
+            rest = [row async for chunk in stream for row in chunk]
+            assert [row[0].astimezone(dt.UTC) for row in rest] == expected[1:]
+        finally:
+            await stream.aclose()
+        assert all(rows.close_calls == 1 for rows in adapter.iterators)
+        assert engine.last_iter_run_used_fast_path
+
+    _run(drive())
+
+
+@pytest.mark.parametrize("terminal", ["early-close", "decode-error"])
+def test_temporal_fast_stream_closes_rows_without_eagerly_reading_later_values(
+    terminal: str,
+) -> None:
+    plan = _temporal_plan()
+    adapter = _TemporalAdapter(
+        ["2026-11-01 00:00:00", "2026-11-01 01:30:00", "2026-11-01 03:00:00"],
+        "DateTime('America/New_York')",
+    )
+    engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
+
+    async def drive() -> None:
+        if terminal == "decode-error":
+            with pytest.raises(ExecutionContractError) as materialized_error:
+                await engine.run(plan)
+            assert materialized_error.value.reason == "physical_schema_incompatible"
+            assert adapter.iterators[-1].close_calls == 1
+        stream = engine.iter_run(plan, chunk_rows=1)
+        first = await stream.__anext__()
+        assert first[0][0].astimezone(dt.UTC) == dt.datetime(2026, 11, 1, 4, tzinfo=dt.UTC)
+        assert adapter.iterators[-1].consumed == 1
+        if terminal == "decode-error":
+            with pytest.raises(ExecutionContractError) as error:
+                await stream.__anext__()
+            assert error.value.reason == "physical_schema_incompatible"
+            assert adapter.iterators[-1].consumed == 2
+        await stream.aclose()
+        assert adapter.iterators[-1].close_calls == 1
+
+    _run(drive())
+
+
+def test_temporal_fast_stream_cancellation_preserves_row_iterator_ownership() -> None:
+    adapter = _TemporalAdapter(
+        ["2026-01-01 00:00:00", "2026-01-01 01:00:00"],
+        "DateTime('America/Los_Angeles')",
+    )
+    engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
+
+    async def drive() -> None:
+        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def consume() -> None:
+            stream = engine.iter_run(_temporal_plan(), chunk_rows=1)
+            try:
+                chunk = await stream.__anext__()
+                assert chunk[0][0].astimezone(dt.UTC) == dt.datetime(2026, 1, 1, 8, tzinfo=dt.UTC)
+                ready.set_result(None)
+                await asyncio.Future[None]()
+            except BaseException as error:
+                if not ready.done():
+                    ready.set_exception(error)
+                raise
+            finally:
+                await stream.aclose()
+
+        task = asyncio.create_task(consume())
+        try:
+            await ready
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert adapter.iterators[-1].consumed == 1
+        assert adapter.iterators[-1].close_calls == 1
+
+    _run(drive())
+
+
+def test_temporal_fast_stream_refuses_unsupported_precision_before_consuming_rows() -> None:
+    adapter = _TemporalAdapter(
+        ["2026-01-01 00:00:00.000000001"],
+        "DateTime64(9, 'UTC')",
+    )
+    engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
+
+    async def drive() -> None:
+        stream = engine.iter_run(_temporal_plan(), chunk_rows=1)
+        with pytest.raises(ExecutionContractError) as error:
+            await stream.__anext__()
+        assert error.value.reason == "physical_schema_unsupported"
+        assert adapter.iterators[-1].consumed == 0
+        assert adapter.iterators[-1].close_calls == 1
+
+    _run(drive())
 
 
 # ---------------------------------------------------------------------------

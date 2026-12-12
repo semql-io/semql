@@ -9,7 +9,8 @@ packages version in lockstep. Format loosely follows
 
 ### Changed
 
-- Bump federation artifacts to version 4 for final masked-output constants.
+- Bump federation artifacts to version 5 for final masked-output constants and
+  compact NULL-aware predicate truth.
   Upgrade compiler and executor together and recompile stored plans.
 - Document existing predicate normalization/placement and physical rewrite
   premises: CNF alone does not permit movement across authorization scopes,
@@ -46,6 +47,25 @@ packages version in lockstep. Format loosely follows
   Bound compact integral decimals before integer expansion, and preserve custom
   placeholder codecs and driver types. Unproved custom numeric pushdown remains
   merge-only; required scope refuses.
+- Keep automatic semi-join planning invariant under size hints for nullable
+  foreign filters; require equivalent predicates and nonmultiplying lookups.
+- Preserve matching-row occurrences in federation fallbacks and COUNT's zero
+  identity on empty qualifying input without changing SUM's NULL identity or
+  an absent symmetric fact's NULL count. Preserve distinct dimension-only
+  result projections separately from internal row bags.
+- Keep PostgreSQL backslash-containing patterns at the merge. Refuse protected
+  predicates whose owning-backend truth is not equivalent, rather than exporting
+  protected values or silently changing matching semantics.
+- Lower masked NULL-test predicates without exponential synthetic CNF expansion,
+  preserving absent-row and three-valued Boolean behavior.
+- Validate public ungrouped row limits before federation decomposition and
+  align ungrouped TimeWindow metadata with its filter-only SQL behavior.
+- Preserve zoned timestamp instants through merge-key validation and async
+  streaming, including distinct DST-fold instants and offset-aware duplicate
+  keys; refuse ambiguous or lossy adapter values instead of guessing.
+- Declare timezone-result and timezone-database runtime dependencies so
+  timezone-aware federation results work without incidental development or
+  operating-system timezone packages.
 - Parenthesize computed Boolean operands in the shared filter emitter, retaining
   their intended truth under comparisons, membership and NULL tests.
 - Preserve masked-field predicate truth without exporting protected raw

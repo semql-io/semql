@@ -76,19 +76,23 @@ class _AsyncCountingAdapter:
         )
 
 
-def test_engine_version_capability_does_not_follow_an_older_installed_compiler() -> None:
+@pytest.mark.parametrize("legacy_version", [3, 4])
+def test_engine_version_capability_does_not_follow_an_older_installed_compiler(
+    legacy_version: int,
+) -> None:
     script = textwrap.dedent(
         """
         import asyncio
+        import sys
         from dataclasses import replace
         import semql.federate as producer
         from semql import Cube, Dialect, Dimension, SemanticQuery
-        producer.FEDERATED_PLAN_VERSION = 3
+        producer.FEDERATED_PLAN_VERSION = int(sys.argv[1])
         from semql_engine import AsyncEngine, Engine, ExecutionContractError
         cube = Cube(name="rows", table="rows", alias="r", dialect=Dialect.DUCKDB,
                     dimensions=[Dimension(name="id", sql="{r}.id", type="number")])
         plan = replace(producer.compile_federated_query(
-            SemanticQuery(dimensions=["rows.id"]), {"rows": cube}), version=3)
+            SemanticQuery(dimensions=["rows.id"]), {"rows": cube}), version=int(sys.argv[1]))
         def sync(name, action):
             try:
                 action()
@@ -116,7 +120,10 @@ def test_engine_version_capability_does_not_follow_an_older_installed_compiler()
         """
     )
     result = subprocess.run(
-        [sys.executable, "-c", script], check=True, capture_output=True, text=True
+        [sys.executable, "-c", script, str(legacy_version)],
+        check=True,
+        capture_output=True,
+        text=True,
     )
     assert result.stdout.splitlines() == [
         f"{path}:artifact_version_unsupported"

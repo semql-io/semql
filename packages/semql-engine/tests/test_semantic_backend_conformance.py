@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import collections.abc
 import dataclasses
+import datetime as dt
 import json
 import os
 import urllib.parse
@@ -3940,6 +3941,7 @@ def test_clickhouse_incompatible_contains_remains_merge_only_or_declines_require
     value: str,
     expected_ids: list[int],
 ) -> None:
+    from semql.autoplan import autoplan
     from semql.federate import FederationMode
 
     if backend.dialect != Dialect.CLICKHOUSE:
@@ -3954,6 +3956,7 @@ def test_clickhouse_incompatible_contains_remains_merge_only_or_declines_require
         measures=["operand_facts.n"],
         filters=[Filter(dimension="operand_lookup.label", op="contains", values=[value])],
     )
+    assert autoplan(query, catalog).query is query
     if required:
         with pytest.raises(CompileError, match="requires a filter on 'label'"):
             engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
@@ -4257,6 +4260,7 @@ def test_clickhouse_custom_numeric_codec_stays_host_owned_and_unknown_pushdown_r
     required: bool,
     kind: str,
 ) -> None:
+    from semql.autoplan import autoplan
     from semql.federate import FederationMode
 
     original, engine = exact_integer_sources
@@ -4271,6 +4275,7 @@ def test_clickhouse_custom_numeric_codec_stays_host_owned_and_unknown_pushdown_r
         measures=["integer_facts.n"],
         filters=[predicate],
     )
+    assert autoplan(query, catalog, dialects=dialects).query is query
     if required:
         with pytest.raises(CompileError, match="requires a filter on 'signed_id'"):
             engine.run(
@@ -4309,6 +4314,7 @@ def test_clickhouse_fractional_exact_decimal_remains_merge_only_or_declines_requ
     mode: str,
     required: bool,
 ) -> None:
+    from semql.autoplan import autoplan
     from semql.federate import FederationMode
 
     original, engine = exact_integer_sources
@@ -4327,6 +4333,7 @@ def test_clickhouse_fractional_exact_decimal_remains_merge_only_or_declines_requ
             )
         ],
     )
+    assert autoplan(query, catalog).query is query
     if required:
         with pytest.raises(CompileError, match="requires a filter on 'signed_id'"):
             engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
@@ -5958,3 +5965,1253 @@ def test_postgres_name_and_oid_survive_native_metadata_materialization(
         assert list(engine.run(plan).rows) == (
             [] if empty else [("native-name", 4000000000, "matched", 1)]
         )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("size_hint", [None, 1, 10_001])
+@pytest.mark.parametrize(
+    ("filters", "expected", "strategy"),
+    [
+        (
+            [Filter(dimension="customers.tier", op="is_null")],
+            [(3, 30, 1), (5, 50, 1), (6, 60, 1)],
+            "bridge_merge",
+        ),
+        (
+            [Filter(dimension="customers.tier", op="not_null")],
+            [(1, 10, 2), (2, 20, 1), (4, 40, 1)],
+            None,
+        ),
+        (
+            [Filter(dimension="customers.tier", op="eq", values=["gold"])],
+            [(1, 10, 2), (4, 40, 1)],
+            "semi_join",
+        ),
+        (
+            [
+                Filter(dimension="customers.tier", op="is_null"),
+                Filter(dimension="customers.company_id", op="eq", values=[100]),
+            ],
+            [(3, 30, 1)],
+            None,
+        ),
+    ],
+    ids=["null-extension", "not-null", "equality", "null-with-rejecting-scope"],
+)
+def test_autoplan_hints_preserve_native_left_lookup_bag_and_null_fact_keys(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    size_hint: int | None,
+    filters: list[Filter],
+    expected: list[tuple[int, int, int]],
+    strategy: str | None,
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederationMode
+    from semql.semijoin import compile_semi_join_query
+    from semql_engine import run_semi_join
+
+    original, _engine = residual_sources
+    catalog = dict(original)
+    catalog["customers"] = catalog["customers"].model_copy(update={"size_hint": size_hint})
+    catalog["residual_facts"] = catalog["residual_facts"].model_copy(
+        update={"table": "autoplan_facts"}
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE autoplan_facts (id INTEGER, customer_id INTEGER, amount DOUBLE)"
+        )
+        connection.execute(
+            "INSERT INTO autoplan_facts VALUES "
+            "(1,10,5),(1,10,5),(2,11,20),(3,12,30),(4,13,40),(5,99,50),(6,NULL,60)"
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        query = SemanticQuery(
+            dimensions=["residual_facts.id"],
+            measures=["residual_facts.amount", "residual_facts.n"],
+            filters=filters,
+        )
+        ordinary = engine.run(
+            compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+        )
+        planned = autoplan(query, catalog)
+        expected_strategy = strategy or ("bridge_merge" if size_hint == 10_001 else "semi_join")
+        assert [decision.strategy for decision in planned.decisions] == [expected_strategy]
+        if planned.query.semi_joins:
+            result = run_semi_join(
+                compile_semi_join_query(planned.query, catalog, mode=cast(FederationMode, mode)),
+                engine,
+            )
+        else:
+            result = engine.run(
+                compile_federated_query(planned.query, catalog, mode=cast(FederationMode, mode))
+            )
+        # Fixed independent membership, multiplicity AND numeric oracles, not
+        # just agreement between two implementations of the same rewrite.
+        assert Counter(tuple(row) for row in result.rows) == Counter(expected)
+        assert Counter(tuple(row) for row in ordinary.rows) == Counter(expected)
+        assert sum(row[1] for row in result.rows) == sum(row[1] for row in expected)
+
+
+@pytest.fixture(scope="module")
+def postgres_contains_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection]]:
+    if backend.dialect != Dialect.POSTGRES:
+        pytest.skip("PostgreSQL ILIKE escape-character equivalence")
+    labels = [r"a\b", "ab", r"a\_b", "a_b", r"a\%b", "a%b", "plain", None, "g_ld", "gold"]
+    table = backend.prefix + "escaped_lookup"
+    backend.setup(f"CREATE TABLE {table} (id INTEGER, label VARCHAR)")
+    for key, label in enumerate(labels, 1):
+        backend.adapter.execute(
+            f"INSERT INTO {table} VALUES (%(id)s, %(label)s) RETURNING id",
+            {"id": key, "label": label},
+        )
+    lookup = Cube(
+        name="escaped_lookup",
+        table=table,
+        alias="p",
+        dialect=Dialect.POSTGRES,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{p}.id", type="number"),
+            Dimension(name="label", sql="{p}.label", type="string"),
+        ],
+    )
+    facts = Cube(
+        name="escaped_facts",
+        table="escaped_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to=lookup.name, on="{f}.id = {p}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE escaped_facts (id INTEGER)")
+        connection.execute(
+            "INSERT INTO escaped_facts VALUES (1),(1),(2),(3),(4),(5),(6),(7),"
+            "(8),(9),(10),(99),(NULL)"
+        )
+        connection.execute("CREATE TABLE escaped_lookup (id INTEGER, label VARCHAR)")
+        connection.executemany(
+            "INSERT INTO escaped_lookup VALUES (?, ?)", list(enumerate(labels, 1))
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), Dialect.POSTGRES: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        yield {lookup.name: lookup, facts.name: facts}, engine, connection
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    ("value", "shape", "scanned_ids", "expected_ids"),
+    [
+        (r"a\b", "flat", list(range(1, 11)), [1, 1]),
+        (r"a\_b", "flat", list(range(1, 11)), [3, 5]),
+        (r"a\%b", "flat", list(range(1, 11)), [1, 1, 3, 5]),
+        ("gold", "flat", [10], [10]),
+        ("_", "flat", [1, 2, 3, 4, 5, 6, 7, 9, 10], [1, 1, 2, 3, 4, 5, 6, 7, 9, 10]),
+        (r"a\b", "not", list(range(1, 11)), [2, 3, 4, 5, 6, 7, 9, 10]),
+        (r"a\b", "or", list(range(1, 11)), [1, 1, 99, None]),
+        (r"a\b", "and", [1, 2, 3], [1, 1]),
+    ],
+    ids=[
+        "backslash",
+        "escaped-underscore",
+        "escaped-percent",
+        "ordinary",
+        "wildcard",
+        "not",
+        "mixed-or",
+        "independent-safe-scope",
+    ],
+)
+def test_postgres_contains_escaping_preserves_actual_scan_and_final_bag(
+    backend: _Backend,
+    postgres_contains_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    required: bool,
+    value: str,
+    shape: str,
+    scanned_ids: list[int],
+    expected_ids: list[int | None],
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederationMode
+
+    original, engine, connection = postgres_contains_sources
+    catalog = dict(original)
+    catalog["escaped_lookup"] = catalog["escaped_lookup"].model_copy(
+        update={"required_filters": ["label"] if required else []}
+    )
+    contains = Filter(dimension="escaped_lookup.label", op="contains", values=[value])
+    predicate: Filter | BoolExpr = contains
+    oracle_where = "p.label ILIKE $pattern"
+    if shape == "not":
+        predicate = BoolExpr(op="not", children=[contains])
+        oracle_where = "NOT (p.label ILIKE $pattern)"
+    elif shape == "or":
+        predicate = BoolExpr(
+            op="or", children=[contains, Filter(dimension="escaped_lookup.id", op="is_null")]
+        )
+        oracle_where = "p.label ILIKE $pattern OR p.id IS NULL"
+    elif shape == "and":
+        predicate = BoolExpr(
+            op="and",
+            children=[contains, Filter(dimension="escaped_lookup.id", op="in", values=[1, 2, 3])],
+        )
+        oracle_where = "p.label ILIKE $pattern AND p.id IN (1,2,3)"
+    query = SemanticQuery(
+        dimensions=["escaped_facts.id"],
+        measures=["escaped_facts.n"],
+        filters=[contains] if shape == "flat" else [],
+        where=predicate if isinstance(predicate, BoolExpr) else None,
+    )
+    if "\\" in value:
+        assert not autoplan(query, catalog).query.semi_joins
+    if required and ("\\" in value or shape != "flat"):
+        with pytest.raises(CompileError, match="requires a filter on 'label'"):
+            engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
+        return
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    index = scanned.columns.index("id")
+    assert Counter(int(row[index]) for row in scanned.rows) == Counter(scanned_ids)
+    result = engine.run(plan)
+    members = Counter({row[0]: int(row[1]) for row in result.rows})
+    oracle = connection.execute(
+        "SELECT f.id FROM escaped_facts f LEFT JOIN escaped_lookup p ON f.id = p.id "
+        f"WHERE {oracle_where}",
+        {"pattern": "%" + value + "%"},
+    ).fetchall()
+    assert members == Counter(row[0] for row in oracle) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("shape", ["flat", "not", "mixed-or"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+def test_protected_postgres_contains_escape_refuses_before_adapter_io(
+    postgres_contains_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    shape: str,
+    mask_value: str | None,
+) -> None:
+    from semql.errors import FederationError
+    from semql.federate import FederationMode
+
+    original, engine, _connection = postgres_contains_sources
+    catalog = dict(original)
+    lookup = catalog["escaped_lookup"]
+    catalog[lookup.name] = lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if dim.name == "label"
+                else dim
+                for dim in lookup.dimensions
+            ]
+        }
+    )
+    leaf = Filter(dimension="escaped_lookup.label", op="contains", values=[r"a\b"])
+    predicate = (
+        BoolExpr(op="not", children=[leaf])
+        if shape == "not"
+        else BoolExpr(
+            op="or", children=[leaf, Filter(dimension="escaped_facts.id", op="eq", values=[99])]
+        )
+    )
+    with pytest.raises(FederationError) as error:
+        engine.run(
+            compile_federated_query(
+                SemanticQuery(
+                    dimensions=["escaped_facts.id"],
+                    measures=["escaped_facts.n"],
+                    filters=[leaf] if shape == "flat" else [],
+                    where=None if shape == "flat" else predicate,
+                ),
+                catalog,
+                viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+                mode=cast(FederationMode, mode),
+            )
+        )
+    assert error.value.reason == "residual_predicate_not_equivalent"
+    assert "parameter codec" in str(error.value)
+    assert r"a\b" not in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("shape", ["flat", "not", "mixed-or"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+def test_protected_clickhouse_contains_refuses_incompatible_truth_before_adapter_io(
+    backend: _Backend,
+    operand_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    shape: str,
+    mask_value: str | None,
+) -> None:
+    from semql.errors import FederationError
+    from semql.federate import FederationMode
+
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("ClickHouse literal contains is not the merge ILIKE")
+    original, engine, _connection = operand_sources
+    catalog = dict(original)
+    lookup = catalog["operand_lookup"]
+    catalog[lookup.name] = lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if dim.name == "label"
+                else dim
+                for dim in lookup.dimensions
+            ]
+        }
+    )
+    leaf = Filter(dimension="operand_lookup.label", op="contains", values=["_"])
+    predicate = (
+        BoolExpr(op="not", children=[leaf])
+        if shape == "not"
+        else BoolExpr(
+            op="or", children=[leaf, Filter(dimension="operand_facts.id", op="eq", values=[99])]
+        )
+    )
+    with pytest.raises(FederationError) as error:
+        engine.run(
+            compile_federated_query(
+                SemanticQuery(
+                    dimensions=["operand_facts.id"],
+                    measures=["operand_facts.n"],
+                    filters=[leaf] if shape == "flat" else [],
+                    where=None if shape == "flat" else predicate,
+                ),
+                catalog,
+                viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+                mode=cast(FederationMode, mode),
+            )
+        )
+    assert error.value.reason == "residual_predicate_not_equivalent"
+    assert "authorized unmasked field" in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("shape", ["flat", "not", "mixed-or"])
+@pytest.mark.parametrize("kind", ["fractional", "Float32", "Decimal(38, 0)"])
+def test_protected_clickhouse_numeric_truth_refuses_unproven_codecs_before_io(
+    exact_integer_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    shape: str,
+    kind: str,
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.errors import FederationError
+    from semql.federate import FederationMode
+
+    original, engine = exact_integer_sources
+    catalog = dict(original)
+    lookup = catalog["integer_lookup"]
+    catalog[lookup.name] = lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(update={"required_roles": ["reader"], "mask_roles": ["reader"]})
+                if dim.name == "signed_id"
+                else dim
+                for dim in lookup.dimensions
+            ]
+        }
+    )
+    dialects: dict[Dialect, DialectStrategy] | None = (
+        None if kind == "fractional" else {Dialect.CLICKHOUSE: _CustomNumericClickHouse(kind)}
+    )
+    leaf = Filter(
+        dimension="integer_lookup.signed_id",
+        op="neq" if kind == "fractional" else "eq",
+        values=(
+            [DecimalLiteral(value="9007199254740992.1")]
+            if kind == "fractional"
+            else [9007199254740993]
+        ),
+    )
+    predicate = (
+        BoolExpr(op="not", children=[leaf])
+        if shape == "not"
+        else BoolExpr(
+            op="or", children=[leaf, Filter(dimension="integer_facts.id", op="eq", values=[99])]
+        )
+    )
+    query = SemanticQuery(
+        dimensions=["integer_facts.id"],
+        measures=["integer_facts.n"],
+        filters=[leaf] if shape == "flat" else [],
+        where=None if shape == "flat" else predicate,
+    )
+    assert not autoplan(query, catalog, dialects=dialects).query.semi_joins
+    with pytest.raises(FederationError) as error:
+        engine.run(
+            compile_federated_query(
+                query,
+                catalog,
+                viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+                dialects=dialects,
+                mode=cast(FederationMode, mode),
+            )
+        )
+    assert error.value.reason == "residual_predicate_not_equivalent"
+    assert "9007199254740992" not in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize(
+    ("field", "op", "values", "negated", "expected_ids", "oracle_where"),
+    [
+        ("score", "neq", [20], False, [1, 1, 3, 4, 5, 6, 7], "p.id * 10 <> 20"),
+        ("score", "eq", [20], True, [1, 1, 3, 4, 5, 6, 7], "NOT (p.id * 10 = 20)"),
+        ("score", "not_null", [], False, [1, 1, 2, 3, 4, 5, 6, 7], "p.id * 10 IS NOT NULL"),
+        ("score", "is_null", [], False, [99], "p.id * 10 IS NULL"),
+        ("eligible", "eq", [False], False, [1, 1, 2, 5, 7], "(p.a AND p.b) = FALSE"),
+        ("eligible", "eq", [False], True, [3], "NOT ((p.a AND p.b) = FALSE)"),
+        ("eligible", "is_null", [], False, [4, 6, 99], "(p.a AND p.b) IS NULL"),
+        (
+            "eligible",
+            "is_null",
+            [],
+            True,
+            [1, 1, 2, 3, 5, 7],
+            "NOT ((p.a AND p.b) IS NULL)",
+        ),
+        ("eligible", "not_null", [], True, [4, 6, 99], "NOT ((p.a AND p.b) IS NOT NULL)"),
+    ],
+)
+def test_supported_protected_numeric_boolean_truth_preserves_unknown_and_masks(
+    backend: _Backend,
+    operand_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    mask_value: str | None,
+    field: str,
+    op: FilterOp,
+    values: list[int | bool],
+    negated: bool,
+    expected_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("protected residuals require a foreign native backend")
+    original, engine, connection = operand_sources
+    catalog = dict(original)
+    lookup = catalog["operand_lookup"]
+    dimensions = [*lookup.dimensions, Dimension(name="score", sql="{p}.id * 10", type="number")]
+    catalog[lookup.name] = lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if dim.name == field
+                else dim
+                for dim in dimensions
+            ]
+        }
+    )
+    leaf = Filter(dimension=f"operand_lookup.{field}", op=op, values=values)
+    query = SemanticQuery(
+        dimensions=["operand_facts.id", f"operand_lookup.{field}"],
+        measures=["operand_facts.n"],
+        filters=[] if negated else [leaf],
+        where=BoolExpr(op="not", children=[leaf]) if negated else None,
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    protected_index = scanned.columns.index(field)
+    assert all(row[protected_index] == ("REDACTED" if mask_value else None) for row in scanned.rows)
+    result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+    members = Counter({int(row[0]): int(row[2]) for row in result.rows})
+    oracle = connection.execute(
+        "SELECT f.id FROM operand_facts f LEFT JOIN operand_lookup p ON f.id = p.id "
+        f"WHERE {oracle_where}"
+    ).fetchall()
+    assert members == Counter(int(row[0]) for row in oracle) == Counter(expected_ids)
+    frequencies = Counter(expected_ids)
+    assert Counter(tuple(row) for row in result.rows) == Counter(
+        (key, "REDACTED" if mask_value and key != 99 else None, count)
+        for key, count in frequencies.items()
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize(
+    ("field", "op", "values", "codec", "expected_ids", "oracle_where"),
+    [
+        (
+            "signed_id",
+            "eq",
+            [DecimalLiteral(value="9007199254740993")],
+            None,
+            [2],
+            "p.signed_id = 9007199254740993",
+        ),
+        (
+            "unsigned_id",
+            "eq",
+            [18446744073709551615],
+            None,
+            [4],
+            "p.unsigned_id = 18446744073709551615",
+        ),
+        (
+            "signed_id",
+            "not_null",
+            [],
+            "Float32",
+            [1, 1, 2, 3, 4, 5],
+            "p.signed_id IS NOT NULL",
+        ),
+        (
+            "signed_id",
+            "is_null",
+            [],
+            "Decimal(38, 0)",
+            [99],
+            "p.signed_id IS NULL",
+        ),
+    ],
+    ids=["integral-decimal", "unsigned-exact", "custom-codec-not-null", "custom-codec-null"],
+)
+def test_protected_clickhouse_exact_and_null_truth_retains_supported_numeric_contracts(
+    backend: _Backend,
+    exact_integer_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    mask_value: str | None,
+    field: str,
+    op: FilterOp,
+    values: list[int | DecimalLiteral],
+    codec: str | None,
+    expected_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    original, engine = exact_integer_sources
+    catalog = dict(original)
+    lookup = catalog["integer_lookup"]
+    catalog[lookup.name] = lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if dim.name == field
+                else dim
+                for dim in lookup.dimensions
+            ]
+        }
+    )
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["integer_facts.id", f"integer_lookup.{field}"],
+            measures=["integer_facts.n"],
+            filters=[Filter(dimension=f"integer_lookup.{field}", op=op, values=values)],
+        ),
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        dialects={Dialect.CLICKHOUSE: _CustomNumericClickHouse(codec)} if codec else None,
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    index = scanned.columns.index(field)
+    assert all(row[index] == ("REDACTED" if mask_value else None) for row in scanned.rows)
+    result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+    frequencies = Counter(expected_ids)
+    assert Counter(tuple(row) for row in result.rows) == Counter(
+        (key, "REDACTED" if mask_value and key != 99 else None, count)
+        for key, count in frequencies.items()
+    )
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}integer_facts f "
+        f"LEFT JOIN {backend.prefix}integer_lookup p ON f.id = p.id WHERE {oracle_where}",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == frequencies
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("shape", ["not-null", "not", "mixed"])
+def test_protected_null_truth_stays_compact_with_native_missing_and_real_null_rows(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    mask_value: str | None,
+    width: int,
+    shape: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    lookup = catalog["customers"]
+    catalog[lookup.name] = lookup.model_copy(
+        update={
+            "dimensions": [
+                *lookup.dimensions,
+                *[
+                    Dimension(
+                        name=f"wide{i}",
+                        sql="{c}.tier",
+                        type="string",
+                        required_roles=["reader"],
+                        mask_roles=["reader"],
+                        mask_value=mask_value,
+                    )
+                    for i in range(width)
+                ],
+            ]
+        }
+    )
+    wide = BoolExpr(
+        op="or",
+        children=[Filter(dimension=f"customers.wide{i}", op="not_null") for i in range(width)],
+    )
+    predicate = wide
+    expected = [(1, 10, 2), (2, 20, 1), (4, 40, 1)]
+    oracle_where = "c.tier IS NOT NULL"
+    if shape == "not":
+        predicate = BoolExpr(op="not", children=[wide])
+        expected = [(3, 30, 1), (5, 50, 1)]
+        oracle_where = "NOT (c.tier IS NOT NULL)"
+    elif shape == "mixed":
+        predicate = BoolExpr(
+            op="and",
+            children=[
+                BoolExpr(
+                    op="or", children=[Filter(dimension="customers.tier", op="is_null"), wide]
+                ),
+                BoolExpr(
+                    op="not",
+                    children=[Filter(dimension="customers.tier", op="eq", values=["silver"])],
+                ),
+            ],
+        )
+        expected = [(1, 10, 2), (4, 40, 1)]
+        oracle_where = "(c.tier IS NULL OR c.tier IS NOT NULL) AND NOT (c.tier = 'silver')"
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["residual_facts.id"],
+            measures=["residual_facts.amount", "residual_facts.n"],
+            where=predicate,
+        ),
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+    )
+    clauses = plan.merge_spec.cross_partition_clauses
+    assert sum(len(clause) for clause in clauses) <= width + 2
+    assert len(json.dumps(clauses)) < 512 * (width + 2)
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    assert all(value not in ("gold", "silver") for row in scanned.rows for value in row)
+    result = engine.run(FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump()))))
+    assert Counter(tuple(row) for row in result.rows) == Counter(expected)
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}residual_facts f "
+        f"LEFT JOIN {backend.prefix}residual_customers c ON f.customer_id = c.id "
+        f"WHERE {oracle_where}",
+        {},
+    )
+    assert Counter({int(row[0]): int(row[2]) for row in result.rows}) == Counter(
+        int(row[0]) for row in oracle.rows
+    )
+
+
+_BAG_LOOKUP_ROWS: tuple[tuple[int, str | None], ...] = (
+    (1, "X"),
+    (1, "X"),
+    (2, "Y"),
+    (2, "Z"),
+    (3, None),
+    (4, "N"),
+    (4, "N"),
+)
+
+
+@pytest.fixture(scope="module")
+def multiplying_lookup(backend: _Backend) -> Cube:
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("multiplying lookup cells use a native foreign fragment")
+    table = backend.prefix + "multiplying_lookup"
+    columns = (
+        "id Int32, label Nullable(String)"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, label VARCHAR"
+    )
+    suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    backend.setup(f"CREATE TABLE {table} ({columns}){suffix}")
+    backend.setup(
+        f"INSERT INTO {table} VALUES (1,'X'),(1,'X'),(2,'Y'),(2,'Z'),(3,NULL),(4,'N'),(4,'N')"
+    )
+    return Cube(
+        name="bag_lookup",
+        table=table,
+        alias="l",
+        dialect=backend.dialect,
+        dimensions=[
+            Dimension(name="id", sql="{l}.id", type="number"),
+            Dimension(name="label", sql="{l}.label", type="string"),
+        ],
+    )
+
+
+def _bag_facts_cube() -> Cube:
+    return Cube(
+        name="bag_facts",
+        table="bag_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[
+            Measure(name="amount", sql="{f}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="nonnull", sql="{f}.amount", agg="count"),
+            Measure(name="mean", sql="{f}.amount", agg="avg"),
+        ],
+        joins=[Join(to="bag_lookup", on="{f}.id = {l}.id", relationship="one_to_many")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize(
+    ("fact_rows", "op", "expected_aggregate"),
+    [
+        ([(1, 10), (2, 40)], "not_null", (100, 4, 4, 25)),
+        ([(1, 10), (2, 40), (4, None)], "not_null", (100, 6, 4, 25)),
+        ([(4, None)], "not_null", (None, 2, 0, None)),
+        ([(1, 10), (2, 40)], "is_null", (None, 0, 0, None)),
+        ([], "not_null", (None, 0, 0, None)),
+        ([(5, 7)], "is_null", (7, 1, 1, 7)),
+        ([(3, 7)], "is_null", (7, 1, 1, 7)),
+    ],
+    ids=[
+        "weighted-duplicates",
+        "nullable-input",
+        "all-null-input",
+        "all-filtered",
+        "empty-primary",
+        "missing-match",
+        "real-null-match",
+    ],
+)
+def test_multiplying_lookup_preserves_occurrences_and_aggregate_identities(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+    mode: str,
+    grouped: bool,
+    protected: bool,
+    fact_rows: list[tuple[int, int | None]],
+    op: FilterOp,
+    expected_aggregate: tuple[int | None, int, int, int | None],
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederatedPlan, FederationMode
+
+    lookup = multiplying_lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(update={"required_roles": ["reader"], "mask_roles": ["reader"]})
+                if protected and dim.name == "label"
+                else dim
+                for dim in multiplying_lookup.dimensions
+            ]
+        }
+    )
+    viewer = AuthContext(viewer_id="reader", roles=["reader"]) if protected else None
+    # Independent occurrence-level LEFT join; repeated equal lookup values are
+    # still separate matches. SQL NULL tests are total, including missing rows.
+    joined: list[tuple[int, int | None]] = []
+    for key, amount in fact_rows:
+        labels = [label for lookup_key, label in _BAG_LOOKUP_ROWS if lookup_key == key]
+        for label in labels or [None]:
+            if (label is None) == (op == "is_null"):
+                joined.append((key, amount))
+
+    def aggregate(rows: list[tuple[int, int | None]]) -> tuple[int | None, int, int, float | None]:
+        values = [amount for _key, amount in rows if amount is not None]
+        total = sum(values) if values else None
+        return total, len(rows), len(values), total / len(values) if total is not None else None
+
+    assert aggregate(joined) == expected_aggregate
+    expected_rows: list[tuple[object, ...]] = (
+        [
+            (key, *aggregate([row for row in joined if row[0] == key]))
+            for key in sorted({key for key, _amount in joined})
+        ]
+        if grouped
+        else [aggregate(joined)]
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        if fact_rows:
+            connection.executemany("INSERT INTO bag_facts VALUES (?, ?)", fact_rows)
+        connection.execute("CREATE TABLE oracle_lookup (id INTEGER, label VARCHAR)")
+        connection.executemany("INSERT INTO oracle_lookup VALUES (?, ?)", _BAG_LOOKUP_ROWS)
+        oracle = connection.execute(
+            "SELECT "
+            + ("f.id, " if grouped else "")
+            + "SUM(f.amount), COUNT(*), COUNT(f.amount), AVG(f.amount) FROM bag_facts f "
+            "LEFT JOIN oracle_lookup l ON f.id = l.id "
+            f"WHERE l.label IS {'NOT ' if op == 'not_null' else ''}NULL "
+            + ("GROUP BY f.id" if grouped else "")
+        ).fetchall()
+        assert Counter(oracle) == Counter(expected_rows)
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        query = SemanticQuery(
+            dimensions=["bag_facts.id"] if grouped else [],
+            measures=["bag_facts.amount", "bag_facts.n", "bag_facts.nonnull", "bag_facts.mean"],
+            filters=[Filter(dimension="bag_lookup.label", op=op)],
+        )
+        for hint in (None, 1, 10_001):
+            catalog = {
+                "bag_facts": _bag_facts_cube(),
+                "bag_lookup": lookup.model_copy(update={"size_hint": hint}),
+            }
+            planned = autoplan(query, catalog)
+            assert [decision.strategy for decision in planned.decisions] == ["bridge_merge"]
+            plan = compile_federated_query(
+                planned.query, catalog, viewer=viewer, mode=cast(FederationMode, mode)
+            )
+            foreign = next(f for f in plan.fragments if f.dialect == backend.dialect)
+            scanned = backend.adapter.execute(foreign.sql, foreign.params)
+            index = scanned.columns.index("id")
+            expected_scan = Counter(
+                key for key, label in _BAG_LOOKUP_ROWS if op == "is_null" or label is not None
+            )
+            assert Counter(int(row[index]) for row in scanned.rows) == expected_scan
+            if protected:
+                assert all(
+                    value not in ("X", "Y", "Z", "N") for row in scanned.rows for value in row
+                )
+            restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+            assert Counter(tuple(row) for row in engine.run(restored).rows) == Counter(
+                expected_rows
+            )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("empty_primary", [False, True])
+@pytest.mark.parametrize("mask_value", [None, "'HIDDEN'"])
+@pytest.mark.parametrize("masked", [False, True])
+def test_aggregate_only_count_keeps_zero_but_never_replaces_a_mask(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+    mode: str,
+    empty_primary: bool,
+    mask_value: str | None,
+    masked: bool,
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederatedPlan, FederationMode
+
+    fact = _bag_facts_cube()
+    fact = fact.model_copy(
+        update={
+            "measures": [
+                measure.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": mask_value,
+                    }
+                )
+                if masked and measure.name == "n"
+                else measure
+                for measure in fact.measures
+            ]
+        }
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        if not empty_primary:
+            connection.execute("INSERT INTO bag_facts VALUES (1,10),(2,40)")
+        catalog = {"bag_facts": fact, "bag_lookup": multiplying_lookup}
+        query = SemanticQuery(
+            measures=["bag_facts.n"],
+            filters=[Filter(dimension="bag_lookup.label", op="is_null")],
+        )
+        planned = autoplan(query, catalog)
+        plan = compile_federated_query(
+            planned.query,
+            catalog,
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=cast(FederationMode, mode),
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+        expected: int | str | None = ("HIDDEN" if mask_value else None) if masked else 0
+        assert result.rows == [(expected,)]
+        assert result.column_meta[0].masked == masked
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("ungrouped", [False, True])
+def test_dimension_only_projection_grain_is_separate_from_foreign_fragment_bag(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+    mode: str,
+    ungrouped: bool,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        connection.execute("INSERT INTO bag_facts VALUES (1,10),(2,40)")
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        # The host key is unique as declared. The foreign X row has two
+        # occurrences, but a grouped dimension-only request still returns X once.
+        fact = _bag_facts_cube()
+        lookup = multiplying_lookup
+        query = SemanticQuery(
+            dimensions=["bag_facts.id", "bag_lookup.label"],
+            filters=[Filter(dimension="bag_lookup.label", op="not_null")],
+            ungrouped=ungrouped,
+            limit=10 if ungrouped else None,
+        )
+        plan = compile_federated_query(
+            query,
+            {"bag_facts": fact, "bag_lookup": lookup},
+            mode=cast(FederationMode, mode),
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        assert restored.merge_spec.distinct == (not ungrouped)
+        result = engine.run(restored)
+        expected = [(1, "X"), (1, "X"), (2, "Y"), (2, "Z")]
+        if not ungrouped:
+            expected = list(set(expected))
+        assert Counter(tuple(row) for row in result.rows) == Counter(expected)
+
+
+def _utc_time_expression(dialect: Dialect, alias: str) -> str:
+    def instant(value: str) -> str:
+        if dialect == Dialect.CLICKHOUSE:
+            return f"toDateTime('{value}', 'UTC')"
+        return f"CAST('{value}+00:00' AS TIMESTAMPTZ)"
+
+    return (
+        "CASE WHEN {"
+        + alias
+        + "}.id = 2 THEN "
+        + instant("2026-01-02 00:30:00")
+        + " ELSE "
+        + instant("2026-01-01 23:30:00")
+        + " END"
+    )
+
+
+def test_multiplying_lookup_time_bucket_keeps_occurrences_and_owning_timezone(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+) -> None:
+    from semql.federate import FederatedPlan
+
+    lookup = multiplying_lookup.model_copy(
+        update={
+            "timezone": "America/Los_Angeles",
+            "time_dimensions": [
+                TimeDimension(
+                    name="at",
+                    display_name="Lookup Time",
+                    sql=_utc_time_expression(backend.dialect, "l"),
+                )
+            ],
+        }
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        connection.execute("INSERT INTO bag_facts VALUES (1,10),(2,40)")
+        query = SemanticQuery(
+            measures=["bag_facts.amount", "bag_facts.n", "bag_facts.mean"],
+            time_dimension=TimeWindow(
+                dimension="bag_lookup.at",
+                granularity="day",
+                range=("2026-01-01", "2026-01-03"),
+            ),
+        )
+        plan = compile_federated_query(
+            query,
+            {"bag_facts": _bag_facts_cube(), "bag_lookup": lookup},
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+        # Both UTC instants belong to January 1 in the owning cube's timezone.
+        # Equal projected bucket values must not collapse the two X occurrences.
+        assert result.columns == ["at_day", "amount", "n", "mean"]
+        assert len(result.rows) == 1
+        bucket = result.rows[0][0]
+        assert isinstance(bucket, dt.datetime)
+        if backend.dialect == Dialect.CLICKHOUSE:
+            assert bucket.tzinfo is not None
+            assert bucket.astimezone(dt.UTC) == dt.datetime(2026, 1, 1, 8, tzinfo=dt.UTC)
+        else:
+            # PostgreSQL's explicit UTC instant AT TIME ZONE produces a
+            # local wall-clock bucket, not an instant in the session zone.
+            assert bucket == dt.datetime(2026, 1, 1)
+            instants = backend.adapter.execute(
+                "SELECT "
+                + _utc_time_expression(backend.dialect, "l").replace("{l}", "l")
+                + f" AS instant FROM {multiplying_lookup.table} l WHERE l.id = 1",
+                {},
+            )
+            for row in instants.rows:
+                instant = row[0]
+                assert isinstance(instant, dt.datetime) and instant.tzinfo is not None
+                assert instant.astimezone(dt.UTC) == dt.datetime(2026, 1, 1, 23, 30, tzinfo=dt.UTC)
+        assert tuple(result.rows[0][1:]) == (100, 4, 25)
+        assert result.column_meta[0].kind == "time"
+        assert result.column_meta[0].display_name == "Lookup Time"
+
+
+def test_symmetric_absent_fact_count_retains_null_instead_of_ordinary_empty_count_zero(
+    backend: _Backend,
+) -> None:
+    from semql.federate import FederatedPlan
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("symmetric count witness needs a native fact and a DuckDB fact")
+    suffix = uuid.uuid4().hex
+    left_table = backend.prefix + "count_left_" + suffix
+    right_table = backend.prefix + "count_right_" + suffix
+    bridge_table = backend.prefix + "count_bridge_" + suffix
+    string_type = "String" if backend.dialect == Dialect.CLICKHOUSE else "VARCHAR"
+    engine_suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    for table in (left_table, right_table, bridge_table):
+        backend.setup(f"CREATE TABLE {table} (id {string_type}){engine_suffix}")
+    backend.setup(f"INSERT INTO {left_table} VALUES ('A'),('A')")
+    backend.setup(f"INSERT INTO {right_table} VALUES ('B'),('B'),('B')")
+    backend.setup(f"INSERT INTO {bridge_table} VALUES ('A'),('B'),('Unused')")
+    bridge = Cube(
+        name="count_bridge",
+        table=bridge_table,
+        alias="b",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[Dimension(name="id", sql="{b}.id", type="string")],
+    )
+    left = Cube(
+        name="count_left",
+        table=left_table,
+        alias="l",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="id", sql="{l}.id", type="string")],
+        measures=[Measure(name="left_n", sql="*", agg="count")],
+        joins=[Join(to=bridge.name, on="{l}.id = {b}.id", relationship="many_to_one")],
+    )
+    right = Cube(
+        name="count_right",
+        table=right_table,
+        alias="r",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="id", sql="{r}.id", type="string")],
+        measures=[Measure(name="right_n", sql="*", agg="count")],
+        joins=[Join(to=bridge.name, on="{r}.id = {b}.id", relationship="many_to_one")],
+    )
+    query = SemanticQuery(
+        dimensions=["count_bridge.id"],
+        measures=["count_left.left_n", "count_right.right_n"],
+    )
+    expected = Counter([("A", 2, None), ("B", None, 3)])
+    native = compile_query(query, {cube.name: cube for cube in (left, right, bridge)})
+    assert Counter(tuple(row.values()) for row in backend.rows(native)) == expected
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE count_bridge (id VARCHAR)")
+        connection.execute("INSERT INTO count_bridge VALUES ('A'),('B'),('Unused')")
+        connection.execute("CREATE TABLE count_right (id VARCHAR)")
+        connection.execute("INSERT INTO count_right VALUES ('B'),('B'),('B')")
+        bridge = bridge.model_copy(update={"dialect": Dialect.DUCKDB, "table": "count_bridge"})
+        right = right.model_copy(update={"dialect": Dialect.DUCKDB, "table": "count_right"})
+        plan = compile_federated_query(query, {cube.name: cube for cube in (left, right, bridge)})
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        result = engine.run(FederatedPlan.model_validate(plan.model_dump()))
+        assert Counter(tuple(row) for row in result.rows) == expected
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("limit", [None, 1001, 2])
+def test_public_ungrouped_limit_is_validated_before_internal_fragment_exemptions(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+    mode: str,
+    limit: int | None,
+) -> None:
+    from semql.federate import FederationMode
+
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        connection.execute("INSERT INTO bag_facts VALUES (1,10),(2,40)")
+        query = SemanticQuery(
+            dimensions=["bag_facts.id", "bag_lookup.label"],
+            ungrouped=True,
+            limit=limit,
+            order=[("bag_facts.id", "asc"), ("bag_lookup.label", "asc")],
+        )
+        catalog = {"bag_facts": _bag_facts_cube(), "bag_lookup": multiplying_lookup}
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        if limit is None or limit > 1000:
+            with pytest.raises(CompileError, match="Ungrouped query requires limit <= 1000"):
+                engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
+        else:
+            result = engine.run(
+                compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+            )
+            assert result.rows == [(1, "X"), (1, "X")]
+
+
+@pytest.fixture(scope="module")
+def native_ungrouped_facts(backend: _Backend, multiplying_lookup: Cube) -> Cube:
+    table = backend.prefix + "ungrouped_native_facts"
+    columns = (
+        "id Int32, amount Float64"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, amount DOUBLE PRECISION"
+    )
+    suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    backend.setup(f"CREATE TABLE {table} ({columns}){suffix}")
+    backend.setup(f"INSERT INTO {table} VALUES (1,10),(2,40)")
+    return _bag_facts_cube().model_copy(update={"dialect": backend.dialect, "table": table})
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["primary", "foreign"])
+@pytest.mark.parametrize("timezone", ["UTC", "America/Los_Angeles"])
+def test_public_ungrouped_time_window_filters_without_declaring_a_bucket(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+    native_ungrouped_facts: Cube,
+    mode: str,
+    owner: str,
+    timezone: str,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    facts = _bag_facts_cube()
+    lookup = multiplying_lookup
+    source = facts if owner == "primary" else lookup
+    timed = source.model_copy(
+        update={
+            "timezone": timezone,
+            "time_dimensions": [
+                TimeDimension(
+                    name="at",
+                    sql=_utc_time_expression(source.dialect, source.alias),
+                )
+            ],
+        }
+    )
+    catalog = {
+        "bag_facts": timed if owner == "primary" else facts,
+        "bag_lookup": timed if owner == "foreign" else lookup,
+    }
+    native_catalog = {
+        name: cube.model_copy(
+            update={
+                "dialect": backend.dialect,
+                "table": native_ungrouped_facts.table if name == "bag_facts" else lookup.table,
+                "time_dimensions": [
+                    TimeDimension(
+                        name="at",
+                        sql=_utc_time_expression(backend.dialect, cube.alias),
+                    )
+                ]
+                if name == timed.name
+                else list(cube.time_dimensions),
+            }
+        )
+        for name, cube in catalog.items()
+    }
+    query = SemanticQuery(
+        dimensions=["bag_facts.id", "bag_lookup.label"],
+        ungrouped=True,
+        limit=10,
+        time_dimension=TimeWindow(
+            dimension=f"{timed.name}.at",
+            granularity="day",
+            range=("2026-01-01", "2026-01-03"),
+        ),
+    )
+    expected = Counter([(1, "X"), (1, "X"), (2, "Y"), (2, "Z")])
+    native = compile_query(query, native_catalog)
+    native_rows = backend.rows(native)
+    assert native.columns == ["id", "label"]
+    assert [meta.name for meta in native.column_meta] == native.columns
+    assert [output.sql_alias for output in native.analysis.outputs] == native.columns
+    assert Counter((row["id"], row["label"]) for row in native_rows) == expected
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        connection.execute("INSERT INTO bag_facts VALUES (1,10),(2,40)")
+        plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        result = engine.run(restored)
+        assert result.columns == ["id", "label"]
+        assert [meta.name for meta in result.column_meta] == result.columns
+        assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+        assert Counter(tuple(row) for row in result.rows) == expected
