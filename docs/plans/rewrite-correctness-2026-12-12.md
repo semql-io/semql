@@ -3,7 +3,7 @@
 Date: 2026-12-12
 Base: origin/main at 5b57ed4
 Branch: feat/rewrite-correctness
-Status: implementation and integrated verification complete; PR publication pending.
+Status: implementation and integrated verification complete; PR #25 open, engine coverage floor raised to 85%.
 
 ## Accepted scope
 
@@ -141,3 +141,7 @@ The default branch also replaced AVG component-name tuples with a private suffic
 - API comparison against integrated `origin/main` (`9736f5e`): no breaking changes in the three checked packages.
 - The real `demos/metric_contracts_demo.py` completed all six independent counterexamples and the unsafe-fanout, time-axis and cohort checks. Source-stage cohort alignment correctly remains `not_established`.
 - The full run includes the metric-checker integration, AVG coordinate-carrier repair and strict-typing fixes. No checks or coverage gates were disabled.
+
+### Coverage ratchet
+
+Raise the engine package's CI floor from 83% to 85%. Re-evaluating the retained native engine run with `uv run coverage report --fail-under=85 --precision=2` passed at 85.10%, without rerunning the tests, adding exclusions or changing the measured source set. This supersedes retaining the prior 83% floor; other package floors and the existing CI job matrix are unchanged.
