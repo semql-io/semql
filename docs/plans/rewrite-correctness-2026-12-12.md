@@ -367,3 +367,54 @@ Pyright passed for nine affected files; API comparison against the current
 default branch found no breaking changes.
 Large follow-up source review cleared the physical-source, time-view and output
 coordinate repairs, including the final comparison facet boundary.
+
+### Native symmetric-grain repair proof
+
+Independent DuckDB/PostgreSQL/ClickHouse probes reproduced repeated bridge
+attributes producing multiple identity rows rather than one requested group,
+and dimension-free requests returning per-identity rows rather than a global
+aggregate. Native additive fact states now regroup at requested grain while
+preserving each fact's authorized/filter population and missing-fact NULLs.
+Masks apply at the final grouped stage; ranking, ordering and row bounds follow
+that stage. Existing AVG fallback behavior is unchanged.
+
+Follow-up witnesses cover canonical/synonym precedence, selected canonical alias
+targets, literal and masked grouping, view-label/declaration separation, protected
+ordering, ranking refusals and canonical authorization restoration through plan
+round-trips. `ColumnRef.input_ref` retains view request spelling while field
+identity remains canonical. Stored logical view plans require recompilation
+from their original query and trusted catalog/views.
+
+Expanded view-boundary witnesses reproduce six additional alias/HAVING/ranking,
+stale-plan and grouping failures across DuckDB, PostgreSQL and ClickHouse.
+Aliases bind the selected declaration, including alias-only view targets;
+ranking and analysis share emitted coordinates. Reconstructed plans refuse
+changed or unresolved view declarations before using their stored projections.
+Literal view grouping preserves populated and empty groups, while malformed
+alias targets retain the compiler's typed error contract. Custom backends retain
+their existing expression-grouping behavior unless they opt into positional
+grouping.
+
+Additional independent witnesses cover masked comparison groups, expression
+grouping with wrapped strategies, bare-view and qualified-looking HAVING aliases,
+and altered same-declaration view coordinates. Comparisons retain private raw
+grouping coordinates until period matching, then mask the public dimension;
+two masked groups no longer cross-multiply. HAVING analysis consumes the emitted
+metric binding. Inconsistent stored view coordinates refuse compilation.
+Nonliteral expression grouping preserves `group_by_alias=False`; wrapped
+strategies can group literals without a new required capability.
+
+Comparison projections use separate private coordinates and canonical
+Project-declaration/role bindings for public aliases, masks, metric facets,
+clauses and metadata. Protected dimension values cannot substitute for metrics
+with colliding labels. Order-only Aggregate transformations preserve Project
+output order; incompatible declarations refuse, while legitimate physical
+expression rewrites remain supported. Existing catalog-ratio comparison
+controls also cover computed-kind catalog Measure plans.
+
+Final targeted checks passed 690 compiler/plan/alias/security/analysis/backend
+callers with one existing expected failure, and 1,165 native conformance cases
+with 146 explicitly inapplicable cells skipped. The prior-only comparison
+oracle preserves NULL percentage change for a missing current operand.
+Ruff, mypy and Pyright passed for nine changed files; API comparison against
+the current default branch found no breaks.

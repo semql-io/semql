@@ -14,9 +14,12 @@ caller to supply ``range``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import duckdb
 import pytest
 from semql import (
+    AuthContext,
     Catalog,
     CompareWindow,
     CompileError,
@@ -28,7 +31,10 @@ from semql import (
     SemanticQuery,
     TimeDimension,
     TimeWindow,
+    View,
 )
+from semql.compile import compile_plan, compile_query
+from semql.logical import to_logical_plan
 
 
 def _cat() -> Catalog:
@@ -482,6 +488,162 @@ def test_compare_filters_execute_for_all_facets_and_grouping_shapes(
             )
     finally:
         con.close()
+
+
+def _comparison_coordinate_catalog() -> dict[str, Cube]:
+    return {
+        "orders": Cube(
+            name="orders",
+            table="coordinate_orders",
+            alias="o",
+            dialect=Dialect.DUCKDB,
+            dimensions=[
+                Dimension(
+                    name="id",
+                    sql="{o}.id",
+                    type="number",
+                    required_roles=["reader"],
+                    mask_roles=["reader"],
+                )
+            ],
+            measures=[
+                Measure(name="amount", sql="{o}.amount", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+                Measure(name="other", sql="{o}.amount", agg="sum"),
+            ],
+            time_dimensions=[TimeDimension(name="at", sql="{o}.occurred_at")],
+        )
+    }
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("separate_aliases", [False, True])
+def test_comparison_aliases_bind_declarations_not_shared_base_names(
+    entrypoint: str, separate_aliases: bool
+) -> None:
+    catalog = _comparison_coordinate_catalog()
+    views = {"public": View(name="public", fields={"amount": "orders.id"})}
+    dimension_name = "area" if separate_aliases else "orders_amount"
+    query = SemanticQuery(
+        dimensions=["public.amount"],
+        measures=["orders.amount"],
+        aliases=(
+            {"area": "public.amount", "sales": "orders.amount"}
+            if separate_aliases
+            else {"sales": "orders.amount"}
+        ),
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+        having=[Filter(dimension="compare.sales.current", op="gt", values=[5])],
+        order=[
+            ("area" if separate_aliases else "public.amount", "asc"),
+            ("compare.sales.current", "asc"),
+        ],
+    )
+    viewer = AuthContext(viewer_id="coordinate-reader", roles=["reader"])
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            viewer=viewer,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer)
+    )
+    with duckdb.connect() as con:
+        con.execute(
+            "CREATE TABLE coordinate_orders(id INTEGER, amount INTEGER, occurred_at TIMESTAMP)"
+        )
+        con.execute(
+            "INSERT INTO coordinate_orders VALUES "
+            "(1,10,'2024-02-01'),(2,20,'2024-02-01'),"
+            "(3,1,'2024-01-01'),(4,2,'2024-01-01')"
+        )
+        assert con.execute(compiled.sql, compiled.params).fetchall() == [
+            (None, 10, None, 10, None),
+            (None, 20, None, 20, None),
+        ]
+    assert compiled.columns == [
+        dimension_name,
+        "sales_current",
+        "sales_prior",
+        "sales_delta",
+        "sales_pct_change",
+    ]
+    assert [(meta.name, meta.masked) for meta in compiled.column_meta] == [
+        (name, index == 0) for index, name in enumerate(compiled.columns)
+    ]
+    assert [output.sql_alias for output in compiled.analysis.outputs] == compiled.columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert compiled.analysis.result is not None
+    ((dimension_id, _direction), (metric_id, _metric_direction)) = compiled.analysis.result.order
+    assert nodes[dimension_id].catalog_ref == "orders.id"
+    assert nodes[nodes[metric_id].operand_ids[0]].catalog_ref == "orders.amount"
+
+
+def test_comparison_measure_order_comes_from_project_not_aggregate_reconstruction() -> None:
+    catalog = _comparison_coordinate_catalog()
+    query = SemanticQuery(
+        measures=["orders.amount", "orders.n"],
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+    )
+    plan = to_logical_plan(query, catalog)
+    assert plan.aggregate is not None
+    # Keep a same-declaration physical expression rewrite while reordering only
+    # Aggregate's declaration list. Project still owns output order and SQL.
+    rewritten = replace(
+        plan,
+        project=replace(
+            plan.project,
+            columns=[
+                replace(col, field=col.field.model_copy(update={"sql": "2 * {o}.amount"}))
+                if col.field_name == "amount" and col.field is not None
+                else col
+                for col in plan.project.columns
+            ],
+        ),
+        aggregate=replace(plan.aggregate, measures=list(reversed(plan.aggregate.measures))),
+    )
+    compiled = compile_plan(rewritten, catalog)
+    with duckdb.connect() as con:
+        con.execute(
+            "CREATE TABLE coordinate_orders(id INTEGER, amount INTEGER, occurred_at TIMESTAMP)"
+        )
+        con.execute(
+            "INSERT INTO coordinate_orders VALUES "
+            "(1,10,'2024-02-01'),(2,20,'2024-02-01'),"
+            "(3,1,'2024-01-01'),(4,2,'2024-01-01')"
+        )
+        assert con.execute(compiled.sql, compiled.params).fetchall() == [
+            (60, 6, 54, 900, 2, 2, 0, 0)
+        ]
+    assert compiled.columns == [
+        f"{measure}_{facet}"
+        for measure in ("amount", "n")
+        for facet in ("current", "prior", "delta", "pct_change")
+    ]
+    assert [meta.storage_type for meta in compiled.column_meta] == [
+        "number",
+        "number",
+        "number",
+        "float",
+        "integer",
+        "integer",
+        "integer",
+        "float",
+    ]
+    assert [output.sql_alias for output in compiled.analysis.outputs] == compiled.columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    for index, reference in ((0, "orders.amount"), (4, "orders.n")):
+        period = nodes[compiled.analysis.outputs[index].node_id]
+        assert nodes[period.operand_ids[0]].catalog_ref == reference
+    changed_declaration = replace(
+        plan, aggregate=replace(plan.aggregate, measures=["orders.amount", "orders.other"])
+    )
+    with pytest.raises(CompileError, match="Aggregate measure declarations.*Project"):
+        compile_plan(changed_declaration, catalog)
 
 
 def test_compare_synthetic_ref_unknown_measure_rejected() -> None:

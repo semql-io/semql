@@ -245,6 +245,9 @@ class _ResolvedFields:
     # emitted as output columns, yet still feed the fan-out guard — a
     # cross-cube operand that fans out must be refused like any measure.
     derived_operand_fields: list[tuple[Cube, Measure]]
+    # Original declarations for view references. Projection copies carry local
+    # output labels; those labels must never stand in for declaration identity.
+    view_declarations: dict[str, tuple[Cube, Measure | Dimension | TimeDimension | Segment]]
     # A view-local label names the output, never the owning time declaration.
     time_output_name: str | None = None
 
@@ -273,9 +276,28 @@ def _filter_field_type(
     return None
 
 
+def resolve_field_declaration(
+    qualified: str,
+    catalog: dict[str, Cube],
+    views_map: dict[str, View],
+) -> tuple[Cube, Measure | Dimension | TimeDimension | Segment]:
+    """Resolve the owning declaration without substituting a view output label."""
+    prefix, local = split(qualified)
+    if prefix in views_map:
+        view = views_map[prefix]
+        if local not in view.fields:
+            raise CompileError(
+                f"View {prefix!r} has no field {local!r}. "
+                f"Known fields on this view: {sorted(view.fields)}."
+            )
+        return resolve_field(view.fields[local], catalog)
+    return resolve_field(qualified, catalog)
+
+
 def _make_view_resolver(
     catalog: dict[str, Cube],
     views_map: dict[str, View],
+    view_declarations: dict[str, tuple[Cube, Measure | Dimension | TimeDimension | Segment]],
 ) -> Callable[[str], tuple[Cube, Measure | Dimension | TimeDimension | Segment]]:
     """Build the per-call view-aware resolver.
 
@@ -291,13 +313,8 @@ def _make_view_resolver(
             ref = parse_qualified_ref(qualified)
             prefix, local = ref.cube, ref.field
             if prefix in views_map:
-                view = views_map[prefix]
-                if local not in view.fields:
-                    raise CompileError(
-                        f"View {prefix!r} has no field {local!r}. "
-                        f"Known fields on this view: {sorted(view.fields)}."
-                    )
-                cube, fld = resolve_field(view.fields[local], catalog)
+                cube, fld = resolve_field_declaration(qualified, catalog, views_map)
+                view_declarations[qualified] = (cube, fld)
                 # Time fields also define routing and population identity.
                 # Their view label is output metadata, not a declaration.
                 if isinstance(fld, TimeDimension):
@@ -357,7 +374,8 @@ def walk_query_fields(
     `_ResolvedFields.touched` includes cubes from every reference that
     *did* resolve, so authorisation / lifecycle / cross-backend checks
     downstream still see partially-resolved queries."""
-    resolve_with_views = _make_view_resolver(catalog, views_map or {})
+    view_declarations: dict[str, tuple[Cube, Measure | Dimension | TimeDimension | Segment]] = {}
+    resolve_with_views = _make_view_resolver(catalog, views_map or {}, view_declarations)
     diagnostics: list[ResolutionDiagnostic] = []
 
     measure_fields: list[tuple[Cube, Measure]] = []
@@ -614,6 +632,20 @@ def walk_query_fields(
             if dep_cube not in touched:
                 touched.append(dep_cube)
 
+    # Alias targets may be the only occurrence of a view reference. Retain its
+    # declaration for analysis without adding an unselected cube to the query.
+    if views_map:
+        for alias, ref in q.aliases.items():
+            if ref in view_declarations:
+                continue
+            try:
+                if not is_qualified(ref) or split(ref)[0] not in views_map:
+                    continue
+                view_declarations[ref] = resolve_field_declaration(ref, catalog, views_map)
+            except ResolveError as exc:
+                alias_error = CompileError(f"aliases[{alias!r}] = {ref!r}: {exc}")
+                diagnostics.append(_diagnostic_from_resolve_exc(ref, alias_error))
+
     resolved = _ResolvedFields(
         measure_fields=measure_fields,
         dim_fields=dim_fields,
@@ -624,6 +656,7 @@ def walk_query_fields(
         segment_resolutions=segment_resolutions,
         touched=touched,
         derived_operand_fields=derived_operand_fields,
+        view_declarations=view_declarations,
         time_output_name=time_output_name,
     )
     return resolved, diagnostics

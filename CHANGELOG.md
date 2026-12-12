@@ -84,6 +84,16 @@ packages version in lockstep. Format loosely follows
   accepted duplicate alias targets and dimension synonyms. Keep comparison
   projection, metadata and semantic ordering aligned; reject collisions between
   dimension aliases and generated comparison facets.
+- Match comparison groups before masking their public dimension values, avoiding
+  cross-products between groups with identical displayed masks. Keep HAVING
+  bindings aligned with emitted metrics and semantic analysis.
+- Regroup native symmetric SUM/COUNT states at the requested bridge grain,
+  including one global result without dimensions. Preserve absent-fact NULLs,
+  apply final masks after grouping and rank/limit the regrouped results.
+- Keep view declarations separate from output labels through logical-plan
+  round-trips. Prevent synonyms from bypassing masks or canonical precedence,
+  and reject aliases targeting unselected same-named fields. Recompile stored
+  logical view plans from the original query and trusted catalog/views.
 - Preserve mapped schemas when every physical partition is pruned and render
   multi-source unions as valid subqueries.
 - Resolve PostgreSQL DB-API physical types through the driver's registry,

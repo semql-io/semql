@@ -230,6 +230,38 @@ def _meta_subquery(cube: Cube, catalog: dict[str, Cube]) -> exp.Subquery:
     return sub
 
 
+def _grouping_literal(expression: exp.Expression) -> bool:
+    """Literal grouping stays a single group even when its output is masked."""
+    return isinstance(expression, (exp.Literal, exp.Null, exp.Boolean)) or (
+        isinstance(expression, (exp.Paren, exp.Neg)) and _grouping_literal(expression.this)
+    )
+
+
+def grouping_coordinate(
+    strategy: DialectStrategy,
+    position: int,
+    expression: exp.Expression,
+) -> exp.Expression:
+    """Disambiguate literals without changing ordinary expression grouping.
+
+    The optional position flag is outside the structural strategy contract.
+    Wrappers need no forwarding method: a CASE expression prevents their
+    literal keys from being interpreted as SELECT ordinals. Explicit opt-outs
+    retain the existing SQL Server / Oracle expression shapes.
+    """
+    if not _grouping_literal(expression):
+        return expression
+    positional = getattr(strategy, "group_by_position", None)
+    if positional is True:
+        return exp.Literal.number(position)
+    if positional is None:
+        return exp.Case(
+            ifs=[exp.If(this=exp.Boolean(this=True), true=expression)],
+            default=expression.copy(),
+        )
+    return expression
+
+
 class _StdSqlDialect:
     """Shared base for backends whose dialect is handled correctly by
     sqlglot's stock renderer — Postgres, DuckDB, BigQuery, Snowflake.
@@ -241,6 +273,7 @@ class _StdSqlDialect:
     the ``LIKE`` semantics survive the BigQuery transpile."""
 
     dialect: Dialect  # set by subclass
+    group_by_position = True
 
     def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
         return placeholder_for(name, dim_type, self.dialect)
@@ -664,6 +697,7 @@ class SqlServerDialect(_TranspilingSqlDialect):
     before relying on it."""
 
     dialect = Dialect.SQLSERVER
+    group_by_position = False
 
 
 class MySqlDialect(_TranspilingSqlDialect):
@@ -683,6 +717,7 @@ class OracleDialect(_TranspilingSqlDialect):
     on it."""
 
     dialect = Dialect.ORACLE
+    group_by_position = False
 
 
 class ClickHouseDialect:
@@ -692,6 +727,7 @@ class ClickHouseDialect:
     ``positionCaseInsensitive``."""
 
     dialect = Dialect.CLICKHOUSE
+    group_by_position = True
 
     def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
         return placeholder_for(name, dim_type, Dialect.CLICKHOUSE)
@@ -794,6 +830,7 @@ class MetaDialect:
     (rare) cases the compiler emits one against a META cube."""
 
     dialect = Dialect.META
+    group_by_position = True
 
     def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
         return placeholder_for(name, dim_type, Dialect.META)

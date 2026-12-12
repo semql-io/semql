@@ -17,7 +17,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 import pytest
-from semql import Cube, DecimalLiteral, Dimension, Filter, Measure, SemanticQuery, TimeWindow
+from semql import Cube, DecimalLiteral, Dimension, Filter, Measure, SemanticQuery, TimeWindow, View
 from semql.backend import (
     ClickHouseDialect,
     DialectStrategy,
@@ -26,7 +26,7 @@ from semql.backend import (
     SqlResolver,
 )
 from semql.compile import compile_query
-from semql.model import Dialect, WeekStartLiteral
+from semql.model import Dialect, DimTypeLiteral, WeekStartLiteral
 from sqlglot import exp
 
 
@@ -376,6 +376,48 @@ def test_clickhouse_extreme_decimal_exponents_have_bounded_compile_refusals() ->
         check=True,
         timeout=8,
     )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "dim_type", "value"),
+    [
+        ("0", "number", 0),
+        ("-7", "number", -7),
+        ("(3)", "number", 3),
+        ("'bucket'", "string", "bucket"),
+        ("TRUE", "bool", True),
+        ("FALSE", "bool", False),
+        ("NULL", "number", None),
+    ],
+)
+def test_structural_wrapper_keeps_literal_grouping_nonordinal(
+    empty: bool, sql: str, dim_type: DimTypeLiteral, value: object
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    catalog = _orders_catalog()
+    catalog["orders"] = catalog["orders"].model_copy(
+        update={
+            "table": "orders",
+            "dimensions": [Dimension(name="bucket", sql=sql, type=dim_type)],
+            "base_predicate": "1 = 0" if empty else None,
+        }
+    )
+    rec = RecordingDialect(PostgresDialect())
+    compiled = compile_query(
+        SemanticQuery(dimensions=["public.bucket"], measures=["orders.count"]),
+        catalog,
+        views={"public": View(name="public", fields={"bucket": "orders.bucket"})},
+        dialects=_as_dialect_map(rec),
+    )
+    # This is an in-process SQL oracle; native PostgreSQL coverage lives in
+    # test_semantic_backend_conformance, not a DuckDB stand-in claim.
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE orders(id INTEGER)")
+        con.execute("INSERT INTO orders VALUES (1),(2),(3)")
+        assert con.execute(compiled.sql, compiled.params).fetchall() == (
+            [] if empty else [(value, 3)]
+        )
 
 
 def test_unknown_value_aliased_for_lint() -> None:

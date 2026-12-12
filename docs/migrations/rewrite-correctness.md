@@ -56,6 +56,45 @@ facets; conflicting aliases now fail compilation. Canonical dimension names and
 unambiguous synonyms remain valid comparison order references. SQL ordering and
 semantic analysis use the same resolved comparison output coordinate.
 
+## Logical-plan view projections
+
+`ColumnRef.field_name` and `field` identify the underlying catalog declaration;
+`alias` names the output. The optional `input_ref` retains the original view
+reference when needed for a lossless plan-to-query round-trip. Non-view
+constructors retain their existing defaults.
+
+Recompile previously stored logical view plans from the original semantic query
+and trusted catalog/views. Their old view-local field labels do not reliably
+identify the owning declaration; guessing names is not a migration. Rebuild
+logical view plans whenever their view mappings change; mismatched or unresolved
+stored view references now fail compilation. This is separate from the federation
+artifact upgrade above. Logical plans remain privileged host inputs, not an
+untrusted query interface.
+
+HAVING, ordering and ranking bind aliases to their selected declarations,
+including view targets used only by an alias. Their emitted coordinates and
+semantic analysis remain aligned when multiple alias names target one field.
+Literal view dimensions preserve one populated group and no empty group,
+without confusing constants with GROUP BY positions. Nonliteral expression
+grouping retains `group_by_alias=False`, including with wrapped strategies.
+
+Comparison periods match their internal grouping keys before masking the public
+dimension values. Distinct groups that share the same displayed mask no longer
+cross-multiply during period matching.
+
+## Native symmetric output grain
+
+Native symmetric SUM/COUNT states now regroup at the requested bridge grain.
+Distinct bridge identities with the same selected attributes contribute to one
+group; without dimensions there is one global aggregate. Independent fact
+filters, authorization and observed-fact/bridge membership are preserved.
+An absent fact's partial COUNT remains NULL, not implicitly zero-filled.
+
+Masks apply to final grouped metric outputs, including custom constants and
+empty inputs, without fetching protected inputs solely to produce a mask.
+Ranking, ordering and limits apply after regrouping. This does not add
+non-additive symmetric aggregation or change existing AVG fallback behavior.
+
 ## Predicate and authorization contracts
 
 Automatic semi-join planning now requires the same predicate-equivalence and

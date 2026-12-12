@@ -8,8 +8,9 @@ by serialization, not stable identifiers across compilations.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -243,8 +244,43 @@ def build_analysis(
     applied_rollup: str | None = None,
     physical_sources_hit: tuple[str, ...] = (),
     _resolved_output_order: tuple[tuple[str, str], ...] | None = None,
+    _resolved_rank_outputs: Mapping[str, str] | None = None,
+    _resolved_having_outputs: Mapping[str, str] | None = None,
+    _resolved_project_aliases: Mapping[tuple[str, str, str], str] | None = None,
 ) -> SemanticAnalysis:
     """Project resolved logical origins to an artifact-local semantic graph."""
+    if resolved_fields.view_declarations:
+        # Output labels live in Project.alias. Semantic nodes retain the
+        # declaration selected through the authoritative view mapping.
+        declarations = resolved_fields.view_declarations
+        derived_refs = [
+            operand for derived in query.derived_measures for operand in derived.operands
+        ]
+        resolved_fields = replace(
+            resolved_fields,
+            dim_fields=[
+                cast(tuple[Cube, Dimension], declarations.get(ref, pair))
+                for ref, pair in zip(query.dimensions, resolved_fields.dim_fields, strict=True)
+            ],
+            measure_fields=[
+                cast(tuple[Cube, Measure], declarations.get(ref, pair))
+                for ref, pair in zip(query.measures, resolved_fields.measure_fields, strict=True)
+            ],
+            derived_operand_fields=[
+                cast(tuple[Cube, Measure], declarations.get(ref, pair))
+                for ref, pair in zip(
+                    derived_refs, resolved_fields.derived_operand_fields, strict=True
+                )
+            ],
+            filter_resolutions=[
+                (predicate, *declarations.get(predicate.dimension, (cube, field)))
+                for predicate, cube, field in resolved_fields.filter_resolutions
+            ],
+            where_leaf_resolutions={
+                ref: declarations.get(ref, pair)
+                for ref, pair in resolved_fields.where_leaf_resolutions.items()
+            },
+        )
     next_node = 1
     bindings: list[SemanticBinding] = []
 
@@ -722,7 +758,7 @@ def build_analysis(
 
     aliases: dict[str, str] = {}
     for alias, target in query.aliases.items():
-        target_field = fields.get(target)
+        target_field = resolved_fields.view_declarations.get(target) or fields.get(target)
         if target_field is None and is_qualified(target):
             owner, name = split(target)
             alias_cube = next(
@@ -762,8 +798,19 @@ def build_analysis(
     for col in plan.project.columns:
         ref = f"{col.cube.name}.{col.field_name}"
         node_id = add_field(ref, "output")
-        add_output(ref, base_projection_alias(ref, col.alias), node_id, node_id)
-        if col.kind == "measure":
+        output_alias = (
+            _resolved_project_aliases[
+                (
+                    col.cube.name,
+                    col.field_name,
+                    col.field.kind if col.field is not None else col.kind,
+                )
+            ]
+            if _resolved_project_aliases is not None
+            else base_projection_alias(ref, col.alias)
+        )
+        add_output(ref, output_alias, node_id, node_id)
+        if isinstance(col.field, Measure):
             names = measure_names_by_node.setdefault(node_id, set())
             names.update((ref, col.field_name, col.alias))
             having_targets.update({name: node_id for name in names})
@@ -865,8 +912,15 @@ def build_analysis(
 
     having_predicate_ids: list[str] = []
     nodes_by_id = {node.node_id: node for node in nodes}
+    alias_to_node = {output.sql_alias: output.node_id for output in outputs}
     for predicate in query.having:
-        target_id = having_targets.get(predicate.dimension)
+        # Native emission already resolved aggregate expressions and output
+        # aliases, including view labels and qualified-looking alias chains.
+        target_id = (
+            alias_to_node[_resolved_having_outputs[predicate.dimension]]
+            if _resolved_having_outputs is not None
+            else having_targets.get(predicate.dimension)
+        )
         if target_id is None:
             raise ValueError(
                 f"Semantic graph has no resolved predicate field for {predicate.dimension!r}."
@@ -898,7 +952,6 @@ def build_analysis(
                 "time_bucket",
             )
         )
-    alias_to_node = {output.sql_alias: output.node_id for output in outputs}
     ref_to_node = {
         node.catalog_ref: node.node_id
         for node in nodes
@@ -912,6 +965,12 @@ def build_analysis(
     }
     output_refs.update(zip(query.dimensions, grain_ids, strict=False))
     output_refs.update((ref, ids[ref]) for ref in query.measures)
+    for cube, field in resolved_fields.dim_fields:
+        dimension_node_id = output_refs.get(f"{cube.name}.{field.name}")
+        if dimension_node_id is not None:
+            for synonym in field.aliases:
+                if field_reference_matches(synonym, cube, field):
+                    output_refs[f"{cube.name}.{synonym}"] = dimension_node_id
     if query.time_dimension is not None and query.time_dimension.granularity is not None:
         output_refs[query.time_dimension.dimension] = grain_ids[-1]
     selected_order_fields: list[tuple[Cube, Measure | Dimension | TimeDimension]] | None = None
@@ -1017,6 +1076,8 @@ def build_analysis(
     if query.rank is not None:
 
         def ranking_node(ref: str) -> str:
+            if _resolved_rank_outputs is not None:
+                return alias_to_node[_resolved_rank_outputs[ref]]
             canonical = aliases.get(ref, ref)
             node_id = alias_to_node.get(ref) or output_refs.get(canonical)
             if node_id is None:

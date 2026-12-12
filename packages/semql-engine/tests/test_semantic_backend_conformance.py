@@ -20,6 +20,7 @@ import uuid
 from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
+from types import SimpleNamespace
 from typing import Any, Literal, LiteralString, cast
 
 import duckdb
@@ -52,6 +53,7 @@ from semql import (
     compile_query,
 )
 from semql.backend import ClickHouseDialect, DialectStrategy
+from semql.backend import dialect_for as backend_dialect_for
 from semql.cohort import (
     Cohort,
     CohortComparison,
@@ -1378,6 +1380,1772 @@ def test_interleaved_symmetric_measures_preserve_identity_rows_metadata_and_clau
         ]
     else:
         assert result.analysis.result.order == ()
+
+
+def _native_symmetric_grain_catalog(backend: _Backend) -> dict[str, Cube]:
+    regions = Cube(
+        name="regions",
+        table=f"{backend.prefix}regions",
+        alias="r",
+        dialect=backend.dialect,
+        primary_key="id",
+        security_sql="{r}.id <> {ctx.hidden_region}",
+        security_ctx_keys=["hidden_region"],
+        dimensions=[
+            Dimension(
+                name="label",
+                sql="{r}.label",
+                type="string",
+                aliases=["territory"],
+                display_name="Region",
+            )
+        ],
+    )
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        security_sql="{e}.region <> {ctx.excluded_event_region}",
+        security_ctx_keys=["excluded_event_region"],
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        measures=[
+            Measure(name="amount", sql="{e}.amount", agg="sum", display_name="Revenue"),
+            Measure(name="n", sql="*", agg="count", display_name="Orders", unit="count"),
+        ],
+        joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+    )
+    worklog = Cube(
+        name="worklog",
+        table=f"{backend.prefix}worklog",
+        alias="w",
+        dialect=backend.dialect,
+        security_sql="{w}.region <> {ctx.excluded_work_region}",
+        security_ctx_keys=["excluded_work_region"],
+        dimensions=[
+            Dimension(name="region", sql="{w}.region", type="string"),
+            Dimension(name="hours_input", sql="{w}.hours", type="number"),
+        ],
+        measures=[
+            Measure(name="hours", sql="{w}.hours", agg="sum", display_name="Effort", unit="hours"),
+            Measure(name="n", sql="*", agg="count", display_name="Entries", unit="count"),
+        ],
+        joins=[Join(to="regions", on="{w}.region = {r}.id", relationship="many_to_one")],
+    )
+    return {cube.name: cube for cube in (regions, events, worklog)}
+
+
+@pytest.fixture(scope="module")
+def coordinate_catalog(backend: _Backend) -> dict[str, Cube]:
+    table = backend.prefix + "coordinate_closure"
+    backend.setup(
+        f"CREATE TABLE {table} "
+        "(id Int32, name String, amount Float64, occurred_at DateTime) ENGINE=Memory"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else f"CREATE TABLE {table} "
+        "(id INTEGER, name VARCHAR, amount DOUBLE PRECISION, occurred_at TIMESTAMP)"
+    )
+    backend.setup(
+        f"INSERT INTO {table} VALUES "
+        "(1,'Z',10,'2024-02-01'),(2,'A',20,'2024-02-01'),"
+        "(3,'Z',1,'2024-01-01'),(4,'A',2,'2024-01-01')"
+    )
+    return {
+        "orders": Cube(
+            name="orders",
+            table=table,
+            alias="o",
+            dialect=backend.dialect,
+            dimensions=[
+                Dimension(name="id", sql="{o}.id", type="number"),
+                Dimension(
+                    name="name",
+                    sql="{o}.name",
+                    type="string",
+                    required_roles=["reader"],
+                    mask_roles=["reader"],
+                ),
+            ],
+            measures=[
+                Measure(name="amount", sql="{o}.amount", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+            ],
+            time_dimensions=[TimeDimension(name="at", sql="{o}.occurred_at")],
+        )
+    }
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("spelling", ["canonical", "view", "alias"])
+@pytest.mark.parametrize("population", ["both", "current-only", "prior-only", "empty"])
+@pytest.mark.parametrize("mask", [None, "'REDACTED'"])
+def test_native_masked_comparison_joins_private_groups_before_public_masks(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    spelling: str,
+    population: str,
+    mask: str | None,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "dimensions": [
+                    orders.dimensions[0],
+                    orders.dimensions[1].model_copy(update={"mask_value": mask}),
+                ]
+            }
+        )
+    }
+    views = {"public": View(name="public", fields={"safe_name": "orders.name"})}
+    dimension = "orders.name" if spelling == "canonical" else "public.safe_name"
+    current_range = (
+        ("2024-02-01", "2024-03-01")
+        if population in ("both", "current-only")
+        else ("2024-03-01", "2024-04-01")
+    )
+    prior_range = (
+        ("2024-01-01", "2024-02-01")
+        if population in ("both", "prior-only")
+        else ("2023-12-01", "2024-01-01")
+    )
+    query = SemanticQuery(
+        dimensions=[dimension],
+        measures=["orders.amount"],
+        aliases={"area": dimension} if spelling == "alias" else {},
+        time_dimension=TimeWindow(dimension="orders.at", range=current_range),
+        compare=CompareWindow(mode="explicit", range=prior_range),
+    )
+    viewer = AuthContext(viewer_id="comparison-reader", roles=["reader"])
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            viewer=viewer,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer)
+    )
+    # Independent complete-bag oracle, keyed by underlying entity values and
+    # masked only after matching the two period populations.
+    source = [
+        ("Z", 10, "2024-02-01"),
+        ("A", 20, "2024-02-01"),
+        ("Z", 1, "2024-01-01"),
+        ("A", 2, "2024-01-01"),
+    ]
+    current: dict[str, int] = {}
+    prior: dict[str, int] = {}
+    for name, amount, day in source:
+        if current_range[0] <= day < current_range[1]:
+            current[name] = current.get(name, 0) + amount
+        if prior_range[0] <= day < prior_range[1]:
+            prior[name] = prior.get(name, 0) + amount
+    public_value = None if mask is None else "REDACTED"
+    expected = Counter(
+        (
+            public_value,
+            current.get(name),
+            prior.get(name),
+            current.get(name, 0) - prior.get(name, 0),
+            (current.get(name, 0) - prior[name]) * 100.0 / prior[name]
+            if name in current and prior.get(name, 0) > 0
+            else None,
+        )
+        for name in current.keys() | prior.keys()
+    )
+    actual = backend.adapter.execute(compiled.sql, compiled.params)
+    assert Counter(actual.rows) == expected
+    dimension_column = (
+        "area" if spelling == "alias" else "name" if spelling == "canonical" else "safe_name"
+    )
+    assert (
+        actual.columns
+        == compiled.columns
+        == [
+            dimension_column,
+            "amount_current",
+            "amount_prior",
+            "amount_delta",
+            "amount_pct_change",
+        ]
+    )
+    assert [(meta.name, meta.masked) for meta in compiled.column_meta] == [
+        (name, index == 0) for index, name in enumerate(compiled.columns)
+    ]
+    assert [output.sql_alias for output in compiled.analysis.outputs] == compiled.columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert nodes[compiled.analysis.outputs[0].node_id].catalog_ref == "orders.name"
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+def test_native_symmetric_expression_grouping_keeps_fact_source_coordinates(
+    backend: _Backend, entrypoint: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    query = SemanticQuery(
+        dimensions=["regions.label"],
+        measures=["events.amount", "events.n", "worklog.hours", "worklog.n"],
+        filters=[Filter(dimension="regions.label", op="eq", values=["Shared"])],
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog), catalog, group_by_alias=False, context=context
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, group_by_alias=False, context=context)
+    )
+    assert backend.adapter.execute(compiled.sql, compiled.params).rows == [("Shared", 150, 4, 8, 1)]
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "dim_type", "value"),
+    [
+        ("0", "number", 0),
+        ("-7", "number", -7),
+        ("(3)", "number", 3),
+        ("'bucket'", "string", "bucket"),
+        ("TRUE", "bool", True),
+        ("FALSE", "bool", False),
+        ("NULL", "number", None),
+    ],
+)
+def test_native_structural_dialect_wrapper_preserves_literal_group_populations(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    empty: bool,
+    sql: str,
+    dim_type: DimTypeLiteral,
+    value: object,
+) -> None:
+    catalog = {
+        "orders": coordinate_catalog["orders"].model_copy(
+            update={
+                "dimensions": [Dimension(name="bucket", sql=sql, type=dim_type)],
+                "base_predicate": "1 = 0" if empty else None,
+            }
+        )
+    }
+    views = {"public": View(name="public", fields={"bucket": "orders.bucket"})}
+    query = SemanticQuery(dimensions=["public.bucket"], measures=["orders.n"])
+    inner = backend_dialect_for(backend.dialect)
+    # The existing structural contract, deliberately without the optional
+    # group_by_position flag, as in RecordingDialect(PostgresDialect()).
+    wrapper = cast(
+        DialectStrategy,
+        SimpleNamespace(
+            dialect=inner.dialect,
+            placeholder=inner.placeholder,
+            trunc=inner.trunc,
+            emit_null_safe_eq=inner.emit_null_safe_eq,
+            emit_contains=inner.emit_contains,
+            emit_source=inner.emit_source,
+        ),
+    )
+    overrides = {backend.dialect: wrapper}
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            dialects=overrides,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, dialects=overrides)
+    )
+    assert backend.adapter.execute(compiled.sql, compiled.params).rows == (
+        [] if empty else [(value, 4)]
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "orders.amount",
+        "public.turnover",
+        "turnover",
+        "sales",
+        "chain-sum",
+        "chain-count",
+        "compare.turnover.delta",
+        "compare.sales.delta",
+        "sales_delta",
+    ],
+)
+def test_native_having_analysis_uses_the_emitted_output_binding(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    reference: str,
+) -> None:
+    views = {"public": View(name="public", fields={"turnover": "orders.amount"})}
+    chained = reference.startswith("chain-")
+    comparison = reference.startswith("compare.") or reference == "sales_delta"
+    target = "orders.amount" if reference == "chain-count" else "sales" if chained else reference
+    query = SemanticQuery(
+        measures=["public.turnover", "orders.n"],
+        aliases=(
+            {"orders.amount": "orders.n", "sales": "public.turnover"}
+            if chained
+            else {"sales": "public.turnover"}
+        ),
+        having=[
+            Filter(dimension=target, op="gt", values=[2 if reference == "chain-count" else 10])
+        ],
+        time_dimension=(
+            TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01"))
+            if comparison
+            else None
+        ),
+        compare=(
+            CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01"))
+            if comparison
+            else None
+        ),
+    )
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, coordinate_catalog, views=views),
+            coordinate_catalog,
+            views=views,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, coordinate_catalog, views=views)
+    )
+    rows = backend.adapter.execute(compiled.sql, compiled.params).rows
+    assert rows == ([(30, 3, 27, 900, 2, 2, 0, 0)] if comparison else [(33, 4)])
+    assert [output.sql_alias for output in compiled.analysis.outputs] == compiled.columns
+    assert compiled.analysis.result is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    (predicate_id,) = compiled.analysis.result.predicate_ids
+    target_node = nodes[nodes[predicate_id].operand_ids[0]]
+    if comparison:
+        assert target_node.kind == "comparison" and target_node.period_role == "delta"
+        current = nodes[target_node.operand_ids[0]]
+        assert nodes[current.operand_ids[0]].catalog_ref == "orders.amount"
+    else:
+        assert target_node.catalog_ref == (
+            "orders.n" if reference == "chain-count" else "orders.amount"
+        )
+
+
+def test_native_stored_view_coordinate_change_refuses_before_raw_ordering(
+    backend: _Backend, coordinate_catalog: dict[str, Cube]
+) -> None:
+    views = {
+        "public": View(name="public", fields={"safe_name": "orders.name", "name": "orders.name"})
+    }
+    query = SemanticQuery(
+        dimensions=["orders.id", "public.safe_name"],
+        ungrouped=True,
+        order=[("orders.name", "asc"), ("orders.id", "asc")],
+        limit=1,
+    )
+    viewer = AuthContext(viewer_id="coordinate-reader", roles=["reader"])
+    plan = to_logical_plan(query, coordinate_catalog, views=views)
+    control = compile_plan(plan, coordinate_catalog, views=views, viewer=viewer)
+    assert backend.adapter.execute(control.sql, control.params).rows == [(1, None)]
+    assert control.columns == ["id", "safe_name"]
+    assert [(meta.name, meta.masked) for meta in control.column_meta] == [
+        ("id", False),
+        ("safe_name", True),
+    ]
+    assert [output.sql_alias for output in control.analysis.outputs] == control.columns
+    altered = dataclasses.replace(
+        plan,
+        project=dataclasses.replace(
+            plan.project,
+            columns=[
+                dataclasses.replace(col, input_ref="public.name") if col.input_ref else col
+                for col in plan.project.columns
+            ],
+        ),
+    )
+    with pytest.raises(CompileError, match="output coordinate.*Recompile"):
+        compile_plan(altered, coordinate_catalog, views=views, viewer=viewer)
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize(
+    "coordinate_case", ["metric-name", "private-label", "private-output-alias", "prefixed-label"]
+)
+@pytest.mark.parametrize("mask", [None, "'REDACTED'"])
+def test_native_comparison_private_keys_cannot_become_public_metrics(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    coordinate_case: str,
+    mask: str | None,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "dimensions": [
+                    orders.dimensions[0].model_copy(
+                        update={
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": mask,
+                        }
+                    ),
+                    orders.dimensions[1],
+                ]
+            }
+        )
+    }
+    label = (
+        "_semql_compare_column_0"
+        if coordinate_case == "private-label"
+        else "orders_amount"
+        if coordinate_case == "prefixed-label"
+        else "amount"
+    )
+    views = {"public": View(name="public", fields={label: "orders.id"})}
+    query = SemanticQuery(
+        dimensions=[f"public.{label}"],
+        measures=["orders.amount"],
+        aliases=(
+            {"_semql_compare_column_0": "orders.amount"}
+            if coordinate_case == "private-output-alias"
+            else {}
+        ),
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+    )
+    viewer = AuthContext(viewer_id="private-coordinate-reader", roles=["reader"])
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            viewer=viewer,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer)
+    )
+    source = [
+        (1, 10, "2024-02-01"),
+        (2, 20, "2024-02-01"),
+        (3, 1, "2024-01-01"),
+        (4, 2, "2024-01-01"),
+    ]
+    current: dict[int, int] = {}
+    prior: dict[int, int] = {}
+    for identity, amount, day in source:
+        if "2024-02-01" <= day < "2024-03-01":
+            current[identity] = current.get(identity, 0) + amount
+        if "2024-01-01" <= day < "2024-02-01":
+            prior[identity] = prior.get(identity, 0) + amount
+    public_mask = None if mask is None else "REDACTED"
+    expected = Counter(
+        (
+            public_mask,
+            current.get(identity),
+            prior.get(identity),
+            current.get(identity, 0) - prior.get(identity, 0),
+            (current[identity] - prior[identity]) * 100.0 / prior[identity]
+            if identity in current and prior.get(identity, 0) > 0
+            else None,
+        )
+        for identity in current.keys() | prior.keys()
+    )
+    actual = backend.adapter.execute(compiled.sql, compiled.params)
+    assert Counter(actual.rows) == expected
+    dimension_name = "orders_amount" if label == "amount" else label
+    measure_name = "orders_amount" if label == "amount" else "amount"
+    if coordinate_case == "private-output-alias":
+        measure_name = "_semql_compare_column_0"
+    expected_columns = [dimension_name] + [
+        f"{measure_name}_{facet}" for facet in ("current", "prior", "delta", "pct_change")
+    ]
+    assert actual.columns == compiled.columns == expected_columns
+    assert [(meta.name, meta.kind, meta.masked) for meta in compiled.column_meta] == [
+        (name, "dimension" if index == 0 else "computed", index == 0)
+        for index, name in enumerate(expected_columns)
+    ]
+    assert compiled.column_meta[0].storage_type == "number"
+    assert [output.sql_alias for output in compiled.analysis.outputs] == expected_columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert nodes[compiled.analysis.outputs[0].node_id].catalog_ref == "orders.id"
+    for output in compiled.analysis.outputs[1:3]:
+        period = nodes[output.node_id]
+        assert nodes[period.operand_ids[0]].catalog_ref == "orders.amount"
+
+
+def test_native_comparison_rejects_grouping_retarget_before_private_projection(
+    backend: _Backend, coordinate_catalog: dict[str, Cube]
+) -> None:
+    views = {"public": View(name="public", fields={"name": "orders.id"})}
+    query = SemanticQuery(
+        dimensions=["orders.name"],
+        measures=["orders.amount"],
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+    )
+    viewer = AuthContext(viewer_id="retarget-reader", roles=["reader"])
+    plan = to_logical_plan(query, coordinate_catalog, views=views)
+    plan = dataclasses.replace(
+        plan,
+        project=dataclasses.replace(
+            plan.project,
+            columns=[
+                dataclasses.replace(
+                    col, field=col.field.model_copy(update={"sql": "LOWER({o}.name)"})
+                )
+                if col.kind == "dimension" and col.field is not None
+                else col
+                for col in plan.project.columns
+            ],
+        ),
+    )
+    control = compile_plan(plan, coordinate_catalog, views=views, viewer=viewer)
+    assert Counter(backend.adapter.execute(control.sql, control.params).rows) == Counter(
+        [(None, 10, 1, 9, 900), (None, 20, 2, 18, 900)]
+    )
+    assert control.column_meta[0].masked
+    assert control.analysis.result is not None
+    nodes = {node.node_id: node for node in control.analysis.nodes}
+    assert [nodes[node_id].catalog_ref for node_id in control.analysis.result.grain_node_ids] == [
+        "orders.name"
+    ]
+    assert plan.aggregate is not None
+    altered = dataclasses.replace(
+        plan, aggregate=dataclasses.replace(plan.aggregate, group_by=["public.name"])
+    )
+    with pytest.raises(CompileError, match="Aggregate grouping declarations.*Project"):
+        compile_plan(altered, coordinate_catalog, views=views, viewer=viewer)
+
+
+def test_native_view_projection_and_qualified_clause_alias_have_distinct_bindings(
+    backend: _Backend, coordinate_catalog: dict[str, Cube]
+) -> None:
+    views = {"public": View(name="public", fields={"safe_name": "orders.name"})}
+    query = SemanticQuery(
+        dimensions=["public.safe_name"],
+        measures=["orders.amount"],
+        aliases={"public.safe_name": "orders.amount"},
+        order=[("public.safe_name", "desc")],
+    )
+    viewer = AuthContext(viewer_id="shadow-reader", roles=["reader"])
+    direct = compile_query(query, coordinate_catalog, views=views, viewer=viewer)
+    restored = compile_plan(
+        to_logical_plan(query, coordinate_catalog, views=views),
+        coordinate_catalog,
+        views=views,
+        viewer=viewer,
+    )
+    for compiled in (direct, restored):
+        assert backend.adapter.execute(compiled.sql, compiled.params).rows == [
+            (None, 22),
+            (None, 11),
+        ]
+    assert restored.columns == direct.columns == ["safe_name", "public.safe_name"]
+    assert restored.column_meta == direct.column_meta
+    assert restored.analysis == direct.analysis
+    assert direct.column_meta[0].masked and not direct.column_meta[1].masked
+    assert [output.sql_alias for output in direct.analysis.outputs] == direct.columns
+    assert direct.analysis.result is not None
+    nodes = {node.node_id: node for node in direct.analysis.nodes}
+    ((ordered_id, direction),) = direct.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "orders.amount" and direction == "desc"
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize(
+    "alias_case", ["separate", "measure-only", "dimension-only", "last-wins", "qualified"]
+)
+def test_native_comparison_role_bound_aliases_keep_masks_metrics_and_clauses_coherent(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    alias_case: str,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "dimensions": [
+                    orders.dimensions[0].model_copy(
+                        update={"required_roles": ["reader"], "mask_roles": ["reader"]}
+                    ),
+                    orders.dimensions[1],
+                ]
+            }
+        )
+    }
+    views = {"public": View(name="public", fields={"amount": "orders.id"})}
+    if alias_case == "measure-only":
+        aliases = {"sales": "orders.amount"}
+        dimension_name, measure_name = "orders_amount", "sales"
+        dimension_ref, metric_ref = "public.amount", "compare.amount.current"
+    elif alias_case == "dimension-only":
+        aliases = {"area": "public.amount"}
+        dimension_name, measure_name = "area", "orders_amount"
+        dimension_ref, metric_ref = "area", "compare.orders_amount.current"
+    elif alias_case == "last-wins":
+        aliases = {
+            "early_area": "public.amount",
+            "area": "orders.id",
+            "early_sales": "orders.amount",
+            "sales": "orders.amount",
+        }
+        dimension_name, measure_name = "area", "sales"
+        dimension_ref, metric_ref = "early_area", "compare.early_sales.current"
+    elif alias_case == "qualified":
+        aliases = {"orders.amount": "public.amount", "public.amount": "orders.amount"}
+        dimension_name, measure_name = "orders.amount", "public.amount"
+        dimension_ref, metric_ref = "orders.amount", "public.amount_current"
+    else:
+        aliases = {"area": "public.amount", "sales": "orders.amount"}
+        dimension_name, measure_name = "area", "sales"
+        dimension_ref, metric_ref = "area", "compare.sales.current"
+    query = SemanticQuery(
+        dimensions=["public.amount"],
+        measures=["orders.amount"],
+        aliases=aliases,
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+        having=[Filter(dimension=metric_ref, op="gt", values=[5])],
+        order=[(dimension_ref, "asc"), (metric_ref, "asc")],
+    )
+    viewer = AuthContext(viewer_id="role-coordinate-reader", roles=["reader"])
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            viewer=viewer,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer)
+    )
+    # The two selected IDs have SUM inputs 10 and 20, not protected ID values
+    # 1 and 2. HAVING removes prior-only IDs; the mask is applied after matching.
+    assert backend.adapter.execute(compiled.sql, compiled.params).rows == [
+        (None, 10, None, 10, None),
+        (None, 20, None, 20, None),
+    ]
+    expected_columns = [dimension_name] + [
+        f"{measure_name}_{facet}" for facet in ("current", "prior", "delta", "pct_change")
+    ]
+    assert compiled.columns == expected_columns
+    assert [(meta.name, meta.kind, meta.masked) for meta in compiled.column_meta] == [
+        (name, "dimension" if index == 0 else "computed", index == 0)
+        for index, name in enumerate(expected_columns)
+    ]
+    assert [output.sql_alias for output in compiled.analysis.outputs] == expected_columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert compiled.analysis.result is not None
+    ((dimension_id, _direction), (metric_id, _metric_direction)) = compiled.analysis.result.order
+    assert nodes[dimension_id].catalog_ref == "orders.id"
+    assert nodes[nodes[metric_id].operand_ids[0]].catalog_ref == "orders.amount"
+    (predicate_id,) = compiled.analysis.result.predicate_ids
+    current = nodes[nodes[predicate_id].operand_ids[0]]
+    assert current.period_role == "current"
+    assert nodes[current.operand_ids[0]].catalog_ref == "orders.amount"
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize("custom_aliases", [False, True])
+@pytest.mark.parametrize("physical_rewrite", [False, True])
+def test_native_comparison_reordered_aggregate_measures_retain_project_bindings(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    through_view: bool,
+    custom_aliases: bool,
+    physical_rewrite: bool,
+) -> None:
+    views = {"public": View(name="public", fields={"turnover": "orders.amount"})}
+    amount_ref = "public.turnover" if through_view else "orders.amount"
+    amount_name = "sales" if custom_aliases else "turnover" if through_view else "amount"
+    count_name = "observations" if custom_aliases else "n"
+    query = SemanticQuery(
+        measures=[amount_ref, "orders.n"],
+        aliases={"sales": "orders.amount", "observations": "orders.n"} if custom_aliases else {},
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+        having=[Filter(dimension="compare.n.current", op="eq", values=[2])],
+        order=[(f"compare.{amount_name}.current", "asc")],
+    )
+    plan = to_logical_plan(query, coordinate_catalog, views=views)
+    assert plan.aggregate is not None
+    if physical_rewrite:
+        plan = dataclasses.replace(
+            plan,
+            project=dataclasses.replace(
+                plan.project,
+                columns=[
+                    dataclasses.replace(
+                        projection,
+                        field=projection.field.model_copy(update={"sql": "2 * {o}.amount"}),
+                    )
+                    if projection.field_name == "amount" and projection.field is not None
+                    else projection
+                    for projection in plan.project.columns
+                ],
+            ),
+        )
+    assert plan.aggregate is not None
+    plan = dataclasses.replace(
+        plan,
+        aggregate=dataclasses.replace(
+            plan.aggregate, measures=list(reversed(plan.aggregate.measures))
+        ),
+    )
+    compiled = compile_plan(plan, coordinate_catalog, views=views)
+    factor = 2 if physical_rewrite else 1
+    assert backend.adapter.execute(compiled.sql, compiled.params).rows == [
+        (30 * factor, 3 * factor, 27 * factor, 900, 2, 2, 0, 0)
+    ]
+    expected_columns = [
+        f"{measure}_{facet}"
+        for measure in (amount_name, count_name)
+        for facet in ("current", "prior", "delta", "pct_change")
+    ]
+    assert compiled.columns == expected_columns
+    assert [meta.name for meta in compiled.column_meta] == expected_columns
+    assert [meta.storage_type for meta in compiled.column_meta] == [
+        "number",
+        "number",
+        "number",
+        "float",
+        "integer",
+        "integer",
+        "integer",
+        "float",
+    ]
+    assert [output.sql_alias for output in compiled.analysis.outputs] == expected_columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    for index, reference in ((0, "orders.amount"), (4, "orders.n")):
+        period = nodes[compiled.analysis.outputs[index].node_id]
+        assert nodes[period.operand_ids[0]].catalog_ref == reference
+    assert compiled.analysis.result is not None
+    ((ordered_id, _direction),) = compiled.analysis.result.order
+    assert nodes[nodes[ordered_id].operand_ids[0]].catalog_ref == "orders.amount"
+    (predicate_id,) = compiled.analysis.result.predicate_ids
+    current = nodes[nodes[predicate_id].operand_ids[0]]
+    assert nodes[current.operand_ids[0]].catalog_ref == "orders.n"
+
+
+def test_native_comparison_measure_retarget_is_a_typed_plan_refusal(
+    backend: _Backend, coordinate_catalog: dict[str, Cube]
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    *orders.measures,
+                    Measure(name="other", sql="{o}.amount", agg="sum"),
+                ]
+            }
+        )
+    }
+    query = SemanticQuery(
+        measures=["orders.amount", "orders.n"],
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+    )
+    plan = to_logical_plan(query, catalog)
+    assert plan.aggregate is not None
+    altered = dataclasses.replace(
+        plan,
+        aggregate=dataclasses.replace(plan.aggregate, measures=["orders.amount", "orders.other"]),
+    )
+    with pytest.raises(CompileError, match="Aggregate measure declarations.*Project"):
+        compile_plan(altered, catalog)
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan", "catalog-computed-plan"])
+def test_native_catalog_ratio_comparison_retains_measure_declaration_coordinates(
+    backend: _Backend, coordinate_catalog: dict[str, Cube], entrypoint: str
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    *orders.measures,
+                    Measure(name="share", sql="", agg="ratio", numerator="amount", denominator="n"),
+                ]
+            }
+        )
+    }
+    views = {"public": View(name="public", fields={"rate": "orders.share"})}
+    query = SemanticQuery(
+        measures=["public.rate"],
+        aliases={"result_rate": "public.rate"},
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01")),
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01")),
+        having=[Filter(dimension="compare.result_rate.current", op="gt", values=[10])],
+    )
+    if entrypoint == "query":
+        compiled = compile_query(query, catalog, views=views)
+    else:
+        plan = to_logical_plan(query, catalog, views=views)
+        if entrypoint == "catalog-computed-plan":
+            plan = dataclasses.replace(
+                plan,
+                project=dataclasses.replace(
+                    plan.project,
+                    columns=[
+                        dataclasses.replace(projection, kind="computed")
+                        if isinstance(projection.field, Measure)
+                        else projection
+                        for projection in plan.project.columns
+                    ],
+                ),
+            )
+        compiled = compile_plan(plan, catalog, views=views)
+    assert backend.adapter.execute(compiled.sql, compiled.params).rows == [(15, 1.5, 13.5, 900)]
+    assert compiled.columns == [
+        f"result_rate_{facet}" for facet in ("current", "prior", "delta", "pct_change")
+    ]
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert [output.sql_alias for output in compiled.analysis.outputs] == compiled.columns
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    current = nodes[compiled.analysis.outputs[0].node_id]
+    assert nodes[current.operand_ids[0]].catalog_ref == "orders.share"
+    assert nodes[current.operand_ids[0]].aggregate == "ratio"
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("population", ["observed", "filtered-scoped", "one-sided", "empty"])
+def test_native_symmetric_requested_grain_and_independent_populations(
+    backend: _Backend, grouped: bool, population: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    filters: list[Filter] = []
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    if population == "filtered-scoped":
+        context["ctx.excluded_event_region"] = "B"
+        context["ctx.excluded_work_region"] = "C"
+        filters = [
+            Filter(dimension="events.region", op="neq", values=["Z"]),
+            Filter(dimension="worklog.hours_input", op="gte", values=[6]),
+            Filter(dimension="regions.label", op="eq", values=["Shared"]),
+        ]
+        # The base predicate removes id=1; fact authorization excludes region B.
+        catalog["events"] = catalog["events"].model_copy(update={"base_predicate": "{e}.id <> 1"})
+    elif population == "one-sided":
+        filters = [Filter(dimension="events.region", op="eq", values=["Absent"])]
+    elif population == "empty":
+        filters = [Filter(dimension="regions.label", op="eq", values=["Absent"])]
+    query = SemanticQuery(
+        dimensions=["regions.label"] if grouped else [],
+        measures=["events.amount", "worklog.n", "events.n", "worklog.hours"],
+        filters=filters,
+    )
+    compiled = compile_query(
+        query,
+        catalog,
+        context=context,
+        viewer=AuthContext(viewer_id="grain-viewer"),
+    )
+    actual = Counter(tuple(row.values()) for row in backend.rows(compiled))
+    expected: list[tuple[object, ...]]
+    if population == "empty":
+        expected = [] if grouped else [(None, None, None, None)]
+    elif population == "filtered-scoped":
+        expected = [("Shared", 50, 1, 2, 8)] if grouped else [(50, 1, 2, 8)]
+    elif population == "one-sided":
+        expected = (
+            [("Shared", None, 1, None, 8), ("Other", None, 1, None, 5)]
+            if grouped
+            else [(None, 2, None, 13)]
+        )
+    else:
+        expected = (
+            [
+                ("Shared", 150, 1, 4, 8),
+                ("Null", None, None, 1, None),
+                ("Other", None, 1, None, 5),
+            ]
+            if grouped
+            else [(150, 2, 5, 13)]
+        )
+    assert actual == Counter(expected)
+    names = (["label"] if grouped else []) + ["amount", "worklog_n", "events_n", "hours"]
+    assert compiled.columns == names
+    assert [
+        (meta.name, meta.kind, meta.display_name, meta.unit, meta.storage_type, meta.masked)
+        for meta in compiled.column_meta
+    ] == (
+        ([("label", "dimension", "Region", None, "string", False)] if grouped else [])
+        + [
+            ("amount", "measure", "Revenue", None, "number", False),
+            ("worklog_n", "measure", "Entries", "count", "integer", False),
+            ("events_n", "measure", "Orders", "count", "integer", False),
+            ("hours", "measure", "Effort", "hours", "number", False),
+        ]
+    )
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in compiled.analysis.outputs] == (
+        (["regions.label"] if grouped else [])
+        + ["events.amount", "worklog.n", "events.n", "worklog.hours"]
+    )
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("alias_case", ["canonical", "synonym", "duplicate", "collision"])
+def test_native_symmetric_final_alias_coordinates_order_limit_and_rank(
+    backend: _Backend, ranked: bool, alias_case: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    aliases = {
+        "area": "regions.label",
+        "sales": "events.amount",
+        "samples": "worklog.n",
+        "observations": "events.n",
+        "effort": "worklog.hours",
+    }
+    dimension = "regions.label"
+    order_ref = "sales"
+    if alias_case == "synonym":
+        aliases["area"] = "regions.territory"
+        dimension = "regions.territory"
+    elif alias_case == "duplicate":
+        aliases["area"] = "regions.territory"
+        aliases = {"early_area": "regions.label", "early_sales": "events.amount", **aliases}
+        order_ref = "early_sales"
+    elif alias_case == "collision":
+        del aliases["effort"]
+        aliases["events.amount"] = "worklog.hours"
+        order_ref = "events.amount"
+        worklog = catalog["worklog"]
+        catalog["worklog"] = worklog.model_copy(
+            update={
+                "measures": [
+                    worklog.measures[0].model_copy(update={"sql": "-{w}.hours"}),
+                    worklog.measures[1],
+                ]
+            }
+        )
+    query = SemanticQuery(
+        dimensions=[dimension],
+        measures=["events.amount", "worklog.n", "events.n", "worklog.hours"],
+        aliases=aliases,
+        rank=(
+            PartitionRank(order_by=[RankOrder(field=order_ref, direction="desc")], count=1)
+            if ranked
+            else None
+        ),
+        order=[(order_ref, "desc")],
+        limit=1,
+    )
+    compiled = compile_query(
+        query,
+        catalog,
+        context={
+            "ctx.hidden_region": "Hidden",
+            "ctx.excluded_event_region": "Unused",
+            "ctx.excluded_work_region": "Unused",
+        },
+        viewer=AuthContext(viewer_id="grain-viewer"),
+    )
+    effort_name = "events.amount" if alias_case == "collision" else "effort"
+    assert backend.rows(compiled) == [
+        dict(
+            zip(
+                ["area", "sales", "samples", "observations", effort_name],
+                (
+                    ("Other", None, 1, None, -5)
+                    if alias_case == "collision"
+                    else ("Shared", 150, 1, 4, 8)
+                ),
+                strict=True,
+            )
+        )
+    ]
+    assert [
+        (meta.name, meta.kind, meta.display_name, meta.unit, meta.masked)
+        for meta in compiled.column_meta
+    ] == [
+        ("area", "dimension", "Region", None, False),
+        ("sales", "measure", "Revenue", None, False),
+        ("samples", "measure", "Entries", "count", False),
+        ("observations", "measure", "Orders", "count", False),
+        (effort_name, "measure", "Effort", "hours", False),
+    ]
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert compiled.analysis.result is not None
+    ((ordered_id, direction),) = compiled.analysis.result.order
+    expected_score = "worklog.hours" if alias_case == "collision" else "events.amount"
+    assert nodes[ordered_id].catalog_ref == expected_score
+    assert direction == "desc"
+    if ranked:
+        ranking = compiled.analysis.result.ranking
+        assert ranking is not None
+        ((ranked_id, rank_direction, _nulls),) = ranking.order
+        assert nodes[ranked_id].catalog_ref == expected_score
+        assert rank_direction == "desc"
+        assert [nodes[node_id].catalog_ref for node_id in ranking.tie_breaker_node_ids] == [
+            "regions.label"
+        ]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("mask_case", ["null", "constant", "all"])
+def test_native_symmetric_final_masks_and_empty_global_aggregation(
+    backend: _Backend, grouped: bool, empty: bool, mask_case: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    masked_refs = {"events.amount"}
+    if mask_case == "all":
+        masked_refs.update(("events.n", "worklog.hours", "worklog.n"))
+    for name in ("events", "worklog"):
+        cube = catalog[name]
+        catalog[name] = cube.model_copy(
+            update={
+                "measures": [
+                    measure.model_copy(
+                        update={
+                            "sql": f"{{{cube.alias}}}.protected_missing_column",
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": "'REDACTED'" if mask_case != "null" else None,
+                        }
+                    )
+                    if f"{name}.{measure.name}" in masked_refs
+                    else measure
+                    for measure in cube.measures
+                ]
+            }
+        )
+    query = SemanticQuery(
+        dimensions=["regions.label"] if grouped else [],
+        measures=["events.amount", "worklog.n", "events.n", "worklog.hours"],
+        aliases={"redacted": "events.amount"},
+        filters=[Filter(dimension="regions.label", op="eq", values=["Absent"])] if empty else [],
+    )
+    compiled = compile_query(
+        query,
+        catalog,
+        context={
+            "ctx.hidden_region": "Hidden",
+            "ctx.excluded_event_region": "Unused",
+            "ctx.excluded_work_region": "Unused",
+        },
+        viewer=AuthContext(viewer_id="grain-reader", roles=["reader"]),
+    )
+    value = None if mask_case == "null" else "REDACTED"
+    expected: list[tuple[object, ...]]
+    if grouped:
+        expected = (
+            []
+            if empty
+            else [
+                ("Shared", value, 1, 4, 8),
+                ("Null", value, None, 1, None),
+                ("Other", value, 1, None, 5),
+            ]
+        )
+    else:
+        expected = [(value, None, None, None)] if empty else [(value, 2, 5, 13)]
+    if mask_case == "all":
+        expected = [
+            (*row[:1], value, value, value, value) if grouped else (value, value, value, value)
+            for row in expected
+        ]
+    assert Counter(tuple(row.values()) for row in backend.rows(compiled)) == Counter(expected)
+    names = (["label"] if grouped else []) + ["redacted", "worklog_n", "events_n", "hours"]
+    assert compiled.columns == names
+    assert [meta.name for meta in compiled.column_meta] == names
+    assert [meta.masked for meta in compiled.column_meta] == (
+        ([False] if grouped else [])
+        + [True, mask_case == "all", mask_case == "all", mask_case == "all"]
+    )
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+def test_native_symmetric_canonical_dimension_precedence(backend: _Backend, ranked: bool) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                Dimension(name="id", sql="{r}.id", type="string"),
+                bridge.dimensions[0].model_copy(update={"aliases": ["id"]}),
+            ]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["regions.id", "regions.label"],
+        measures=["events.amount", "worklog.hours"],
+        aliases={"identity": "regions.id", "area": "regions.label"},
+        rank=(
+            PartitionRank(order_by=[RankOrder(field="regions.id", direction="desc")], count=1)
+            if ranked
+            else None
+        ),
+        order=[("regions.id", "desc")],
+        limit=1,
+    )
+    compiled = compile_query(
+        query,
+        catalog,
+        context={
+            "ctx.hidden_region": "Hidden",
+            "ctx.excluded_event_region": "Unused",
+            "ctx.excluded_work_region": "Unused",
+        },
+        viewer=AuthContext(viewer_id="canonical-reader"),
+    )
+    assert backend.rows(compiled) == [
+        {"identity": "Z", "area": "Null", "amount": None, "hours": None}
+    ]
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert compiled.analysis.result is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    ((ordered_id, _direction),) = compiled.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "regions.id"
+    if ranked:
+        ranking = compiled.analysis.result.ranking
+        assert ranking is not None
+        ((ranked_id, _direction, _nulls),) = ranking.order
+        assert nodes[ranked_id].catalog_ref == "regions.id"
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+@pytest.mark.parametrize("rank_clause", ["order", "partition"])
+def test_native_ranking_synonyms_bind_the_same_output_in_sql_and_analysis(
+    backend: _Backend, symmetric: bool, rank_clause: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    query = SemanticQuery(
+        dimensions=["regions.label"],
+        measures=["events.amount", "worklog.hours"] if symmetric else ["events.amount"],
+        rank=PartitionRank(
+            partition_by=["regions.territory"] if rank_clause == "partition" else [],
+            order_by=[
+                RankOrder(
+                    field="events.amount" if rank_clause == "partition" else "regions.territory",
+                    direction="desc",
+                )
+            ],
+            count=1,
+        ),
+    )
+    compiled = compile_query(
+        query,
+        catalog,
+        context={
+            "ctx.hidden_region": "Hidden",
+            "ctx.excluded_event_region": "Unused",
+            "ctx.excluded_work_region": "Unused",
+        },
+        viewer=AuthContext(viewer_id="synonym-reader"),
+    )
+    expected: list[tuple[object, ...]] = [("Shared", 150, 8) if symmetric else ("Shared", 150)]
+    if rank_clause == "partition":
+        expected.append(("Null", None, None) if symmetric else ("Null", None))
+        if symmetric:
+            expected.append(("Other", None, 5))
+    assert Counter(tuple(row.values()) for row in backend.rows(compiled)) == Counter(expected)
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert compiled.analysis.result is not None
+    ranking = compiled.analysis.result.ranking
+    assert ranking is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    if rank_clause == "partition":
+        assert [nodes[node_id].catalog_ref for node_id in ranking.partition_node_ids] == [
+            "regions.label"
+        ]
+    else:
+        ((ranked_id, _direction, _nulls),) = ranking.order
+        assert nodes[ranked_id].catalog_ref == "regions.label"
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_native_alias_target_must_be_selected_by_canonical_identity(
+    backend: _Backend, symmetric: bool
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    target = "worklog" if symmetric else "regions"
+    cube = catalog[target]
+    catalog[target] = cube.model_copy(
+        update={
+            "measures": [
+                *cube.measures,
+                Measure(name="amount", sql="0", agg="sum"),
+            ]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["regions.label"],
+        measures=["events.amount", "worklog.n"] if symmetric else ["events.amount"],
+        aliases={"sales": f"{target}.amount"},
+        order=[("sales", "desc")],
+    )
+    with pytest.raises(CompileError, match="not selected"):
+        compile_query(
+            query,
+            catalog,
+            context={
+                "ctx.hidden_region": "Hidden",
+                "ctx.excluded_event_region": "Unused",
+                "ctx.excluded_work_region": "Unused",
+            },
+            viewer=AuthContext(viewer_id="alias-reader"),
+        )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
+def test_native_symmetric_literal_grouping_preserves_empty_group_population(
+    backend: _Backend, empty: bool, masked: bool
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                *bridge.dimensions,
+                Dimension(name="zero", sql="0", type="number"),
+            ]
+        }
+    )
+    if masked:
+        for name in ("events", "worklog"):
+            cube = catalog[name]
+            catalog[name] = cube.model_copy(
+                update={
+                    "measures": [
+                        measure.model_copy(
+                            update={
+                                "sql": f"{{{cube.alias}}}.protected_missing_column",
+                                "required_roles": ["reader"],
+                                "mask_roles": ["reader"],
+                                "mask_value": "'MASK'",
+                            }
+                        )
+                        for measure in cube.measures
+                    ]
+                }
+            )
+    query = SemanticQuery(
+        dimensions=["regions.zero"],
+        measures=["events.amount", "events.n", "worklog.hours", "worklog.n"],
+        aliases={"bucket": "regions.zero"},
+        filters=[Filter(dimension="regions.label", op="eq", values=["Absent"])] if empty else [],
+    )
+    compiled = compile_query(
+        query,
+        catalog,
+        context={
+            "ctx.hidden_region": "Hidden",
+            "ctx.excluded_event_region": "Unused",
+            "ctx.excluded_work_region": "Unused",
+        },
+        viewer=AuthContext(viewer_id="literal-reader", roles=["reader"]),
+    )
+    expected: list[tuple[object, ...]] = []
+    if not empty:
+        expected = [(0, "MASK", "MASK", "MASK", "MASK")] if masked else [(0, 150, 5, 13, 2)]
+    assert Counter(tuple(row.values()) for row in backend.rows(compiled)) == Counter(expected)
+    assert compiled.columns == ["bucket", "amount", "events_n", "hours", "worklog_n"]
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert [meta.masked for meta in compiled.column_meta] == [False, masked, masked, masked, masked]
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("mode", ["rows", "ordinary", "symmetric"])
+def test_native_masked_view_synonym_order_never_reads_protected_ordering(
+    backend: _Backend, entrypoint: str, mode: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                Dimension(name="id", sql="{r}.id", type="string"),
+                bridge.dimensions[0].model_copy(
+                    update={"required_roles": ["reader"], "mask_roles": ["reader"]}
+                ),
+            ]
+        }
+    )
+    views = {"public": View(name="public", fields={"safe_label": "regions.label"})}
+    query = SemanticQuery(
+        dimensions=["regions.id", "public.safe_label"],
+        measures=(
+            []
+            if mode == "rows"
+            else ["events.n", "worklog.n"]
+            if mode == "symmetric"
+            else ["events.n"]
+        ),
+        ungrouped=mode == "rows",
+        aliases={"presentation": "public.safe_label"},
+        order=[("regions.territory", "asc"), ("regions.id", "asc")],
+        limit=1,
+    )
+    viewer = AuthContext(viewer_id="native-view-reader", roles=["reader"])
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            viewer=viewer,
+            context=context,
+            group_by_alias=False,
+        )
+        if entrypoint == "plan"
+        else compile_query(
+            query,
+            catalog,
+            views=views,
+            viewer=viewer,
+            context=context,
+            group_by_alias=False,
+        )
+    )
+    expected: dict[str, object] = {"id": "A", "presentation": None}
+    if mode == "ordinary":
+        expected["n"] = 3
+    elif mode == "symmetric":
+        expected.update(events_n=3, worklog_n=1)
+    assert backend.rows(compiled) == [expected]
+    assert [(meta.name, meta.masked) for meta in compiled.column_meta[:2]] == [
+        ("id", False),
+        ("presentation", True),
+    ]
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in compiled.analysis.outputs[:2]] == [
+        "regions.id",
+        "regions.label",
+    ]
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("score", ["regions.territory", "public.safe_label"])
+def test_native_view_rank_preserves_the_owning_declaration_and_mask(
+    backend: _Backend, entrypoint: str, masked: bool, score: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                bridge.dimensions[0].model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"] if masked else [],
+                    }
+                )
+            ]
+        }
+    )
+    views = {"public": View(name="public", fields={"safe_label": "regions.label"})}
+    query = SemanticQuery(
+        dimensions=["public.safe_label"],
+        measures=["events.amount", "worklog.hours"],
+        rank=PartitionRank(order_by=[RankOrder(field=score, direction="desc")], count=1),
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    viewer = AuthContext(viewer_id="native-rank-reader", roles=["reader"])
+    plan = to_logical_plan(query, catalog, views=views)
+    if masked:
+        with pytest.raises(CompileError, match="masked"):
+            if entrypoint == "plan":
+                compile_plan(plan, catalog, views=views, viewer=viewer, context=context)
+            else:
+                compile_query(query, catalog, views=views, viewer=viewer, context=context)
+        return
+    compiled = (
+        compile_plan(plan, catalog, views=views, viewer=viewer, context=context)
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer, context=context)
+    )
+    assert backend.rows(compiled) == [{"safe_label": "Shared", "amount": 150, "hours": 8}]
+    assert compiled.analysis.result is not None
+    ranking = compiled.analysis.result.ranking
+    assert ranking is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    ((ranked_id, _direction, _nulls),) = ranking.order
+    assert nodes[ranked_id].catalog_ref == "regions.label"
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("target", ["regions.label", "regions.id", "public.label"])
+def test_native_view_alias_validation_separates_source_identity_from_output_label(
+    backend: _Backend, entrypoint: str, target: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [Dimension(name="id", sql="{r}.id", type="string"), *bridge.dimensions]
+        }
+    )
+    views = {"public": View(name="public", fields={"label": "regions.id"})}
+    query = SemanticQuery(
+        dimensions=["public.label"],
+        measures=["events.n", "worklog.n"],
+        aliases={"early_sort": target, "sort_key": target},
+        order=[("early_sort", "asc")],
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    viewer = AuthContext(viewer_id="native-alias-reader")
+    plan = to_logical_plan(query, catalog, views=views)
+    if target == "regions.label":
+        with pytest.raises(CompileError, match="not selected"):
+            if entrypoint == "plan":
+                compile_plan(plan, catalog, views=views, viewer=viewer, context=context)
+            else:
+                compile_query(query, catalog, views=views, viewer=viewer, context=context)
+        return
+    compiled = (
+        compile_plan(plan, catalog, views=views, viewer=viewer, context=context)
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer, context=context)
+    )
+    assert backend.rows(compiled) == [
+        {"sort_key": "A", "events_n": 3, "worklog_n": 1},
+        {"sort_key": "B", "events_n": 1, "worklog_n": None},
+        {"sort_key": "C", "events_n": None, "worklog_n": 1},
+        {"sort_key": "Z", "events_n": 1, "worklog_n": None},
+    ]
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert compiled.analysis.result is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert nodes[compiled.analysis.outputs[0].node_id].catalog_ref == "regions.id"
+    ((ordered_id, _direction),) = compiled.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "regions.id"
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+def test_native_having_view_alias_uses_selected_sum_instead_of_target_spelling(
+    backend: _Backend, entrypoint: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    views = {"public": View(name="public", fields={"n": "events.amount"})}
+    query = SemanticQuery(
+        dimensions=["regions.label"],
+        measures=["events.amount", "events.n"],
+        aliases={"early_sales": "events.amount", "sales": "public.n"},
+        having=[Filter(dimension="sales", op="gt", values=[10])],
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    viewer = AuthContext(viewer_id="having-reader")
+    # PostgreSQL does not support HAVING SELECT aliases. Exercise the alias
+    # emission branch on ClickHouse and aggregate-expression mode elsewhere.
+    having_alias = backend.dialect == Dialect.CLICKHOUSE
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            context=context,
+            viewer=viewer,
+            having_alias=having_alias,
+        )
+        if entrypoint == "plan"
+        else compile_query(
+            query,
+            catalog,
+            views=views,
+            context=context,
+            viewer=viewer,
+            having_alias=having_alias,
+        )
+    )
+    assert backend.rows(compiled) == [{"label": "Shared", "sales": 150, "n": 4}]
+    assert compiled.analysis.result is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    (predicate_id,) = compiled.analysis.result.predicate_ids
+    assert nodes[predicate_id].catalog_ref == "events.amount"
+
+
+def test_native_stored_view_reference_cannot_retarget_a_masked_projection(
+    backend: _Backend,
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                Dimension(name="id", sql="{r}.id", type="string"),
+                bridge.dimensions[0].model_copy(
+                    update={"required_roles": ["reader"], "mask_roles": ["reader"]}
+                ),
+            ]
+        }
+    )
+    original_views = {"public": View(name="public", fields={"safe_name": "regions.label"})}
+    changed_views = {"public": View(name="public", fields={"safe_name": "regions.id"})}
+    query = SemanticQuery(
+        dimensions=["regions.id", "public.safe_name"],
+        ungrouped=True,
+        order=[("regions.label", "asc"), ("regions.id", "asc")],
+        limit=1,
+    )
+    plan = to_logical_plan(query, catalog, views=original_views)
+    with pytest.raises(CompileError, match="Recompile"):
+        compile_plan(
+            plan,
+            catalog,
+            views=changed_views,
+            viewer=AuthContext(viewer_id="stale-reader", roles=["reader"]),
+            context={
+                "ctx.hidden_region": "Hidden",
+                "ctx.excluded_event_region": "Unused",
+                "ctx.excluded_work_region": "Unused",
+            },
+        )
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("score", ["amount", "events.amount", "sales"])
+def test_native_symmetric_bare_rank_uses_the_emitted_alias_in_analysis(
+    backend: _Backend, entrypoint: str, score: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    query = SemanticQuery(
+        dimensions=["regions.label"],
+        measures=["events.amount", "worklog.hours"],
+        aliases={"area": "regions.label", "sales": "events.amount"},
+        rank=PartitionRank(order_by=[RankOrder(field=score, direction="desc")], count=1),
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    viewer = AuthContext(viewer_id="rank-reader")
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog),
+            catalog,
+            context=context,
+            viewer=viewer,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, context=context, viewer=viewer)
+    )
+    assert backend.rows(compiled) == [{"area": "Shared", "sales": 150, "hours": 8}]
+    assert compiled.analysis.result is not None and compiled.analysis.result.ranking is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    ((ranked_id, _direction, _nulls),) = compiled.analysis.result.ranking.order
+    assert nodes[ranked_id].catalog_ref == "events.amount"
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("mode", ["rows", "ordinary", "symmetric"])
+def test_native_alias_only_view_targets_preserve_actual_last_alias_coordinates(
+    backend: _Backend, entrypoint: str, mode: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [Dimension(name="id", sql="{r}.id", type="string"), *bridge.dimensions]
+        }
+    )
+    views = {"public": View(name="public", fields={"name": "regions.id"})}
+    query = SemanticQuery(
+        dimensions=["regions.id"],
+        measures=(
+            []
+            if mode == "rows"
+            else ["events.n", "worklog.n"]
+            if mode == "symmetric"
+            else ["events.n"]
+        ),
+        ungrouped=mode == "rows",
+        aliases={"early": "regions.id", "final": "public.name"},
+        order=[("final", "asc")],
+        limit=10,
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    viewer = AuthContext(viewer_id="alias-reader")
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            viewer=viewer,
+            context=context,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, viewer=viewer, context=context)
+    )
+    expected: list[dict[str, Any]]
+    if mode == "rows":
+        expected = [{"final": key} for key in ["A", "Absent", "B", "C", "Z"]]
+    elif mode == "ordinary":
+        expected = [{"final": "A", "n": 3}, {"final": "B", "n": 1}, {"final": "Z", "n": 1}]
+    else:
+        expected = [
+            {"final": "A", "events_n": 3, "worklog_n": 1},
+            {"final": "B", "events_n": 1, "worklog_n": None},
+            {"final": "C", "events_n": None, "worklog_n": 1},
+            {"final": "Z", "events_n": 1, "worklog_n": None},
+        ]
+    assert backend.rows(compiled) == expected
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    assert compiled.analysis.result is not None
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    ((ordered_id, _direction),) = compiled.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "regions.id"
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "dim_type", "value"),
+    [
+        ("0", "number", 0),
+        ("-7", "number", -7),
+        ("(3)", "number", 3),
+        ("'bucket'", "string", "bucket"),
+        ("TRUE", "bool", True),
+        ("NULL", "number", None),
+        ("0 + 1", "number", 1),
+    ],
+)
+def test_native_ordinary_view_constants_group_by_a_real_output_coordinate(
+    backend: _Backend,
+    entrypoint: str,
+    masked: bool,
+    empty: bool,
+    sql: str,
+    dim_type: DimTypeLiteral,
+    value: object,
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                *bridge.dimensions,
+                Dimension(
+                    name="bucket",
+                    sql=sql,
+                    type=dim_type,
+                    required_roles=["reader"],
+                    mask_roles=["reader"] if masked else [],
+                ),
+            ]
+        }
+    )
+    views = {"public": View(name="public", fields={"bucket": "regions.bucket"})}
+    query = SemanticQuery(
+        dimensions=["public.bucket"],
+        measures=["events.amount", "events.n"],
+        filters=[Filter(dimension="regions.label", op="eq", values=["Absent"])] if empty else [],
+    )
+    context = {
+        "ctx.hidden_region": "Hidden",
+        "ctx.excluded_event_region": "Unused",
+        "ctx.excluded_work_region": "Unused",
+    }
+    viewer = AuthContext(viewer_id="constant-reader", roles=["reader"])
+    compiled = (
+        compile_plan(
+            to_logical_plan(query, catalog, views=views),
+            catalog,
+            views=views,
+            context=context,
+            viewer=viewer,
+        )
+        if entrypoint == "plan"
+        else compile_query(query, catalog, views=views, context=context, viewer=viewer)
+    )
+    assert backend.rows(compiled) == (
+        [] if empty else [{"bucket": None if masked else value, "amount": 150, "n": 5}]
+    )
+    assert compiled.column_meta[0].masked is masked
+
+
+def test_native_masked_view_nonliteral_keeps_its_distinct_logical_groups(
+    backend: _Backend,
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    bridge = catalog["regions"]
+    catalog["regions"] = bridge.model_copy(
+        update={
+            "dimensions": [
+                *bridge.dimensions,
+                Dimension(
+                    name="safe",
+                    sql="UPPER({r}.label)",
+                    type="string",
+                    required_roles=["reader"],
+                    mask_roles=["reader"],
+                ),
+            ]
+        }
+    )
+    views = {"public": View(name="public", fields={"safe": "regions.safe"})}
+    query = SemanticQuery(dimensions=["public.safe"], measures=["events.amount", "events.n"])
+    compiled = compile_query(
+        query,
+        catalog,
+        views=views,
+        viewer=AuthContext(viewer_id="group-reader", roles=["reader"]),
+        context={
+            "ctx.hidden_region": "Hidden",
+            "ctx.excluded_event_region": "Unused",
+            "ctx.excluded_work_region": "Unused",
+        },
+    )
+    assert Counter(tuple(row.values()) for row in backend.rows(compiled)) == Counter(
+        [(None, 150, 4), (None, None, 1)]
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+def test_native_malformed_alias_target_raises_typed_compile_error(
+    backend: _Backend, entrypoint: str
+) -> None:
+    catalog = _native_symmetric_grain_catalog(backend)
+    query = SemanticQuery(measures=["events.amount"], aliases={"sales": "amount"})
+    with pytest.raises(CompileError, match="aliases.*sales"):
+        if entrypoint == "plan":
+            compile_plan(to_logical_plan(query, catalog), catalog)
+        else:
+            compile_query(query, catalog)
 
 
 @pytest.mark.parametrize("exclude_b", [False, True])

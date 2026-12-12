@@ -34,7 +34,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, cast
 
 from semql._resolve import _ResolvedFields, walk_query_fields
 from semql.cnf import to_cnf
@@ -94,6 +94,9 @@ class ColumnRef:
     alias: str
     kind: Literal["dimension", "time", "measure", "computed"]
     field: Measure | Dimension | TimeDimension | None = None
+    # Retain view request spelling for a lossless plan -> query reconstruction.
+    # field_name/field identify the owning declaration; alias names the output.
+    input_ref: str | None = None
 
     @property
     def provenance(self) -> Provenance:
@@ -448,10 +451,18 @@ def to_logical_plan(
         [m.name for _, m in resolved.measure_fields],
     )
     project_cols: list[ColumnRef] = []
-    for cube, dim in resolved.dim_fields:
+    for ref, (cube, dim) in zip(query.dimensions, resolved.dim_fields, strict=True):
         alias = output_alias(cube.name, dim.name, collisions)
+        declaration_cube, declaration = resolved.view_declarations.get(ref, (cube, dim))
         project_cols.append(
-            ColumnRef(cube=cube, field_name=dim.name, alias=alias, kind="dimension", field=dim)
+            ColumnRef(
+                cube=declaration_cube,
+                field_name=declaration.name,
+                alias=alias,
+                kind="dimension",
+                field=cast(Dimension, declaration),
+                input_ref=ref if ref in resolved.view_declarations else None,
+            )
         )
     if aggregate is not None and aggregate.time is not None and resolved.time_cube is not None:
         # The time-breakdown column's "field" is the source
@@ -471,10 +482,18 @@ def to_logical_plan(
                 field=resolved.time_dim,
             )
         )
-    for cube, m in resolved.measure_fields:
+    for ref, (cube, m) in zip(query.measures, resolved.measure_fields, strict=True):
         alias = output_alias(cube.name, m.name, collisions)
+        declaration_cube, declaration = resolved.view_declarations.get(ref, (cube, m))
         project_cols.append(
-            ColumnRef(cube=cube, field_name=m.name, alias=alias, kind="measure", field=m)
+            ColumnRef(
+                cube=declaration_cube,
+                field_name=declaration.name,
+                alias=alias,
+                kind="measure",
+                field=cast(Measure, declaration),
+                input_ref=ref if ref in resolved.view_declarations else None,
+            )
         )
     project = Project(columns=project_cols)
 
