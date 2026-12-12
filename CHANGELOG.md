@@ -26,6 +26,21 @@ packages version in lockstep. Format loosely follows
   LEFT lookup joins and before final aggregation, including flat filters and
   NULL tests; retain residual field dependencies in both execution modes.
   Explicit multi-backend `left_joins` now refuse rather than being ignored.
+- Reduce foreign federation scans with proven NULL-rejecting source-local
+  conjuncts while retaining post-join residuals in both modes. NULL-accepting
+  restrictions stay merge-only unless a same-source conjunct rejects absent
+  rows. Required flat filters must run on their owning backend; unsafe or
+  missing scope now refuses before execution, with no residual-reference waiver.
+  See the rewrite-correctness migration guide for safe scoping remediation.
+- Exclude incompatible ClickHouse contains/exact fractional-decimal predicates
+  from foreign pushdown and its NULL-rejection proof; required scope refuses
+  rather than scanning unrestricted data. Preserve integer filter precision
+  with exact ClickHouse integer parameters, including integral decimal literals.
+  Bound compact integral decimals before integer expansion, and preserve custom
+  placeholder codecs and driver types. Unproved custom numeric pushdown remains
+  merge-only; required scope refuses.
+- Parenthesize computed Boolean operands in the shared filter emitter, retaining
+  their intended truth under comparisons, membership and NULL tests.
 - Preserve masked-field predicate truth without exporting protected raw
   values, project temporal residuals without bucketing, and resolve all
   merge coordinates after dependency-driven alias collisions.

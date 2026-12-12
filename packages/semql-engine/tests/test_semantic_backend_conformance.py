@@ -40,6 +40,7 @@ from semql import (
     Measure,
     Rollup,
     ScopePredicate,
+    Segment,
     SemanticQuery,
     TimeDimension,
     TimeWindow,
@@ -47,6 +48,7 @@ from semql import (
     compile_federated_query,
     compile_query,
 )
+from semql.backend import ClickHouseDialect, DialectStrategy
 from semql.cohort import (
     Cohort,
     CohortComparison,
@@ -65,7 +67,7 @@ from semql.unparse import query_to_sql
 from semql_engine import AdapterResult, DBAPIAdapter, DuckDBAdapter, DuckDBMergeEngine, Engine
 from semql_engine.adapter import Adapter
 from semql_engine.cohort import run_cohort
-from sqlglot import parse_one
+from sqlglot import exp, parse_one
 from sqlglot.expressions.core import Expression, Is, Not, Null, Paren, Star
 from sqlglot.expressions.query import Select, Union, Where
 from testcontainers.core.container import DockerContainer
@@ -91,7 +93,14 @@ class _HTTPClickHouse:
             options["user"] = self.username
         if self.password is not None:
             options["password"] = self.password
-        options.update({f"param_{key}": str(value) for key, value in params.items()})
+        # HTTP query parameters need numeric UInt8 text for Python bools;
+        # SDK-facing CompiledQuery.params retains its logical bool values.
+        options.update(
+            {
+                f"param_{key}": str(int(value)) if isinstance(value, bool) else str(value)
+                for key, value in params.items()
+            }
+        )
         request = urllib.request.Request(
             self.url + "/?" + urllib.parse.urlencode(options),
             data=sql.encode(),
@@ -2283,7 +2292,9 @@ def test_masked_foreign_predicates_keep_underlying_truth_without_raw_value_expor
                 else dimension
                 for dimension in customers.dimensions
             ],
-            "required_filters": ["tier"] if isinstance(predicate, Filter) else [],
+            "required_filters": (
+                ["tier"] if isinstance(predicate, Filter) and predicate.op != "is_null" else []
+            ),
         }
     )
     query = SemanticQuery(
@@ -2389,7 +2400,7 @@ def test_foreign_time_predicates_project_typed_unbucketed_dependencies(
 
     original, engine = residual_sources
     catalog = dict(original)
-    if isinstance(predicate, Filter):
+    if isinstance(predicate, Filter) and predicate.op != "is_null":
         catalog["customers"] = catalog["customers"].model_copy(
             update={"required_filters": ["created_at"]}
         )
@@ -2446,7 +2457,9 @@ def test_residual_bridge_and_output_coordinates_follow_final_collision_aliases(
 
     original, engine = residual_sources
     catalog = dict(original)
-    catalog["companies"] = catalog["companies"].model_copy(update={"required_filters": ["id"]})
+    catalog["companies"] = catalog["companies"].model_copy(
+        update={"required_filters": ["id"] if predicate.op != "is_null" else []}
+    )
     plan = compile_federated_query(
         SemanticQuery(
             dimensions=["customers.region", "companies.region"],
@@ -2462,6 +2475,1011 @@ def test_residual_bridge_and_output_coordinates_follow_final_collision_aliases(
     assert Counter(
         (row["area"], row["company_area"], int(row["amount"]), int(row["n"])) for row in rows
     ) == Counter(expected)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("predicate", "flat", "scanned_ids", "expected_ids", "oracle_where"),
+    [
+        (
+            Filter(dimension="customers.tier", op="eq", values=["gold"]),
+            True,
+            [10, 13],
+            [1, 1, 4],
+            "c.tier = 'gold'",
+        ),
+        (
+            Filter(dimension="customers.tier", op="eq", values=["gold"]),
+            False,
+            [10, 13],
+            [1, 1, 4],
+            "c.tier = 'gold'",
+        ),
+        (
+            Filter(dimension="customers.tier", op="neq", values=["gold"]),
+            True,
+            [11],
+            [2],
+            "c.tier <> 'gold'",
+        ),
+        (
+            Filter(dimension="customers.tier", op="in", values=["gold", "silver"]),
+            True,
+            [10, 11, 13],
+            [1, 1, 2, 4],
+            "c.tier IN ('gold', 'silver')",
+        ),
+        (
+            Filter(dimension="customers.tier", op="not_in", values=["gold"]),
+            False,
+            [11],
+            [2],
+            "c.tier NOT IN ('gold')",
+        ),
+        (
+            BoolExpr(
+                op="not",
+                children=[Filter(dimension="customers.tier", op="in", values=["gold"])],
+            ),
+            False,
+            [11],
+            [2],
+            "NOT (c.tier IN ('gold'))",
+        ),
+        (
+            Filter(dimension="customers.tier", op="is_null"),
+            True,
+            [10, 11, 12, 13],
+            [3, 5],
+            "c.tier IS NULL",
+        ),
+        (
+            Filter(dimension="customers.tier", op="is_null"),
+            False,
+            [10, 11, 12, 13],
+            [3, 5],
+            "c.tier IS NULL",
+        ),
+        (
+            BoolExpr(op="not", children=[Filter(dimension="customers.tier", op="not_null")]),
+            False,
+            [10, 11, 12, 13],
+            [3, 5],
+            "NOT (c.tier IS NOT NULL)",
+        ),
+        (
+            BoolExpr(op="not", children=[Filter(dimension="customers.tier", op="is_null")]),
+            False,
+            [10, 11, 13],
+            [1, 1, 2, 4],
+            "NOT (c.tier IS NULL)",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                    Filter(dimension="customers.tier", op="eq", values=["silver"]),
+                ],
+            ),
+            False,
+            [10, 11, 13],
+            [1, 1, 2, 4],
+            "c.tier = 'gold' OR c.tier = 'silver'",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.tier", op="is_null"),
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                ],
+            ),
+            False,
+            [10, 11, 12, 13],
+            [1, 1, 3, 4, 5],
+            "c.tier IS NULL OR c.tier = 'gold'",
+        ),
+        (
+            BoolExpr(
+                op="and",
+                children=[
+                    Filter(dimension="customers.tier", op="is_null"),
+                    Filter(dimension="customers.id", op="not_null"),
+                ],
+            ),
+            False,
+            [12],
+            [3],
+            "c.tier IS NULL AND c.id IS NOT NULL",
+        ),
+        (
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                    Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                ],
+            ),
+            False,
+            [10, 11, 12, 13],
+            [1, 1, 3, 4],
+            "c.tier = 'gold' OR f.id = 3",
+        ),
+        (
+            BoolExpr(
+                op="not",
+                children=[
+                    BoolExpr(
+                        op="or",
+                        children=[
+                            Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                            Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                        ],
+                    )
+                ],
+            ),
+            False,
+            [11],
+            [2],
+            "NOT (c.tier = 'gold' OR f.id = 3)",
+        ),
+    ],
+    ids=[
+        "flat-equality",
+        "where-equality",
+        "flat-inequality",
+        "flat-membership",
+        "where-not-in",
+        "negated-membership",
+        "flat-null",
+        "where-null",
+        "negated-not-null",
+        "negated-null",
+        "rejecting-or",
+        "accepting-or",
+        "rejecting-group-with-null",
+        "mixed-or",
+        "negated-mixed-or",
+    ],
+)
+def test_foreign_pushdown_reduces_native_scan_without_changing_left_join_membership(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    predicate: BoolExpr | Filter,
+    flat: bool,
+    scanned_ids: list[int],
+    expected_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    catalog, engine = residual_sources
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["residual_facts.id"],
+            measures=["residual_facts.n"],
+            filters=[predicate] if flat and isinstance(predicate, Filter) else [],
+            where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+            aliases={"member": "residual_facts.id"},
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(scanned_ids)
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    members = Counter({int(row["member"]): int(row["n"]) for row in rows})
+    # Nonmatching present rows, unmatched hosts, NULL values and duplicates
+    # all distinguish retained post-join truth from ON-only filtering.
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}residual_facts f "
+        f"LEFT JOIN {backend.prefix}residual_customers c ON f.customer_id = c.id "
+        f"WHERE {oracle_where}",
+        {},
+    )
+    assert members == Counter(int(row[0]) for row in oracle.rows) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("filters", "where", "required", "scanned_ids", "expected_ids", "oracle_where"),
+    [
+        (
+            [Filter(dimension="customers.tenant", op="eq", values=[100])],
+            None,
+            "tenant",
+            [10, 12],
+            [1, 1, 3],
+            "c.company_id = 100",
+        ),
+        (
+            [
+                Filter(dimension="customers.tenant", op="eq", values=[100]),
+                Filter(dimension="customers.tier", op="not_null"),
+            ],
+            None,
+            "tenant",
+            [10],
+            [1, 1],
+            "c.company_id = 100 AND c.tier IS NOT NULL",
+        ),
+        (
+            [Filter(dimension="customers.tenant", op="eq", values=[100])],
+            BoolExpr(
+                op="and",
+                children=[
+                    Filter(
+                        dimension="customers.created_at",
+                        op="gte",
+                        values=["2026-01-01T12:00:00"],
+                    ),
+                    BoolExpr(
+                        op="or",
+                        children=[
+                            Filter(dimension="customers.tier", op="is_null"),
+                            Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                        ],
+                    ),
+                ],
+            ),
+            "tenant",
+            [10],
+            [1, 1],
+            "c.company_id = 100 AND c.created_at >= '2026-01-01 12:00:00' "
+            "AND (c.tier IS NULL OR c.tier = 'gold')",
+        ),
+        (
+            [Filter(dimension="customers.tier", op="is_null")],
+            Filter(dimension="customers.id", op="not_null"),
+            "tier",
+            [12],
+            [3],
+            "c.tier IS NULL AND c.id IS NOT NULL",
+        ),
+        (
+            [Filter(dimension="customers.tenant", op="eq", values=[100])],
+            Filter(dimension="customers.tier_label", op="eq", values=["gold"]),
+            "tenant",
+            [10, 12],
+            [1, 1],
+            "c.company_id = 100 "
+            "AND CASE WHEN c.tier = 'gold' THEN 'gold' ELSE 'other' END = 'gold'",
+        ),
+    ],
+    ids=[
+        "tenant",
+        "several-flat-filters",
+        "tenant-plus-boolean-time",
+        "safe-null-group",
+        "safe-tenant-with-merge-only-segment",
+    ],
+)
+def test_federation_required_flat_scope_is_enforced_by_native_owning_fragment(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    filters: list[Filter],
+    where: BoolExpr | Filter | None,
+    required: str,
+    scanned_ids: list[int],
+    expected_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    # The fixture's company key is the tenant boundary in this catalog.
+    catalog["customers"] = customers.model_copy(
+        update={
+            "dimensions": [
+                *customers.dimensions,
+                Dimension(name="tenant", sql="{c}.company_id", type="number"),
+            ],
+            "required_filters": [required],
+            "segments": [
+                *customers.segments,
+                Segment(
+                    name="tier_label",
+                    sql="CASE WHEN {c}.tier = 'gold' THEN 'gold' ELSE 'other' END",
+                ),
+            ],
+        }
+    )
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["residual_facts.id", "customers.tenant"],
+            measures=["residual_facts.n"],
+            filters=filters,
+            where=BoolExpr(op="and", children=[where, where]) if where is not None else None,
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    tenant = scanned.columns.index("tenant")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(scanned_ids)
+    assert {int(row[tenant]) for row in scanned.rows} == {100}
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    members = Counter({int(row["id"]): int(row["n"]) for row in rows})
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}residual_facts f "
+        f"LEFT JOIN {backend.prefix}residual_customers c ON f.customer_id = c.id "
+        f"WHERE {oracle_where}",
+        {},
+    )
+    assert members == Counter(int(row[0]) for row in oracle.rows) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("filters", "where"),
+    [
+        ([], None),
+        ([], Filter(dimension="customers.tier", op="eq", values=["gold"])),
+        (
+            [],
+            BoolExpr(
+                op="and",
+                children=[
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                    Filter(dimension="customers.id", op="not_null"),
+                ],
+            ),
+        ),
+        ([Filter(dimension="customers.tier", op="is_null")], None),
+        (
+            [],
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                    Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                ],
+            ),
+        ),
+        (
+            [Filter(dimension="customers.tier", op="is_null")],
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.id", op="not_null"),
+                    Filter(dimension="residual_facts.id", op="eq", values=[3]),
+                ],
+            ),
+        ),
+        (
+            [Filter(dimension="customers.tier", op="is_null")],
+            BoolExpr(
+                op="or",
+                children=[
+                    Filter(dimension="customers.tier", op="is_null"),
+                    Filter(dimension="customers.tier", op="eq", values=["gold"]),
+                ],
+            ),
+        ),
+    ],
+    ids=[
+        "missing",
+        "where-only",
+        "conjunctive-where-only",
+        "unsafe-flat-null",
+        "mixed-or",
+        "mixed-or-cannot-bless-flat-null",
+        "null-accepting-or-cannot-bless-flat-null",
+    ],
+)
+def test_federation_missing_or_unsafe_required_scope_declines_before_execution(
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    filters: list[Filter],
+    where: BoolExpr | Filter | None,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    catalog["customers"] = catalog["customers"].model_copy(update={"required_filters": ["tier"]})
+    query = SemanticQuery(
+        dimensions=["residual_facts.id", "customers.region"],
+        measures=["residual_facts.n"],
+        filters=filters,
+        where=BoolExpr(op="and", children=[where, where]) if where is not None else None,
+    )
+    with pytest.raises(CompileError, match="requires a filter on 'tier'"):
+        # Compilation is pure: the required-scope refusal must precede the
+        # real engine's first adapter call, not a merge-time guard.
+        engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
+
+
+@pytest.fixture(scope="module")
+def operand_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection]]:
+    prefix = backend.prefix
+    columns = (
+        "id Int32, a Nullable(Bool), b Nullable(Bool), label Nullable(String)"
+        if backend.dialect == Dialect.CLICKHOUSE
+        else "id INTEGER, a BOOLEAN, b BOOLEAN, label VARCHAR"
+    )
+    suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    values = (
+        "(1,FALSE,TRUE,'gold'),(2,TRUE,FALSE,'g_ld'),(3,TRUE,TRUE,'Äpfel'),"
+        "(4,NULL,TRUE,NULL),(5,FALSE,NULL,'_'),(6,TRUE,NULL,'äther'),"
+        "(7,FALSE,FALSE,'plain')"
+    )
+    fact_values = "(1),(1),(2),(3),(4),(5),(6),(7),(99)"
+    backend.setup(f"CREATE TABLE {prefix}operand_lookup ({columns}){suffix}")
+    backend.setup(f"INSERT INTO {prefix}operand_lookup VALUES {values}")
+    fact_type = "Int32" if backend.dialect == Dialect.CLICKHOUSE else "INTEGER"
+    backend.setup(f"CREATE TABLE {prefix}operand_facts (id {fact_type}){suffix}")
+    backend.setup(f"INSERT INTO {prefix}operand_facts VALUES {fact_values}")
+    lookup = Cube(
+        name="operand_lookup",
+        table=f"{prefix}operand_lookup",
+        alias="p",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{p}.id", type="number"),
+            Dimension(name="label", sql="{p}.label", type="string"),
+            Dimension(name="eligible", sql="{p}.a AND {p}.b", type="bool"),
+            Dimension(name="either", sql="{p}.a OR {p}.b", type="bool"),
+            Dimension(name="same", sql="{p}.a = {p}.b", type="bool"),
+            Dimension(name="inverted", sql="NOT {p}.a", type="bool"),
+        ],
+    )
+    facts = Cube(
+        name="operand_facts",
+        table="operand_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to=lookup.name, on="{f}.id = {p}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE operand_facts (id INTEGER)")
+        connection.execute(f"INSERT INTO operand_facts VALUES {fact_values}")
+        # Independent original LEFT-join oracle, not a substitute source
+        # adapter: foreign fragments still execute on the native backend.
+        connection.execute(
+            "CREATE TABLE operand_lookup (id INTEGER, a BOOLEAN, b BOOLEAN, label VARCHAR)"
+        )
+        connection.execute(f"INSERT INTO operand_lookup VALUES {values}")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        if backend.dialect != Dialect.DUCKDB:
+            engine.register(backend.dialect, backend.adapter)
+        yield {lookup.name: lookup, facts.name: facts}, engine, connection
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("field", "op", "values", "negated", "expected_ids", "oracle_where"),
+    [
+        ("eligible", "eq", [False], False, [1, 2, 5, 7], "(p.a AND p.b) = FALSE"),
+        ("eligible", "in", [False], False, [1, 2, 5, 7], "(p.a AND p.b) IN (FALSE)"),
+        ("eligible", "is_null", [], False, [4, 6], "(p.a AND p.b) IS NULL"),
+        ("eligible", "not_null", [], False, [1, 2, 3, 5, 7], "(p.a AND p.b) IS NOT NULL"),
+        ("eligible", "eq", [True], True, [1, 2, 5, 7], "NOT ((p.a AND p.b) = TRUE)"),
+        ("either", "eq", [False], False, [7], "(p.a OR p.b) = FALSE"),
+        ("same", "eq", [False], False, [1, 2], "(p.a = p.b) = FALSE"),
+        ("inverted", "eq", [False], False, [2, 3, 6], "(NOT p.a) = FALSE"),
+    ],
+    ids=["and-false", "and-membership", "and-null", "and-not-null", "not-and", "or", "eq", "not"],
+)
+def test_compound_boolean_filter_operands_preserve_native_and_federated_membership(
+    backend: _Backend,
+    operand_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    field: str,
+    op: FilterOp,
+    values: list[bool],
+    negated: bool,
+    expected_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    catalog, engine, _connection = operand_sources
+    predicate = Filter(dimension=f"operand_lookup.{field}", op=op, values=values)
+    where = BoolExpr(op="not", children=[predicate]) if negated else None
+    native = compile_query(
+        SemanticQuery(
+            dimensions=["operand_lookup.id"],
+            filters=[] if negated else [predicate],
+            where=where,
+        ),
+        {"operand_lookup": catalog["operand_lookup"]},
+    )
+    assert Counter(int(row["id"]) for row in backend.rows(native)) == Counter(expected_ids)
+    if backend.dialect == Dialect.DUCKDB:
+        return
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["operand_facts.id"],
+            measures=["operand_facts.n"],
+            filters=[] if negated else [predicate],
+            where=where,
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    # IS NULL must remain merge-only; the other cases can safely reduce
+    # the native source, while still excluding manufactured unmatched rows.
+    scanned_ids = list(range(1, 8)) if op == "is_null" else expected_ids
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(scanned_ids)
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    members = Counter({int(row["id"]): int(row["n"]) for row in rows})
+    expected_members = Counter(expected_ids)
+    if 1 in expected_members:
+        expected_members[1] += 1
+    if op == "is_null":
+        expected_members[99] += 1
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}operand_facts f "
+        f"LEFT JOIN {backend.prefix}operand_lookup p ON f.id = p.id WHERE {oracle_where}",
+        {},
+    )
+    assert members == Counter(int(row[0]) for row in oracle.rows) == expected_members
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    ("value", "expected_ids"),
+    [
+        ("_", [1, 1, 2, 3, 5, 6, 7]),
+        ("%", [1, 1, 2, 3, 5, 6, 7]),
+        ("ä", [3, 6]),
+    ],
+    ids=["underscore-wildcard", "percent-wildcard", "unicode-case"],
+)
+def test_clickhouse_incompatible_contains_remains_merge_only_or_declines_required_scope(
+    backend: _Backend,
+    operand_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    required: bool,
+    value: str,
+    expected_ids: list[int],
+) -> None:
+    from semql.federate import FederationMode
+
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("literal source contains differs from ILIKE on ClickHouse")
+    original, engine, connection = operand_sources
+    catalog = dict(original)
+    catalog["operand_lookup"] = catalog["operand_lookup"].model_copy(
+        update={"required_filters": ["label"] if required else []}
+    )
+    query = SemanticQuery(
+        dimensions=["operand_facts.id"],
+        measures=["operand_facts.n"],
+        filters=[Filter(dimension="operand_lookup.label", op="contains", values=[value])],
+    )
+    if required:
+        with pytest.raises(CompileError, match="requires a filter on 'label'"):
+            engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
+        return
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(range(1, 8))
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    oracle = connection.execute(
+        "SELECT f.id FROM operand_facts f LEFT JOIN operand_lookup p ON f.id = p.id "
+        "WHERE p.label ILIKE $pattern",
+        {"pattern": "%" + value + "%"},
+    ).fetchall()
+    assert (
+        Counter({int(row["id"]): int(row["n"]) for row in rows})
+        == Counter(int(row[0]) for row in oracle)
+        == Counter(expected_ids)
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("shape", ["not", "or", "null-conjunction", "independent-safe-scope"])
+def test_clickhouse_incompatible_clause_cannot_license_null_accepting_pushdown(
+    backend: _Backend,
+    operand_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: str,
+    shape: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("literal source contains differs from ILIKE on ClickHouse")
+    catalog, engine, connection = operand_sources
+    contains = Filter(dimension="operand_lookup.label", op="contains", values=["_"])
+    if shape == "not":
+        predicate = BoolExpr(op="not", children=[contains])
+        oracle_where = "NOT (p.label ILIKE '%_%')"
+        expected_ids: list[int] = []
+    elif shape == "or":
+        predicate = BoolExpr(
+            op="or",
+            children=[contains, Filter(dimension="operand_lookup.id", op="is_null")],
+        )
+        oracle_where = "p.label ILIKE '%_%' OR p.id IS NULL"
+        expected_ids = [1, 1, 2, 3, 5, 6, 7, 99]
+    elif shape == "null-conjunction":
+        predicate = BoolExpr(
+            op="and",
+            children=[contains, Filter(dimension="operand_lookup.label", op="is_null")],
+        )
+        oracle_where = "p.label ILIKE '%_%' AND p.label IS NULL"
+        expected_ids = []
+    else:
+        predicate = BoolExpr(
+            op="and",
+            children=[contains, Filter(dimension="operand_lookup.id", op="eq", values=[1])],
+        )
+        oracle_where = "p.label ILIKE '%_%' AND p.id = 1"
+        expected_ids = [1, 1]
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["operand_facts.id"],
+            measures=["operand_facts.n"],
+            where=predicate,
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    scanned_ids = [1] if shape == "independent-safe-scope" else list(range(1, 8))
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(scanned_ids)
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    oracle = connection.execute(
+        "SELECT f.id FROM operand_facts f LEFT JOIN operand_lookup p ON f.id = p.id "
+        f"WHERE {oracle_where}"
+    ).fetchall()
+    assert (
+        Counter({int(row["id"]): int(row["n"]) for row in rows})
+        == Counter(int(row[0]) for row in oracle)
+        == Counter(expected_ids)
+    )
+
+
+@pytest.fixture(scope="module")
+def exact_integer_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Engine]]:
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("native ClickHouse Int64/UInt64 parameter precision")
+    prefix = backend.prefix
+    backend.setup(
+        f"CREATE TABLE {prefix}integer_lookup "
+        "(id Int32, signed_id Int64, unsigned_id UInt64) ENGINE=Memory"
+    )
+    backend.setup(
+        f"INSERT INTO {prefix}integer_lookup VALUES "
+        "(1,9007199254740992,9007199254740992),"
+        "(2,9007199254740993,9007199254740993),"
+        "(3,-9007199254740993,18446744073709551614),"
+        "(4,-9007199254740992,18446744073709551615),"
+        "(5,9223372036854775807,9223372036854775808)"
+    )
+    fact_values = "(1),(1),(2),(3),(4),(5),(99)"
+    backend.setup(f"CREATE TABLE {prefix}integer_facts (id Int32) ENGINE=Memory")
+    backend.setup(f"INSERT INTO {prefix}integer_facts VALUES {fact_values}")
+    lookup = Cube(
+        name="integer_lookup",
+        table=f"{prefix}integer_lookup",
+        alias="p",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{p}.id", type="number"),
+            Dimension(name="signed_id", sql="{p}.signed_id", type="number"),
+            Dimension(name="unsigned_id", sql="{p}.unsigned_id", type="number"),
+        ],
+    )
+    facts = Cube(
+        name="integer_facts",
+        table="integer_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to=lookup.name, on="{f}.id = {p}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE integer_facts (id INTEGER)")
+        connection.execute(f"INSERT INTO integer_facts VALUES {fact_values}")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        engine.register(backend.dialect, backend.adapter)
+        yield {lookup.name: lookup, facts.name: facts}, engine
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize(
+    ("field", "op", "values", "expected_ids", "oracle_where"),
+    [
+        (
+            "signed_id",
+            "neq",
+            [9007199254740993],
+            [1, 3, 4, 5],
+            "p.signed_id <> 9007199254740993",
+        ),
+        (
+            "signed_id",
+            "eq",
+            [9007199254740993],
+            [2],
+            "p.signed_id = 9007199254740993",
+        ),
+        (
+            "signed_id",
+            "eq",
+            [DecimalLiteral(value="9007199254740993")],
+            [2],
+            "p.signed_id = 9007199254740993",
+        ),
+        (
+            "signed_id",
+            "neq",
+            [-9007199254740993],
+            [1, 2, 4, 5],
+            "p.signed_id <> -9007199254740993",
+        ),
+        (
+            "unsigned_id",
+            "eq",
+            [18446744073709551615],
+            [4],
+            "p.unsigned_id = 18446744073709551615",
+        ),
+        (
+            "unsigned_id",
+            "not_in",
+            [18446744073709551614, 18446744073709551615],
+            [1, 2, 5],
+            "p.unsigned_id NOT IN (18446744073709551614,18446744073709551615)",
+        ),
+        (
+            "unsigned_id",
+            "eq",
+            [9223372036854775808],
+            [5],
+            "p.unsigned_id = 9223372036854775808",
+        ),
+    ],
+    ids=[
+        "signed-inequality",
+        "signed-tenant-equality",
+        "integral-decimal-tenant",
+        "negative-inequality",
+        "unsigned-tenant-equality",
+        "unsigned-membership",
+        "unsigned-high-bit-tenant",
+    ],
+)
+def test_clickhouse_exact_integer_filter_bindings_preserve_scope_and_final_bag(
+    backend: _Backend,
+    exact_integer_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    required: bool,
+    field: str,
+    op: FilterOp,
+    values: list[int | DecimalLiteral],
+    expected_ids: list[int],
+    oracle_where: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = exact_integer_sources
+    catalog = dict(original)
+    catalog["integer_lookup"] = catalog["integer_lookup"].model_copy(
+        update={"required_filters": [field] if required else []}
+    )
+    predicate = Filter(dimension=f"integer_lookup.{field}", op=op, values=values)
+    native = compile_query(
+        SemanticQuery(dimensions=["integer_lookup.id"], filters=[predicate]),
+        {"integer_lookup": catalog["integer_lookup"]},
+    )
+    assert Counter(int(row["id"]) for row in backend.rows(native)) == Counter(expected_ids)
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["integer_facts.id"],
+            measures=["integer_facts.n"],
+            filters=[predicate],
+        ),
+        catalog,
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(expected_ids)
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    expected_members = Counter(expected_ids)
+    if 1 in expected_members:
+        expected_members[1] += 1
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}integer_facts f "
+        f"LEFT JOIN {backend.prefix}integer_lookup p ON f.id = p.id WHERE {oracle_where}",
+        {},
+    )
+    assert (
+        Counter({int(row["id"]): int(row["n"]) for row in rows})
+        == Counter(int(row[0]) for row in oracle.rows)
+        == expected_members
+    )
+
+
+class _CustomNumericClickHouse(ClickHouseDialect):
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+
+    def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
+        if dim_type == "number":
+            return exp.Placeholder(this=name, kind=self.kind)
+        return super().placeholder(name, dim_type)
+
+
+def test_clickhouse_custom_exact_decimal_codec_preserves_native_binding_and_rows(
+    backend: _Backend, exact_integer_sources: tuple[dict[str, Cube], Engine]
+) -> None:
+    original, _engine = exact_integer_sources
+    native = compile_query(
+        SemanticQuery(
+            dimensions=["integer_lookup.id"],
+            filters=[
+                Filter(dimension="integer_lookup.signed_id", op="eq", values=[9007199254740993])
+            ],
+        ),
+        {"integer_lookup": original["integer_lookup"]},
+        dialects={Dialect.CLICKHOUSE: _CustomNumericClickHouse("Decimal(38, 0)")},
+    )
+    assert native.binding_requirements is not None
+    (binding,) = native.binding_requirements
+    assert binding.driver_type is not None
+    assert exp.DataType.build(binding.driver_type, dialect="clickhouse") == exp.DataType.build(
+        "Decimal(38, 0)", dialect="clickhouse"
+    )
+    assert Counter(int(row["id"]) for row in backend.rows(native)) == Counter([2])
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("kind", ["Decimal(38, 0)", "Float32"])
+def test_clickhouse_custom_numeric_codec_stays_host_owned_and_unknown_pushdown_refuses_scope(
+    backend: _Backend,
+    exact_integer_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    required: bool,
+    kind: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = exact_integer_sources
+    catalog = dict(original)
+    catalog["integer_lookup"] = catalog["integer_lookup"].model_copy(
+        update={"required_filters": ["signed_id"] if required else []}
+    )
+    dialects: dict[Dialect, DialectStrategy] = {Dialect.CLICKHOUSE: _CustomNumericClickHouse(kind)}
+    predicate = Filter(dimension="integer_lookup.signed_id", op="eq", values=[9007199254740993])
+    query = SemanticQuery(
+        dimensions=["integer_facts.id"],
+        measures=["integer_facts.n"],
+        filters=[predicate],
+    )
+    if required:
+        with pytest.raises(CompileError, match="requires a filter on 'signed_id'"):
+            engine.run(
+                compile_federated_query(
+                    query, catalog, dialects=dialects, mode=cast(FederationMode, mode)
+                )
+            )
+        return
+    plan = compile_federated_query(
+        query, catalog, dialects=dialects, mode=cast(FederationMode, mode)
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(range(1, 6))
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}integer_facts f "
+        f"LEFT JOIN {backend.prefix}integer_lookup p ON f.id = p.id "
+        "WHERE p.signed_id = 9007199254740993",
+        {},
+    )
+    assert (
+        Counter({int(row["id"]): int(row["n"]) for row in rows})
+        == Counter(int(row[0]) for row in oracle.rows)
+        == Counter([2])
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("required", [False, True])
+def test_clickhouse_fractional_exact_decimal_remains_merge_only_or_declines_required_scope(
+    backend: _Backend,
+    exact_integer_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    required: bool,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = exact_integer_sources
+    catalog = dict(original)
+    catalog["integer_lookup"] = catalog["integer_lookup"].model_copy(
+        update={"required_filters": ["signed_id"] if required else []}
+    )
+    query = SemanticQuery(
+        dimensions=["integer_facts.id"],
+        measures=["integer_facts.n"],
+        filters=[
+            Filter(
+                dimension="integer_lookup.signed_id",
+                op="neq",
+                values=[DecimalLiteral(value="9007199254740992.1")],
+            )
+        ],
+    )
+    if required:
+        with pytest.raises(CompileError, match="requires a filter on 'signed_id'"):
+            engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
+        return
+    plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(range(1, 6))
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    oracle = backend.adapter.execute(
+        f"SELECT f.id FROM {backend.prefix}integer_facts f "
+        f"LEFT JOIN {backend.prefix}integer_lookup p ON f.id = p.id "
+        "WHERE toDecimal128(p.signed_id, 1) <> toDecimal128('9007199254740992.1', 1)",
+        {},
+    )
+    assert (
+        Counter({int(row["id"]): int(row["n"]) for row in rows})
+        == Counter(int(row[0]) for row in oracle.rows)
+        == Counter([1, 1, 2, 3, 4, 5])
+    )
+
+
+@pytest.mark.parametrize("value", [-(1 << 255) - 1, 1 << 256])
+def test_clickhouse_out_of_range_integer_filter_declines_before_execution(
+    exact_integer_sources: tuple[dict[str, Cube], Engine], value: int
+) -> None:
+    catalog, engine = exact_integer_sources
+    query = SemanticQuery(
+        dimensions=["integer_facts.id"],
+        measures=["integer_facts.n"],
+        filters=[Filter(dimension="integer_lookup.signed_id", op="eq", values=[value])],
+    )
+    with pytest.raises(CompileError, match="exact Int256/UInt256 parameter range"):
+        engine.run(compile_federated_query(query, catalog))
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])

@@ -15,9 +15,62 @@ remain typed refusals, including explicit multi-backend `left_joins`.
 
 Federation retains request predicates after supported lookup joins and before
 final aggregation, including masked/temporal dependencies and physical-source
-unions. Catalog base predicates and security requirements are restored when
-compiling a trusted host-transformed logical plan. Logical plans remain
-privileged host input, not an untrusted planner interface.
+unions. Foreign source-local CNF conjuncts also filter their owning backend when
+their conjunction rejects an all-NULL extended row; the original post-join
+residual remains. Equality, inequality, membership and their negations normally
+reject NULL, as does IS NOT NULL. IS NULL or NOT(IS NOT NULL) alone must stay
+post-join: prefiltering an existing non-NULL match would manufacture an unmatched
+row that passes the residual. A NULL-accepting conjunct can be pushed together
+with another same-source conjunct that rejects the absent row, for example
+`flag IS NULL AND id IS NOT NULL`. Mixed-source OR clauses remain merge-only.
+
+Eligibility also requires equivalent source and merge predicate lowering.
+Foreign ClickHouse `contains` remains merge-only: its native literal search differs from
+the residual's ILIKE wildcard and Unicode case behavior. Such a clause cannot
+justify pushing another NULL-accepting conjunct, including under NOT or OR.
+Foreign ClickHouse fractional `DecimalLiteral` predicates likewise remain merge-only
+rather than rounding an exact decimal through Float64. A required flat filter
+using only these incompatible predicates refuses; use an equivalent supported
+source scope, such as an exact integer tenant key, without discarding the
+required scope or changing the intended membership.
+
+Built-in ClickHouse integer filter parameters, including integral `DecimalLiteral`
+values, now bind losslessly as Int64/UInt64 (or Int256/UInt256 for wider values),
+not Float64. Integers outside the backend's exact 256-bit range refuse with
+`CompileError`. Integral decimals are compared against these bounds **before**
+integer conversion, so compact finite literals such as `1e1000000000` refuse
+without an exponent-sized allocation. Generic floating-point parameters retain
+Float64. Public logical binding types and placeholder APIs are unchanged.
+
+Custom ClickHouse placeholder methods retain their declared driver types and
+parameter values; the compiler does not overwrite an exact `Decimal(38,0)` codec
+with a built-in integer codec. Foreign numeric value predicates using an overridden
+placeholder method remain merge-only because source/merge codec equivalence is not
+established; required scope refuses rather than performing an unrestricted scan.
+Overrides of other strategy methods may retain the built-in placeholder method
+and its proven integer binding path. NULL tests do not bind values and remain
+eligible under the ordinary NULL-rejection rules.
+
+Computed Boolean field operands are parenthesized before all filter operators,
+preserving expressions such as `(a AND b) = false` in ordinary and federated
+owning-backend SQL.
+
+`Cube.required_filters` retains its **flat `filters` only** contract and must be
+enforced in the actual owning-backend SQL. A projected dependency, merge residual
+or `where` tree alone does not satisfy it. Safe original flat filters remain flat
+when routed, even alongside several Boolean conjuncts. A required foreign filter
+that cannot safely run before the LEFT join now raises `CompileError` before any
+fragment executes, rather than fetching an unrestricted foreign source. For
+remediation, supply the intended source scope as an original flat filter (for
+example tenant equality). If NULL membership is also needed, combine it with a
+genuine same-source absent-row-rejecting restriction. If the question truly needs
+unmatched rows and only an unsafe required filter, use a separately authorized,
+appropriately scoped catalog/query design; do not remove the required scope or
+change join meaning merely to bypass the refusal.
+
+Catalog base predicates and security requirements are restored when compiling a
+trusted host-transformed logical plan. Logical plans remain privileged host
+input, not an untrusted planner interface.
 
 Cube-local authorization constrains **returned rows** even when an outer request
 uses OR. Ordinary nested SQL is not a portable security barrier against leaky

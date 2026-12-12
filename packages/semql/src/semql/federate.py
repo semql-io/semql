@@ -40,12 +40,12 @@ queries (returning a degenerate one-fragment plan), but the simpler
 type is preferred whenever federation isn't needed.
 
 Predicate placement contract: CNF is a truth-preserving decomposition, not
-a pushdown license. Only clauses wholly owned by the preserved primary
-partition can filter its fragment. All other request clauses stay after
-merge joins (including foreign-only clauses), before merge aggregation;
-their field dependencies must survive fragment projection/grouping.
-Otherwise a right-side WHERE can silently become ON, retaining unmatched
-host rows or manufacturing NULL matches from filtered-out right rows.
+a pushdown license. Primary-only clauses filter the preserved fragment.
+Foreign-only conjunctions may also filter their owning fragment when they
+reject an all-NULL extended row; every non-primary clause still remains
+after merge joins, before merge aggregation. Their dependencies must survive
+fragment projection/grouping. Pushing a NULL-accepting foreign conjunction
+would manufacture qualifying unmatched rows from rejected existing matches.
 Authorization stays inside each owning fragment. Distributive refinement
 of the primary grain must retain residual dependencies and recompose the
 supported aggregate states; raw_rows retains the full source bag. Trusted
@@ -59,6 +59,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
+from decimal import Decimal
 from itertools import chain
 from typing import TYPE_CHECKING, Literal, Protocol, cast, final
 
@@ -71,12 +72,14 @@ from semql.analysis import (
     SemanticJoin,
     build_analysis,
 )
+from semql.backend import dialect_for
 from semql.cnf import to_cnf as core_to_cnf
 from semql.compile import (
     ColumnMeta,
     CompiledQuery,
     compile_federated_fragment,
     compile_query,
+    uses_builtin_clickhouse_placeholder,
     visible_query_catalog,
 )
 from semql.errors import FederationError
@@ -89,7 +92,7 @@ from semql.logical import (
 )
 from semql.model import Cube, Dialect, Dimension, Join, Measure, Segment, TimeDimension
 from semql.refs import cube_of, field_of, is_qualified
-from semql.spec import BoolExpr, Filter, SemanticQuery, TimeWindow
+from semql.spec import BoolExpr, DecimalLiteral, Filter, SemanticQuery, TimeWindow
 
 FederationMode = Literal["distributive", "raw_rows"]
 """Federation compile-path selector.
@@ -1153,12 +1156,79 @@ def _query_predicate(q: SemanticQuery) -> BoolExpr | Filter | None:
     return terms[0] if len(terms) == 1 else BoolExpr(op="and", children=terms)
 
 
+def _pushdown_scalar_filter(
+    filt: Filter,
+    catalog: dict[str, Cube],
+    dialects: dict[Dialect, DialectStrategy] | None,
+) -> bool:
+    """Require equivalent source/merge scalar lowering before NULL proof."""
+    owner, fld = resolve_field(filt.dimension, catalog)
+    if not isinstance(fld, (Dimension, TimeDimension)):
+        return False
+    if owner.dialect is Dialect.CLICKHOUSE:
+        if (
+            isinstance(fld, Dimension)
+            and fld.type == "number"
+            and filt.op not in ("is_null", "not_null")
+            and not uses_builtin_clickhouse_placeholder(dialect_for(owner.dialect, dialects))
+        ):
+            # A custom numeric codec is host-owned. Preserve it, but do not
+            # assume its precision/coercion agrees with the merge's binding.
+            return False
+        # Source contains is a literal, byte-case-insensitive search; the
+        # residual uses DuckDB ILIKE, with wildcard/Unicode semantics. Even
+        # retaining the residual cannot recover source rows it would remove.
+        if filt.op == "contains":
+            return False
+        # Integral decimals use the exact integer binder. Fractional exact
+        # decimals must not be rounded through the existing Float64 path.
+        if filt.op not in ("is_null", "not_null"):
+            for value in filt.values:
+                if isinstance(value, DecimalLiteral):
+                    number = Decimal(value.value)
+                    if number != number.to_integral_value():
+                        return False
+    return True
+
+
+def _safe_foreign_conjunction(
+    clauses: _Cnf,
+    catalog: dict[str, Cube],
+    dialects: dict[Dialect, DialectStrategy] | None,
+) -> _Cnf:
+    """Select scalar conjuncts that together reject a NULL-extended row.
+
+    Scalar comparisons/membership are UNKNOWN on absent fields, even under
+    NOT. Only positive IS NULL and negated IS NOT NULL are TRUE. An OR is
+    non-TRUE if none of its literals is TRUE; one such conjunct suffices.
+    Leave incompatible lowering and measure/segment clauses merge-only,
+    excluding them from the proof as well as pushdown. Independent safe
+    scope filters remain eligible. No catalog expressions execute.
+    """
+    scalar_clauses: _Cnf = []
+    null_rejecting = False
+    for clause in clauses:
+        if not all(_pushdown_scalar_filter(filt, catalog, dialects) for _negated, filt in clause):
+            continue
+        scalar_clauses.append(clause)
+        true_on_null = any(
+            (filt.op == "is_null" and not negated) or (filt.op == "not_null" and negated)
+            for negated, filt in clause
+        )
+        if not true_on_null:
+            null_rejecting = True
+    return scalar_clauses if null_rejecting else []
+
+
 def _route_where_clauses(
     where: BoolExpr | Filter,
     cube_to_idx: dict[str, int],
+    catalog: dict[str, Cube],
+    dialects: dict[Dialect, DialectStrategy] | None,
 ) -> tuple[dict[int, _Cnf], _Cnf]:
-    """Only primary-only clauses can precede the merge's LEFT joins."""
+    """Clone proven-safe foreign conjuncts, retaining every foreign residual."""
     per_partition: dict[int, _Cnf] = {}
+    foreign: dict[int, _Cnf] = {}
     cross: _Cnf = []
     for clause in _to_cnf(where):
         idxs: set[int] = set()
@@ -1174,6 +1244,11 @@ def _route_where_clauses(
             per_partition.setdefault(0, []).append(clause)
         else:
             cross.append(clause)
+            if len(idxs) == 1:
+                foreign.setdefault(next(iter(idxs)), []).append(clause)
+    for idx, clauses in foreign.items():
+        if safe_clauses := _safe_foreign_conjunction(clauses, catalog, dialects):
+            per_partition[idx] = safe_clauses
     return per_partition, cross
 
 
@@ -1181,6 +1256,8 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
     where: BoolExpr | Filter,
     partitions: list[Partition],
     viewer: AuthContext | None,
+    flat_filters: Sequence[Filter],
+    dialects: dict[Dialect, DialectStrategy] | None,
 ) -> tuple[list[Partition], _Cnf]:
     """Retain post-join truth without exporting masked source values.
 
@@ -1194,7 +1271,9 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
     p: Partition
     cube: Cube
     cube_to_idx = {c.name: i for i, p in enumerate(partitions) for c in p.cubes}
-    per_partition, cross = _route_where_clauses(where, cube_to_idx)
+    catalog = {c.name: c for p in partitions for c in p.cubes}
+    per_partition, cross = _route_where_clauses(where, cube_to_idx, catalog, dialects)
+    flat_keys = {f.model_dump_json() for f in flat_filters}
     leaves: dict[int, dict[str, Filter]] = {}
     for clause in cross:
         for _negated, filt in clause:
@@ -1272,13 +1351,30 @@ def _route_predicates[Partition: (_PartitionPlan, _RawRowPartitionPlan)](
         updates: dict[str, object] = {"dimensions": dimensions}
         clauses = per_partition.get(idx)
         if clauses:
-            local = _clauses_to_boolexpr(clauses)
-            if p.sub_query.where is not None:
-                local = BoolExpr(op="and", children=[p.sub_query.where, local])
-            if isinstance(local, Filter):
-                updates["filters"] = [*p.sub_query.filters, local]
-            else:
-                updates["where"] = local
+            # Preserve the original flat-only required-filter contract.
+            # A WHERE-tree leaf must not become a flat-filter waiver merely
+            # because CNF happened to reduce it to a singleton.
+            local_filters = list(p.sub_query.filters)
+            local_where: _Cnf = []
+            for clause in clauses:
+                if (
+                    len(clause) == 1
+                    and not clause[0][0]
+                    and clause[0][1].model_dump_json() in flat_keys
+                ):
+                    local_filters.append(clause[0][1])
+                else:
+                    local_where.append(clause)
+            updates["filters"] = local_filters
+            if local_where:
+                local = _clauses_to_boolexpr(local_where)
+                if p.sub_query.where is not None:
+                    local = BoolExpr(op="and", children=[p.sub_query.where, local])
+                updates["where"] = (
+                    local
+                    if isinstance(local, BoolExpr)
+                    else BoolExpr(op="and", children=[local, local])
+                )
         out.append(
             dc_replace(
                 p,
@@ -1689,9 +1785,10 @@ def _compile_raw_rows(
     cross_partition_clauses: _Cnf = []
     predicate = _query_predicate(q)
     if predicate is not None:
-        partitions, cross_partition_clauses = _route_predicates(predicate, partitions, viewer)
+        partitions, cross_partition_clauses = _route_predicates(
+            predicate, partitions, viewer, q.filters, dialects
+        )
 
-    required_filter_refs = frozenset(f.dimension for f in q.filters)
     fragments = [
         compile_federated_fragment(
             p.sub_query,
@@ -1706,7 +1803,6 @@ def _compile_raw_rows(
             scope_fns=scope_fns,
             _allow_unbounded_ungrouped=True,
             catalog_context=catalog_context,
-            required_filter_refs=required_filter_refs,
             source_catalog=catalog,
             source_time_window=q.time_dimension,
         )
@@ -2679,8 +2775,9 @@ def compile_federated_query(
     cross_partition_clauses: _Cnf = []
     predicate = _query_predicate(q)
     if predicate is not None:
-        partitions, cross_partition_clauses = _route_predicates(predicate, partitions, viewer)
-    required_filter_refs = frozenset(f.dimension for f in q.filters)
+        partitions, cross_partition_clauses = _route_predicates(
+            predicate, partitions, viewer, q.filters, dialects
+        )
     fragments = [
         compile_federated_fragment(
             p.sub_query,
@@ -2694,7 +2791,6 @@ def compile_federated_query(
             policy=policy,
             scope_fns=scope_fns,
             catalog_context=catalog_context,
-            required_filter_refs=required_filter_refs,
             source_catalog=catalog,
             source_time_window=q.time_dimension,
         )

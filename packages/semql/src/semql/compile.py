@@ -70,7 +70,7 @@ from semql._resolve import (
     resolve_field as _resolve_field_raw,
 )
 from semql.analysis import CatalogContext, SemanticAnalysis, build_analysis
-from semql.backend import DialectStrategy, dialect_for
+from semql.backend import ClickHouseDialect, DialectStrategy, dialect_for
 from semql.bindings import BindingRequirement, final_binding_requirements
 from semql.capabilities import require_query_capabilities
 
@@ -771,6 +771,11 @@ def _agg_node(m: Measure, expr_node: exp.Expression) -> exp.Expression:
     raise CompileError(f"Unsupported aggregate: {agg!r}")  # pragma: no cover
 
 
+def uses_builtin_clickhouse_placeholder(strategy: DialectStrategy) -> bool:
+    """Do not rewrite a host strategy's parameter codec or driver kinds."""
+    return getattr(strategy.placeholder, "__func__", None) is ClickHouseDialect.placeholder
+
+
 _FILTER_BINOPS: dict[str, type[exp.Expression]] = {
     "eq": exp.EQ,
     "neq": exp.NEQ,
@@ -792,6 +797,11 @@ def _filter_node(
 
     Dialect-specific shapes (``contains``) go through the dialect. Type
     checks raise ``FilterTypeError`` with structured attrs."""
+    # A catalog field may itself be a Boolean expression. SQLGlot's binary
+    # constructors do not protect that operand's precedence: a AND b = false
+    # is not (a AND b) = false. Protect it for every filter operator/caller.
+    if isinstance(field, (exp.Connector, exp.Predicate, exp.Not)):
+        field = exp.Paren(this=field)
     op = f.op
     if op == "is_null":
         return exp.Is(this=field, expression=exp.Null())
@@ -1327,17 +1337,13 @@ def _check_lifecycle(touched: list[Cube]) -> None:
     raise CompileError("Query touches deprecated cube(s): " + ", ".join(parts) + ".")
 
 
-def _check_required_filters(
-    touched: list[Cube], q: SemanticQuery, residual_refs: frozenset[str] = frozenset()
-) -> None:
-    """Every ``Cube.required_filters`` must be referenced by a Filter
-    on the query — refuse early so the compiler doesn't have to emit
-    a query the cube author marked as unsafe-without-scope.
+def _check_required_filters(touched: list[Cube], q: SemanticQuery) -> None:
+    """Require flat filters enforced by this query's owning backend.
 
-    ``residual_refs`` comes only from the original request's flat filters:
-    federation can enforce them after its joins without pretending that a
-    projected dependency alone satisfies the declaration."""
-    filter_dims = {f.dimension for f in q.filters} | residual_refs
+    A merge residual or a WHERE-tree reference is not a substitute for the
+    cube author's flat-filter scope contract.
+    """
+    filter_dims = {f.dimension for f in q.filters}
     for cube in touched:
         for req in cube.required_filters:
             if f"{cube.name}.{req}" not in filter_dims:
@@ -1493,7 +1499,6 @@ class _CompileEnv:
         allow_unbounded_ungrouped: bool,
         plan: LogicalPlan | None = None,
         catalog_context: CatalogContext | None = None,
-        residual_filter_refs: frozenset[str] = frozenset(),
     ) -> None:
         # ``plan`` — a prebuilt :class:`LogicalPlan` the env must *trust*
         # verbatim instead of re-lowering ``q`` itself.  ``compile_plan``
@@ -1620,7 +1625,7 @@ class _CompileEnv:
         _check_lifecycle(self.touched)
         _check_viewer_authorization(self.touched, viewer, policy)
         _check_field_visibility(q, catalog, viewer, self.views_map)
-        _check_required_filters(self.touched, q, residual_filter_refs)
+        _check_required_filters(self.touched, q)
         _check_alias_uniqueness(self.touched)
 
         self.dialect = _pick_single_dialect(self.touched)
@@ -1751,13 +1756,17 @@ class _CompileEnv:
         self.cube_aliases: dict[str, str] = {c.name: c.alias for c in self.cubes_in_from}
         self.strategy = dialect_for(self.dialect, dialects)
         self.sqlglot_dialect = sqlglot_dialect_for(self.dialect)
+        self._exact_clickhouse_integers = (
+            self.dialect is Dialect.CLICKHOUSE
+            and uses_builtin_clickhouse_placeholder(self.strategy)
+        )
 
-        # Param binder state. Memoise ``(value, dim_type) → placeholder``
+        # Param binder state. Memoise ``(value, dim_type, type) → placeholder``
         # so a filter value referenced in both compare-mode CTEs binds
         # once — the database round-trip stays cheap and the planner's
         # intent (one filter, one bound value) is preserved.
         self.params: dict[str, Any] = {}
-        self._binds: dict[tuple[Any, str], str] = {}
+        self._binds: dict[tuple[Any, str, type[Any]], str] = {}
         self._logical_binding_types: dict[str, str] = {}
 
         # Output-column allocation. Collision-prefix any name that
@@ -1900,15 +1909,58 @@ class _CompileEnv:
         return exp.Cast(this=exp.Null(), to=exp.DataType.build(storage))
 
     def bind(self, value: Any, dim_type: str) -> exp.Placeholder:  # noqa: ANN401
-        """Allocate (or reuse) a parameter placeholder for ``value``."""
-        key = (value, dim_type)
-        if key in self._binds:
-            return self.strategy.placeholder(self._binds[key], dim_type)
-        name = f"p{len(self.params)}"
-        self.params[name] = value
-        self._binds[key] = name
-        self._logical_binding_types[name] = dim_type
-        return self.strategy.placeholder(name, dim_type)
+        """Allocate (or reuse) a parameter, preserving exact CH integers."""
+        if (
+            self._exact_clickhouse_integers
+            and dim_type == "number"
+            and isinstance(value, Decimal)
+            and value == value.to_integral_value()
+        ):
+            # Compare compact Decimal exponents before expanding an integer.
+            # A finite value such as 1e1000000000 must refuse without allocating
+            # an enormous Python int merely to discover that it is out of range.
+            if not -(1 << 255) <= value < (1 << 256):
+                raise CompileError(
+                    "Numeric filter integer exceeds ClickHouse's exact Int256/UInt256 "
+                    "parameter range."
+                )
+            value = int(value)
+        # Python equates int/float values, but their driver types need not
+        # have the same comparison semantics against an integer source.
+        key = (value, dim_type, type(cast(object, value)))
+        name = self._binds.get(key)
+        if name is None:
+            name = f"p{len(self.params)}"
+            self.params[name] = value
+            self._binds[key] = name
+            self._logical_binding_types[name] = dim_type
+        placeholder = self.strategy.placeholder(name, dim_type)
+        bound = self.params[name]
+        if (
+            self._exact_clickhouse_integers
+            and dim_type == "number"
+            and isinstance(bound, int)
+            and not isinstance(bound, bool)
+        ):
+            # Float64 cannot carry every integer beyond 2**53. The physical
+            # field can be Int64/UInt64 (or wider), so choose an exact driver
+            # type from the value, not the logical field's generic "number".
+            # Reused binds retain one driver type at every SQL occurrence.
+            if -(1 << 63) <= bound < (1 << 63):
+                driver_type = "Int64"
+            elif 0 <= bound < (1 << 64):
+                driver_type = "UInt64"
+            elif -(1 << 255) <= bound < (1 << 255):
+                driver_type = "Int256"
+            elif 0 <= bound < (1 << 256):
+                driver_type = "UInt256"
+            else:
+                raise CompileError(
+                    "Numeric filter integer exceeds ClickHouse's exact Int256/UInt256 "
+                    "parameter range."
+                )
+            placeholder.set("kind", driver_type)
+        return placeholder
 
     def resolve_in_ctx(self, sql: str) -> str:
         """Apply ``{alias}`` / ``{ctx.X}`` substitution to a raw SQL fragment."""
@@ -3984,7 +4036,6 @@ def compile_federated_fragment(
     policy: PolicyFn | None,
     scope_fns: dict[str, ScopeFn] | None,
     catalog_context: CatalogContext | None,
-    required_filter_refs: frozenset[str],
     source_catalog: dict[str, Cube],
     source_time_window: TimeWindow | None,
     _allow_unbounded_ungrouped: bool = False,
@@ -4012,7 +4063,6 @@ def compile_federated_fragment(
         scope_fns=scope_fns,
         allow_unbounded_ungrouped=_allow_unbounded_ungrouped,
         catalog_context=catalog_context,
-        residual_filter_refs=required_filter_refs,
     )
     env.predicate_projections = predicate_projections
     env.physical_scan_catalog = source_catalog

@@ -249,10 +249,11 @@ def test_filter_only_foreign_cube_engages_federation() -> None:
         catalog,
     )
     assert len(plan.fragments) == 2
-    # The lookup must expose the residual dependency without filtering away
-    # rows before the LEFT join's null extension.
+    # Equality safely reduces the lookup scan, but must also remain post-join
+    # so rows whose matches were filtered away cannot survive null extension.
     bq_idx = next(i for i, f in enumerate(plan.fragments) if f.dialect is Dialect.BIGQUERY)
     assert "tier" in plan.fragments[bq_idx].columns
+    assert "gold" in plan.fragments[bq_idx].params.values()
     (clause,) = plan.merge_spec.cross_partition_clauses
     assert clause == ((False, bq_idx, "tier", "eq", ("gold",)),)
     # And the merge still bridges the two fragments on the join key.
@@ -765,8 +766,8 @@ def test_raw_rows_cross_partition_or_lifted_to_merge() -> None:
 
 
 def test_raw_rows_cross_partition_and_splits_by_cnf() -> None:
-    """CNF splits A (preserved primary) from B (nullable lookup):
-    only A can filter its fragment; B remains a post-join restriction."""
+    """CNF splits A from B: both equalities safely filter their fragments,
+    while B also remains a post-join restriction."""
     from semql.spec import BoolExpr
 
     catalog = _federated_catalog()
@@ -785,6 +786,7 @@ def test_raw_rows_cross_partition_and_splits_by_cnf() -> None:
     primary = plan.fragments[0]
     satellite = plan.fragments[1]
     assert "paid" in str(primary.params.values())
+    assert "gold" in satellite.params.values()
     assert "tier" in satellite.columns
     (clause,) = plan.merge_spec.cross_partition_clauses
     assert clause == ((False, 1, "tier", "eq", ("gold",)),)

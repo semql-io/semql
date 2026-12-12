@@ -1,18 +1,21 @@
 """Distributive-mode federation now lifts where + segments.
 
-Both execution modes share CNF decomposition. Only primary-only request
-clauses can filter the preserved fragment; foreign-only and mixed clauses
-remain post-join residuals. Residual dependencies survive projection and
-grouping so filtering precedes final merge aggregation. Named segments
-retain their owning cube's source-stage semantics.
+Both execution modes share CNF decomposition. Primary-only clauses filter
+the preserved fragment; proven NULL-rejecting foreign conjunctions also
+filter their owning source. All foreign-only and mixed clauses remain
+post-join residuals. Dependencies survive projection and grouping so
+filtering precedes final aggregation. Named segments remain source-local.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import cast
 
 import duckdb
+import pytest
 from semql import (
+    CompileError,
     Cube,
     Dialect,
     Dimension,
@@ -102,14 +105,8 @@ def test_distributive_where_single_partition_routes_to_fragment() -> None:
 
 
 def test_distributive_where_cross_partition_lands_in_merge() -> None:
-    """A where clause whose dims span two partitions survives the
-    fragment compilation (each fragment gets the local piece) and the
-    merge applies the residual.
-
-    With an OR of (status, tier) the CNF split puts each leaf in its
-    own fragment, and the merge SQL does the OR across the joined
-    rows.
-    """
+    """A mixed-source OR cannot filter either fragment: project both
+    dependencies and apply the disjunction after the merge join."""
     catalog = _catalog()
     q = SemanticQuery(
         measures=["orders.revenue"],
@@ -123,9 +120,7 @@ def test_distributive_where_cross_partition_lands_in_merge() -> None:
         ),
     )
     plan = compile_federated_query(q, catalog)
-    # Both fragments carry their local filter.
-    frags_concat = "\n".join(f.sql for f in plan.fragments)
-    assert "status" in frags_concat or "paid" in frags_concat
+    assert all(not fragment.params for fragment in plan.fragments)
     # The cross-partition OR rides into the spec as a residual clause
     # (rendered as a post-join WHERE by the engine). Both partitions'
     # columns appear, resolved to fragment coordinates.
@@ -211,6 +206,34 @@ def test_distributive_where_engine_end_to_end_matches_reference() -> None:
         "GROUP BY c.region ORDER BY c.region"
     ).fetchall()
     assert sorted(result.rows) == sorted(baseline)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["orders", "customers"])
+@pytest.mark.parametrize("flat", [False, True])
+def test_required_filters_keep_original_flat_contract(mode: str, owner: str, flat: bool) -> None:
+    from semql.federate import FederationMode
+
+    catalog = _catalog()
+    field = "status" if owner == "orders" else "tier"
+    value = "paid" if owner == "orders" else "gold"
+    catalog[owner] = catalog[owner].model_copy(update={"required_filters": [field]})
+    predicate = Filter(dimension=f"{owner}.{field}", op="eq", values=[value])
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        dimensions=["customers.region"],
+        filters=[predicate] if flat else [],
+        where=BoolExpr(op="and", children=[predicate, predicate]) if not flat else None,
+    )
+    if not flat:
+        with pytest.raises(CompileError, match=f"requires a filter on '{field}'"):
+            compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+    else:
+        plan = compile_federated_query(query, catalog, mode=cast(FederationMode, mode))
+        fragment = next(
+            fragment for fragment in plan.fragments if owner in fragment.touched_cube_names
+        )
+        assert value in fragment.params.values()
 
 
 # ---------------------------------------------------------------------------
