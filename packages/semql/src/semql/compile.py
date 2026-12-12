@@ -535,18 +535,7 @@ def _apply_mask_metadata(
     out: list[ColumnMeta] = []
     for cm in column_meta:
         if (cm.name, cm.kind) in masked_pairs:
-            out.append(
-                ColumnMeta(
-                    name=cm.name,
-                    kind=cm.kind,
-                    display_name=cm.display_name,
-                    unit=cm.unit,
-                    display_unit=cm.display_unit,
-                    format=cm.format,
-                    storage_type=cm.storage_type,
-                    masked=True,
-                )
-            )
+            out.append(_dc_replace(cm, masked=True))
         else:
             out.append(cm)
     return out
@@ -2259,6 +2248,24 @@ class _CompileEnv:
             )
         return agg
 
+    def projected_measure_expr(self, cube: Cube, measure: Measure, col_name: str) -> exp.Expression:
+        """Keep the grouping operator even when its only output is masked.
+
+        MAX over a typed NULL is an input-free aggregate carrier: it preserves
+        global and grouped cardinality without reading the protected expression.
+        Custom constants are applied after that carrier, including on empty
+        input; aggregating the custom constant itself would lose that identity.
+        """
+        if not self.field_is_masked(measure):
+            return self.build_measure_expr(cube, measure)
+        mask = self.masked_field_expr(measure, exp.Null(), col_name)
+        if self.plan.aggregate is None:
+            return mask
+        if measure.mask_value is None:
+            return exp.Max(this=mask)
+        null = exp.Cast(this=exp.Null(), to=exp.DataType.build("text"))
+        return exp.Coalesce(this=exp.Max(this=null), expressions=[mask])
+
     def effective_time_range(self, time_range: tuple[str, str]) -> tuple[str, str]:
         """Normalize one effective DATE window for every emission consumer."""
         if self.time_dim is None or self.time_dim.type != "date":
@@ -2481,11 +2488,7 @@ class _CompileEnv:
                 )
             elif isinstance(col.field, Measure):
                 measure_count += 1
-                # ``build_measure_expr`` needs (cube, measure) — both
-                # are on the ColumnRef.
-                expr = self.masked_field_expr(
-                    col.field, self.build_measure_expr(col.cube, col.field), col_name
-                )
+                expr = self.projected_measure_expr(col.cube, col.field, col_name)
             else:  # Synthetic inline output, deferred to ``_emit_simple_query``.
                 continue
             sel = sel.select(exp.alias_(expr, out_name, copy=False), copy=False)
@@ -3006,8 +3009,18 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         pri_col = f"{output_name}_prior"
         delta_col = f"{output_name}_delta"
         pct_col = f"{output_name}_pct_change"
-        outer = outer.select(exp.alias_(cur_ref.copy(), cur_col, copy=False), copy=False)
-        outer = outer.select(exp.alias_(pri_ref.copy(), pri_col, copy=False), copy=False)
+        outer = outer.select(
+            exp.alias_(
+                env.masked_field_expr(measure, cur_ref.copy(), cur_col), cur_col, copy=False
+            ),
+            copy=False,
+        )
+        outer = outer.select(
+            exp.alias_(
+                env.masked_field_expr(measure, pri_ref.copy(), pri_col), pri_col, copy=False
+            ),
+            copy=False,
+        )
 
         coalesced_cur = exp.Anonymous(
             this="COALESCE", expressions=[cur_ref.copy(), exp.Literal.number(0)]
@@ -3017,7 +3030,9 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         )
         outer = outer.select(
             exp.alias_(
-                exp.Sub(this=coalesced_cur, expression=coalesced_pri),
+                env.masked_field_expr(
+                    measure, exp.Sub(this=coalesced_cur, expression=coalesced_pri), delta_col
+                ),
                 delta_col,
                 copy=False,
             ),
@@ -3045,7 +3060,10 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
             ],
             default=exp.Null(),
         )
-        outer = outer.select(exp.alias_(pct_expr, pct_col, copy=False), copy=False)
+        outer = outer.select(
+            exp.alias_(env.masked_field_expr(measure, pct_expr, pct_col), pct_col, copy=False),
+            copy=False,
+        )
         facet_columns = [cur_col, pri_col, delta_col, pct_col]
         outer_columns.extend(facet_columns)
 
@@ -3062,6 +3080,7 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         )
         for meta, output_column in zip(facet_meta, facet_columns, strict=True):
             meta.name = output_column
+            meta.masked = env.field_is_masked(measure)
         cm.extend(facet_meta)
 
     seen_columns: set[str] = set()
@@ -3573,7 +3592,10 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
     measure_alias_map: dict[str, tuple[exp.Expression, str]] = {}
     measures_by_column: dict[str, tuple[exp.Expression, str]] = {}
     for (cube_owner, m), col_name in zip(env.measure_fields, measure_col_names, strict=True):
-        binding = (env.build_measure_expr(cube_owner, m), env.alias_map.get(col_name, col_name))
+        binding = (
+            env.projected_measure_expr(cube_owner, m, col_name),
+            env.alias_map.get(col_name, col_name),
+        )
         measures_by_column[col_name] = binding
         for ref in (m.name, col_name, binding[1]):
             measure_alias_map[ref] = binding
@@ -3828,17 +3850,18 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
         outer = outer.with_("agg", select_node, copy=False)
         outer = outer.with_("spine", spine_inner, copy=False)
         outer = outer.select(exp.column(time_col_name, table="spine"), copy=False)
-        for col_name in measure_col_names:
+        for (_cube, measure), col_name in zip(env.measure_fields, measure_col_names, strict=True):
             output_name = env.alias_map.get(col_name, col_name)
+            filled = exp.Anonymous(
+                this="COALESCE",
+                expressions=[
+                    exp.column(output_name, table="agg"),
+                    exp.Literal.number(fill_value),
+                ],
+            )
             outer = outer.select(
                 exp.alias_(
-                    exp.Anonymous(
-                        this="COALESCE",
-                        expressions=[
-                            exp.column(output_name, table="agg"),
-                            exp.Literal.number(fill_value),
-                        ],
-                    ),
+                    env.masked_field_expr(measure, filled, output_name),
                     output_name,
                     copy=False,
                 ),

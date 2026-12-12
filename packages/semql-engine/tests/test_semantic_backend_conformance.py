@@ -877,6 +877,274 @@ def test_dense_time_fill_executes_with_untouched_bindings(backend: _Backend) -> 
     }
 
 
+@pytest.mark.parametrize("entrypoint", ["query", "plan", "federated"])
+@pytest.mark.parametrize("measure_name", ["amount", "n"])
+@pytest.mark.parametrize("mask", [None, "'REDACTED'", ""])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_native_masked_aggregate_preserves_population_cardinality(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    measure_name: str,
+    mask: str | None,
+    grouped: bool,
+    empty: bool,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    measure.model_copy(
+                        update={
+                            "sql": "{o}.protected_column_does_not_exist",
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": mask,
+                        }
+                    )
+                    for measure in orders.measures
+                ]
+            }
+        )
+    }
+    query = SemanticQuery(
+        dimensions=["orders.id"] if grouped else [],
+        measures=[f"orders.{measure_name}"],
+        filters=[
+            Filter(dimension="orders.id", op="lt", values=[0])
+            if empty
+            else Filter(dimension="orders.id", op="in", values=[1, 2])
+        ],
+        order=[("orders.id", "asc")] if grouped else [],
+    )
+    viewer = AuthContext(viewer_id="masked-reader", roles=["reader"])
+    rows: collections.abc.Iterable[collections.abc.Sequence[Any]]
+    if entrypoint == "federated":
+        plan = compile_federated_query(query, catalog, viewer=viewer)
+        # The native fragment and the single-fragment executor expose only
+        # the selected outputs, never the protected aggregate input.
+        assert len(plan.fragments) == 1
+        fragment = plan.fragments[0]
+        direct = backend.adapter.execute(fragment.sql, fragment.params)
+        result = Engine(adapters={backend.dialect: backend.adapter}).run(plan)
+        assert direct.rows == result.rows
+        rows, columns, metadata, analysis = (
+            result.rows,
+            result.columns,
+            result.column_meta,
+            result.analysis,
+        )
+    else:
+        compiled = (
+            compile_plan(to_logical_plan(query, catalog), catalog, viewer=viewer)
+            if entrypoint == "plan"
+            else compile_query(query, catalog, viewer=viewer)
+        )
+        executed = backend.adapter.execute(compiled.sql, compiled.params)
+        rows, columns, metadata, analysis = (
+            executed.rows,
+            compiled.columns,
+            compiled.column_meta,
+            compiled.analysis,
+        )
+    constant = None if mask is None else mask.strip("'")
+    expected = ([] if empty else [(1, constant), (2, constant)]) if grouped else [(constant,)]
+    assert rows == expected
+    assert columns == (["id"] if grouped else []) + [measure_name]
+    assert [(meta.name, meta.masked) for meta in metadata] == [
+        (name, name == measure_name) for name in columns
+    ]
+    assert metadata[-1].additive
+    assert analysis is not None
+    nodes = {node.node_id: node for node in analysis.nodes}
+    assert [(output.sql_alias, nodes[output.node_id].masked) for output in analysis.outputs] == [
+        (name, name == measure_name) for name in columns
+    ]
+
+
+@pytest.mark.parametrize("entrypoint", ["query", "plan"])
+@pytest.mark.parametrize("population", ["both", "current-only", "prior-only", "empty"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("mask", [None, "'REDACTED'", ""])
+def test_native_masked_comparison_masks_every_facet_after_period_matching(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    entrypoint: str,
+    population: str,
+    grouped: bool,
+    mask: str | None,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    measure.model_copy(
+                        update={
+                            "sql": "{o}.protected_column_does_not_exist",
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": mask,
+                        }
+                    )
+                    for measure in orders.measures
+                ]
+            }
+        )
+    }
+    current = (
+        ("2024-02-01", "2024-03-01")
+        if population in ("both", "current-only")
+        else ("2024-03-01", "2024-04-01")
+    )
+    prior = (
+        ("2024-01-01", "2024-02-01")
+        if population in ("both", "prior-only")
+        else ("2023-12-01", "2024-01-01")
+    )
+    query = SemanticQuery(
+        dimensions=["orders.id"] if grouped else [],
+        measures=["orders.amount", "orders.n"],
+        time_dimension=TimeWindow(dimension="orders.at", range=current),
+        compare=CompareWindow(mode="explicit", range=prior),
+        order=[("orders.id", "asc")] if grouped else [],
+    )
+    viewer = AuthContext(viewer_id="masked-reader", roles=["reader"])
+    rows: collections.abc.Iterable[collections.abc.Sequence[Any]]
+    compiled = (
+        compile_plan(to_logical_plan(query, catalog), catalog, viewer=viewer)
+        if entrypoint == "plan"
+        else compile_query(query, catalog, viewer=viewer)
+    )
+    executed = backend.adapter.execute(compiled.sql, compiled.params)
+    rows, columns, metadata, analysis = (
+        executed.rows,
+        compiled.columns,
+        compiled.column_meta,
+        compiled.analysis,
+    )
+    constant = None if mask is None else mask.strip("'")
+    facets = (constant,) * 8
+    ids = ([1, 2] if population in ("both", "current-only") else []) + (
+        [3, 4] if population in ("both", "prior-only") else []
+    )
+    expected = [(key, *facets) for key in ids] if grouped else [facets]
+    assert rows == expected
+    metric_columns = [
+        f"{measure}_{facet}"
+        for measure in ("amount", "n")
+        for facet in ("current", "prior", "delta", "pct_change")
+    ]
+    assert columns == (["id"] if grouped else []) + metric_columns
+    assert [(meta.name, meta.kind, meta.masked) for meta in metadata] == [
+        (name, "dimension" if name == "id" else "computed", name != "id") for name in columns
+    ]
+    assert analysis is not None
+    nodes = {node.node_id: node for node in analysis.nodes}
+    assert [(output.sql_alias, nodes[output.node_id].masked) for output in analysis.outputs] == [
+        (name, name != "id") for name in columns
+    ]
+
+
+@pytest.mark.parametrize("mask", [None, "'REDACTED'", ""])
+def test_native_dense_fill_does_not_replace_a_selected_measure_mask(
+    backend: _Backend, coordinate_catalog: dict[str, Cube], mask: str | None
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    orders.measures[0].model_copy(
+                        update={
+                            "sql": "{o}.protected_column_does_not_exist",
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": mask,
+                        }
+                    )
+                ]
+            }
+        )
+    }
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["orders.amount"],
+            time_dimension=TimeWindow(
+                dimension="orders.at",
+                range=("2024-02-01", "2024-02-03"),
+                granularity="day",
+                fill_nulls_with=0,
+            ),
+            order=[("orders.at", "asc")],
+        ),
+        catalog,
+        viewer=AuthContext(viewer_id="masked-reader", roles=["reader"]),
+    )
+    result = backend.adapter.execute(compiled.sql, compiled.params)
+    constant = None if mask is None else mask.strip("'")
+    assert [(str(row[0])[:10], row[1]) for row in result.rows] == [
+        ("2024-02-01", constant),
+        ("2024-02-02", constant),
+    ]
+    assert compiled.column_meta[-1].masked
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("mask", [None, "'REDACTED'", ""])
+def test_native_unmasked_catalog_ratio_keeps_independently_masked_operands(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    empty: bool,
+    mask: str | None,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    *[
+                        measure.model_copy(
+                            update={
+                                "required_roles": ["reader"],
+                                "mask_roles": ["reader"],
+                                "mask_value": mask,
+                            }
+                        )
+                        for measure in orders.measures
+                    ],
+                    Measure(
+                        name="public_rate",
+                        sql="",
+                        agg="ratio",
+                        numerator="amount",
+                        denominator="n",
+                    ),
+                ]
+            }
+        )
+    }
+    compiled = compile_query(
+        SemanticQuery(
+            measures=["orders.amount", "orders.n", "orders.public_rate"],
+            filters=[
+                Filter(dimension="orders.id", op="lt", values=[0])
+                if empty
+                else Filter(dimension="orders.id", op="in", values=[1, 2])
+            ],
+        ),
+        catalog,
+        viewer=AuthContext(viewer_id="masked-reader", roles=["reader"]),
+    )
+    constant = None if mask is None else mask.strip("'")
+    assert backend.adapter.execute(compiled.sql, compiled.params).rows == [
+        (constant, constant, None if empty else 15)
+    ]
+    assert [meta.masked for meta in compiled.column_meta] == [True, True, False]
+
+
 def test_compare_missing_prior_null_and_delta_policy(backend: _Backend) -> None:
     compiled = backend.compile(
         SemanticQuery(
@@ -3575,6 +3843,119 @@ def test_real_ratio_zero_denominator_is_null(backend: _Backend) -> None:
     assert rows["zero"]["share"] is None
     assert float(rows["negative"]["share"]) == pytest.approx(-0.05)
     assert float(rows["positive"]["share"]) == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("tail", ["none", "having-pass", "having-reject", "limit-zero", "offset"])
+def test_native_empty_semi_join_preserves_outer_aggregate_identity(
+    backend: _Backend, grouped: bool, tail: str
+) -> None:
+    from semql import SemiJoin, compile_semi_join_query
+    from semql_engine import run_semi_join
+
+    cube = Cube(
+        name="events",
+        table=backend.prefix + "events",
+        alias="e",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="id", sql="{e}.id", type="number")],
+        measures=[
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="amount", sql="{e}.amount", agg="sum"),
+        ],
+        scope="owned",
+        required_filters=["id"],
+    )
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{e}.id >= 1")
+
+    query = SemanticQuery(
+        dimensions=["events.id"] if grouped else [],
+        measures=["events.n", "events.amount"],
+        filters=[Filter(dimension="events.id", op="gte", values=[1])],
+        semi_joins=[
+            SemiJoin(
+                dimension="events.id",
+                select="events.id",
+                source=SemanticQuery(
+                    dimensions=["events.id"],
+                    filters=[Filter(dimension="events.id", op="lt", values=[0])],
+                ),
+            )
+        ],
+        having=[Filter(dimension="events.n", op="eq", values=[0 if tail == "having-pass" else 1])]
+        if tail in ("having-pass", "having-reject")
+        else [],
+        limit=0 if tail == "limit-zero" else 1 if tail == "offset" else None,
+        offset=1 if tail == "offset" else None,
+    )
+    plan = compile_semi_join_query(
+        query,
+        {"events": cube},
+        viewer=AuthContext(viewer_id="native-reader", roles=["reader"]),
+        scope_fns={"owned": owned},
+    )
+    result = run_semi_join(plan, Engine(adapters={backend.dialect: backend.adapter}))
+    expected = [] if grouped or tail in ("having-reject", "limit-zero", "offset") else [(0, None)]
+    assert result.rows == expected
+    assert result.columns == (["id"] if grouped else []) + ["n", "amount"]
+    assert [(meta.name, meta.masked) for meta in result.column_meta] == [
+        (name, False) for name in result.columns
+    ]
+    assert result.analysis is not None
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert "scope:owned" in result.analysis.populations[0].policy_refs
+
+
+@pytest.mark.parametrize("comparison", [False, True])
+@pytest.mark.parametrize("mask", [None, "'REDACTED'", ""])
+def test_native_masked_having_uses_the_final_output(
+    backend: _Backend,
+    coordinate_catalog: dict[str, Cube],
+    comparison: bool,
+    mask: str | None,
+) -> None:
+    orders = coordinate_catalog["orders"]
+    catalog = {
+        "orders": orders.model_copy(
+            update={
+                "measures": [
+                    orders.measures[0].model_copy(
+                        update={
+                            "sql": "{o}.protected_column_does_not_exist",
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": mask,
+                        }
+                    )
+                ]
+            }
+        )
+    }
+    target = "compare.amount.delta" if comparison else "orders.amount"
+    query = SemanticQuery(
+        measures=["orders.amount"],
+        time_dimension=TimeWindow(dimension="orders.at", range=("2024-02-01", "2024-03-01"))
+        if comparison
+        else None,
+        compare=CompareWindow(mode="explicit", range=("2024-01-01", "2024-02-01"))
+        if comparison
+        else None,
+        order=[(target, "asc")],
+    )
+    viewer = AuthContext(viewer_id="masked-reader", roles=["reader"])
+    for keep in (True, False):
+        op: FilterOp = "is_null" if (mask is None) == keep else "not_null"
+        compiled = compile_query(
+            query.model_copy(update={"having": [Filter(dimension=target, op=op)]}),
+            catalog,
+            viewer=viewer,
+        )
+        constant = None if mask is None else mask.strip("'")
+        assert backend.adapter.execute(compiled.sql, compiled.params).rows == (
+            [(constant,) * (4 if comparison else 1)] if keep else []
+        )
 
 
 def test_real_empty_filtered_aggregate_returns_no_groups(backend: _Backend) -> None:
@@ -9233,6 +9614,140 @@ def test_autoplan_hints_preserve_native_left_lookup_bag_and_null_fact_keys(
         assert Counter(tuple(row) for row in result.rows) == Counter(expected)
         assert Counter(tuple(row) for row in ordinary.rows) == Counter(expected)
         assert sum(row[1] for row in result.rows) == sum(row[1] for row in expected)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("tail", ["none", "having-pass", "having-reject", "limit-zero", "offset"])
+def test_native_absent_lookup_scalar_identity_agrees_across_autoplan_hints(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    grouped: bool,
+    tail: str,
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederationMode
+    from semql.semijoin import compile_semi_join_query
+    from semql_engine import run_semi_join
+
+    original, engine = residual_sources
+    query = SemanticQuery(
+        dimensions=["residual_facts.id"] if grouped else [],
+        measures=["residual_facts.n", "residual_facts.amount"],
+        filters=[Filter(dimension="customers.id", op="gt", values=[1000])],
+        having=[
+            Filter(
+                dimension="residual_facts.n",
+                op="eq",
+                values=[0 if tail == "having-pass" else 1],
+            )
+        ]
+        if tail in ("having-pass", "having-reject")
+        else [],
+        limit=0 if tail == "limit-zero" else 1 if tail == "offset" else None,
+        offset=1 if tail == "offset" else None,
+    )
+    expected = [] if grouped or tail in ("having-reject", "limit-zero", "offset") else [(0, None)]
+    for size_hint in (1, 10_001):
+        catalog = dict(original)
+        catalog["customers"] = catalog["customers"].model_copy(update={"size_hint": size_hint})
+        planned = autoplan(query, catalog)
+        assert [decision.strategy for decision in planned.decisions] == [
+            "semi_join" if size_hint == 1 else "bridge_merge"
+        ]
+        result = (
+            run_semi_join(
+                compile_semi_join_query(planned.query, catalog, mode=cast(FederationMode, mode)),
+                engine,
+            )
+            if planned.query.semi_joins
+            else engine.run(
+                compile_federated_query(planned.query, catalog, mode=cast(FederationMode, mode))
+            )
+        )
+        assert result.rows == expected
+        assert result.columns == (["id"] if grouped else []) + ["n", "amount"]
+        assert [meta.name for meta in result.column_meta] == result.columns
+        assert result.analysis is not None
+        assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("op", ["in", "not_in"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("mask_case", ["unmasked", "null", "constant"])
+def test_native_empty_semi_join_foreign_binding_keeps_scalar_and_missing_lookup_semantics(
+    backend: _Backend,
+    residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    op: Literal["in", "not_in"],
+    grouped: bool,
+    mask_case: str,
+) -> None:
+    from semql import SemiJoin, compile_semi_join_query
+    from semql.federate import FederationMode
+    from semql_engine import run_semi_join
+
+    original, engine = residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    if mask_case != "unmasked":
+        catalog["customers"] = customers.model_copy(
+            update={
+                "dimensions": [
+                    dimension.model_copy(
+                        update={
+                            "required_roles": ["reader"],
+                            "mask_roles": ["reader"],
+                            "mask_value": "'HIDDEN'" if mask_case == "constant" else None,
+                        }
+                    )
+                    if dimension.name == "region"
+                    else dimension
+                    for dimension in customers.dimensions
+                ]
+            }
+        )
+    query = SemanticQuery(
+        dimensions=["residual_facts.id"] if grouped else [],
+        measures=["residual_facts.n", "residual_facts.amount"],
+        semi_joins=[
+            SemiJoin(
+                dimension="customers.region",
+                op=op,
+                select="customers.region",
+                source=SemanticQuery(
+                    dimensions=["customers.region"],
+                    filters=[Filter(dimension="customers.id", op="gt", values=[1000])],
+                ),
+            )
+        ],
+        order=[("residual_facts.id", "asc")] if grouped else [],
+    )
+    plan = compile_semi_join_query(
+        query,
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        mode=cast(FederationMode, mode),
+    )
+    result = run_semi_join(plan, engine)
+    expected: list[tuple[object, ...]]
+    if op == "in":
+        expected = [] if grouped else [(0, None)]
+    else:
+        # Fact 5 has no lookup. Empty NOT IN must not turn the LEFT lookup
+        # into membership in just the represented customer IDs.
+        expected = (
+            [(1, 2, 10), (2, 1, 20), (3, 1, 30), (4, 1, 40), (5, 1, 50)] if grouped else [(6, 150)]
+        )
+    assert result.rows == expected
+    assert result.columns == (["id"] if grouped else []) + ["n", "amount"]
+    assert [(meta.name, meta.masked) for meta in result.column_meta] == [
+        (name, False) for name in result.columns
+    ]
+    assert result.analysis is not None
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
 
 
 @pytest.fixture(scope="module")

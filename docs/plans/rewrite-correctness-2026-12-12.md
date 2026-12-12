@@ -504,3 +504,20 @@ Verification passed 703 compiler/consumer tests and 140 native cases, with
 52 inapplicable cells skipped. Ruff, mypy and Pyright passed for 15 affected
 files; API comparison found no breaking changes. Scoped Large source review
 reported no remaining actionable findings in these five repairs.
+
+### Empty-population and native-mask closure
+
+Empty staged semi-joins now execute the ordinary outer query over an empty
+population, preserving scalar identities, grouped bags, HAVING and pagination.
+Public nonempty membership validation remains unchanged. Native masked
+aggregates preserve cardinality without fetching inputs solely for a masked
+output; supported comparison facets and dense filling retain final masks.
+Explicitly unmasked catalog ratios retain authorized operand semantics.
+
+Verification passed 538 compiler/caller tests and nine snapshots, with one
+existing expected failure, plus 529 native cases with 44 inapplicable cells
+skipped. Ruff, mypy and Pyright passed for ten affected files; API comparison
+found no breaking changes. Scoped Large source review cleared both repairs.
+Four obsolete SQL-shape snapshots of incorrect per-entity symmetric output and
+their dedicated fixture were removed; independent native regrouping oracles
+remain.

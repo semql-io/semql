@@ -131,6 +131,49 @@ def _semi_join_rows(q: SemanticQuery, engine: Engine) -> tuple[_RowMap, list[str
     return {tuple(r[:-1]): tuple(r) for r in result.rows}, list(result.columns)
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("tail", ["none", "having-pass", "having-reject", "limit-zero", "offset"])
+def test_absent_lookup_preserves_scalar_identity_across_autoplan_size_hints(
+    pg_con: duckdb.DuckDBPyConnection,
+    bq_con: duckdb.DuckDBPyConnection,
+    grouped: bool,
+    tail: str,
+) -> None:
+    catalog = _catalog()
+    activity = catalog["activity"]
+    catalog["activity"] = activity.model_copy(
+        update={"measures": [Measure(name="n", sql="*", agg="count"), *activity.measures]}
+    )
+    query = SemanticQuery(
+        dimensions=["activity.employee_id"] if grouped else [],
+        measures=["activity.n", "activity.active_secs"],
+        filters=[Filter(dimension="employees.id", op="gt", values=[1000])],
+        having=[Filter(dimension="activity.n", op="eq", values=[0 if tail == "having-pass" else 1])]
+        if tail in ("having-pass", "having-reject")
+        else [],
+        limit=0 if tail == "limit-zero" else 1 if tail == "offset" else None,
+        offset=1 if tail == "offset" else None,
+    )
+    expected = [] if grouped or tail in ("having-reject", "limit-zero", "offset") else [(0, None)]
+    for size_hint in (1, 10_001):
+        catalog["employees"] = catalog["employees"].model_copy(update={"size_hint": size_hint})
+        planned = autoplan(query, catalog)
+        assert [decision.strategy for decision in planned.decisions] == [
+            "semi_join" if size_hint == 1 else "bridge_merge"
+        ]
+        engine = _engine(pg_con, bq_con)
+        result = (
+            run_semi_join(compile_semi_join_query(planned.query, catalog), engine)
+            if planned.query.semi_joins
+            else engine.run(compile_federated_query(planned.query, catalog))
+        )
+        assert result.rows == expected
+        assert result.columns == (["employee_id"] if grouped else []) + ["n", "active_secs"]
+        assert [meta.name for meta in result.column_meta] == result.columns
+        assert result.analysis is not None
+        assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+
+
 def test_grouped_query_semi_join_equals_bridge_merge(
     pg_con: duckdb.DuckDBPyConnection, bq_con: duckdb.DuckDBPyConnection
 ) -> None:

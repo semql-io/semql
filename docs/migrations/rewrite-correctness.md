@@ -420,3 +420,16 @@ globally assumed numeric type IDs. PostgreSQL `name` materializes as VARCHAR;
 its unsigned 32-bit `oid` materializes as BIGINT, preserving values above the
 signed 32-bit range. Native populated and empty-fragment regressions cover both
 raw-row and distributive federation without falling back to coercion.
+
+## Empty populations and masked aggregates
+
+An empty staged semi-join still executes the outer query's empty population.
+Global COUNT returns zero and SUM returns NULL; grouped output has no groups.
+HAVING and pagination retain their normal effect. Empty staged `NOT IN` does
+not restrict the outer query. Public `Filter` membership lists remain nonempty.
+
+Native masked aggregates preserve their global or grouped cardinality, even
+with empty input, without reading protected inputs solely for a masked output.
+Supported comparison facets all receive the final mask and matching metadata;
+dense filling does not replace a selected mask. An explicitly unmasked catalog
+ratio retains its existing authorized calculation semantics.

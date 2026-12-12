@@ -876,6 +876,8 @@ def build_analysis(
                         operand_ids=(node.node_id,),
                         population_ref="p1",
                         period_role=role,
+                        masked=node.masked,
+                        mask_roles=node.mask_roles,
                         null_policy="preserve_null",
                     )
                 )
@@ -900,6 +902,8 @@ def build_analysis(
                         operand_ids=(period_nodes["current"], period_nodes["prior"]),
                         population_ref="p1",
                         period_role=role,
+                        masked=node.masked,
+                        mask_roles=node.mask_roles,
                         null_policy="coalesce_zero" if role == "delta" else "preserve_null",
                         applicability="always" if role == "delta" else "prior_gt_zero",
                         numeric_scale=100.0 if role == "pct_change" else None,

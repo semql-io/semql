@@ -93,6 +93,10 @@ packages version in lockstep. Format loosely follows
   semantic evidence, including qualified-looking and explicit time labels.
   Resolve cohort view keys and metrics by their owning declarations without
   changing public labels. Ungrouped time filters do not claim bucketed results.
+- Preserve empty semi-join scalar identities, HAVING and pagination instead of
+  returning no rows unconditionally. Keep public empty membership lists invalid.
+- Preserve native masked aggregate cardinality on empty and populated input;
+  mask every supported comparison facet and retain selected masks during filling.
 - Match comparison groups before masking their public dimension values, avoiding
   cross-products between groups with identical displayed masks. Keep HAVING
   bindings aligned with emitted metrics and semantic analysis.
