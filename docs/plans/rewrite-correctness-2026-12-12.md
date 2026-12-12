@@ -3,7 +3,7 @@
 Date: 2026-12-12
 Base: origin/main at 5b57ed4
 Branch: feat/rewrite-correctness
-Status: three implementation slices verified; integration with newly advanced main precedes PR publication.
+Status: implementation and integrated verification complete; PR publication pending.
 
 ## Accepted scope
 
@@ -127,3 +127,17 @@ The final Large source review found PostgreSQL `name` and `oid` registry types w
 ### Default-branch advancement
 
 The live pre-publication check found PR #23 merged and main at `9736f5ebd3a3ab6766b2545e78cf1f057b899f4f`; no PR exists for this feature branch. Preserve the three verified implementation commits, integrate the newly merged default branch without rewriting or discarding user work, and verify compatibility before the single push/PR. This updates the base, not the accepted feature scope.
+
+### Main compatibility integration
+
+The newly merged metric checker now shares the comparison reader's known-semantic/input validation instead of merely whitelisting `aggregation_inputs`. Population evidence requires named segments across every union input, detects forbidden segments in any input, preserves fact-local checks and leaves incoherent global temporal claims unproved. The focused metric/aggregation/catalog modules passed 126 tests; the Large integration-source review passed.
+
+The default branch also replaced AVG component-name tuples with a private sufficient-state descriptor. Alias finalization now preserves its logical component definitions separately from emitted column coordinates, and merge recipes consume those resolved coordinates. Existing native skewed-mean and alias-coordinate cases passed 26 tests with 10 explicitly inapplicable cells skipped; the scoped source follow-up passed.
+
+### Final integrated verification
+
+- Required-backend `just check`: 4,083 passed, 130 explicitly skipped, one expected failure and 77 snapshots; Ruff, mypy (294 files), Pyright and structural boundaries passed. Core branch-aware coverage rounded to 92%.
+- Exact engine coverage-job command with required native providers: 788 passed, 126 explicitly skipped; branch-aware coverage 85.10%, above the unchanged 83% floor.
+- API comparison against integrated `origin/main` (`9736f5e`): no breaking changes in the three checked packages.
+- The real `demos/metric_contracts_demo.py` completed all six independent counterexamples and the unsafe-fanout, time-axis and cohort checks. Source-stage cohort alignment correctly remains `not_established`.
+- The full run includes the metric-checker integration, AVG coordinate-carrier repair and strict-typing fixes. No checks or coverage gates were disabled.
