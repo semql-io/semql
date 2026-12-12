@@ -77,7 +77,7 @@ _INLINE_MERGE_DEPRECATION = (
 
 
 # Consumer capabilities, deliberately independent of the installed compiler.
-SUPPORTED_COMPILED_QUERY_VERSION = 1
+SUPPORTED_COMPILED_QUERY_VERSION = 2
 SUPPORTED_FEDERATED_PLAN_VERSION = 5
 
 
@@ -161,7 +161,7 @@ def _assert_merge_read_only(merge_sql: str) -> None:
 
 
 def validate_federated_plan_version(plan: FederatedPlan) -> None:
-    """Reject compiler/executor skew before any stage can acquire source rows."""
+    """Check the wrapper and every compiled fragment before staged source I/O."""
     if plan.version != SUPPORTED_FEDERATED_PLAN_VERSION:
         raise ExecutionContractError(
             "Federated plan uses an unsupported version.",
@@ -170,6 +170,15 @@ def validate_federated_plan_version(plan: FederatedPlan) -> None:
             operation="execute",
             stage="preflight",
         )
+    for index, fragment in enumerate(plan.fragments):
+        if fragment.version != SUPPORTED_COMPILED_QUERY_VERSION:
+            raise ExecutionContractError(
+                "Compiled fragment uses an unsupported version.",
+                reason="artifact_version_unsupported",
+                artifact=f"fragment_{index}",
+                operation="execute",
+                stage="preflight",
+            )
 
 
 def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
@@ -177,14 +186,6 @@ def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
     validate_federated_plan_version(plan)
     for index, fragment in enumerate(plan.fragments):
         artifact_name = f"fragment_{index}"
-        if fragment.version != SUPPORTED_COMPILED_QUERY_VERSION:
-            raise ExecutionContractError(
-                "Compiled fragment uses an unsupported version.",
-                reason="artifact_version_unsupported",
-                artifact=artifact_name,
-                operation="execute",
-                stage="preflight",
-            )
         requirements = fragment.binding_requirements
         if requirements is None:
             raise ExecutionContractError(

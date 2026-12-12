@@ -131,6 +131,34 @@ def test_engine_version_capability_does_not_follow_an_older_installed_compiler(
     ]
 
 
+@pytest.mark.parametrize("version", [0, 1])
+def test_legacy_compiled_version_refuses_before_all_execution_paths(version: int) -> None:
+    plan = _plan()
+    plan.fragments[0].version = version
+    adapter = _CountingAdapter(list(plan.fragments[0].columns))
+    engine = Engine(adapters={Dialect.DUCKDB: adapter})
+    for action in (lambda: engine.run(plan), lambda: list(engine.iter_rows(plan))):
+        with pytest.raises(ContractError) as error:
+            action()
+        assert error.value.reason == "artifact_version_unsupported"
+    assert adapter.calls == 0
+
+    async_adapter = _AsyncCountingAdapter(list(plan.fragments[0].columns))
+
+    async def run() -> None:
+        async_engine = AsyncEngine(adapters={Dialect.DUCKDB: async_adapter})
+        with pytest.raises(ContractError) as error:
+            await async_engine.run(plan)
+        assert error.value.reason == "artifact_version_unsupported"
+        with pytest.raises(ContractError) as error:
+            async for _row in async_engine.iter_run(plan):
+                pytest.fail("stale compiled artifact yielded rows")
+        assert error.value.reason == "artifact_version_unsupported"
+        assert async_adapter.calls == 0
+
+    asyncio.run(run())
+
+
 def test_missing_final_binding_fails_before_sync_adapter() -> None:
     plan = _plan(filtered=True)
     plan.fragments[0].params.clear()

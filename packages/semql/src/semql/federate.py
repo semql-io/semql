@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from decimal import Decimal
 from itertools import chain
-from typing import TYPE_CHECKING, Literal, Protocol, cast, final
+from typing import TYPE_CHECKING, Literal, Protocol, cast, final, get_args
 
 from semql._resolve import (
     _ResolvedFields,
@@ -102,7 +102,7 @@ from semql.logical import (
 )
 from semql.model import Cube, Dialect, Dimension, Join, Measure, Segment, TimeDimension
 from semql.refs import cube_of, field_of, is_qualified
-from semql.spec import BoolExpr, DecimalLiteral, Filter, SemanticQuery, TimeWindow
+from semql.spec import BoolExpr, DecimalLiteral, Filter, FilterOp, SemanticQuery, TimeWindow
 
 FederationMode = Literal["distributive", "raw_rows"]
 """Federation compile-path selector.
@@ -234,6 +234,7 @@ def _as_merge_agg(agg: str) -> MergeAgg:
 # so a renderer emits the post-join WHERE with no catalog lookup.
 _ResolvedCrossLiteral = tuple[bool, int, str, str, tuple[object, ...]]
 _ResolvedCrossClause = tuple[_ResolvedCrossLiteral, ...]
+_RESIDUAL_FILTER_OPS: frozenset[str] = frozenset((*get_args(FilterOp), "is_true", "is_not_false"))
 
 
 @dataclass(frozen=True)
@@ -279,6 +280,7 @@ class MergeKeyRequirement:
 # NULL-test truth, including its missing-lookup default without Boolean expansion;
 # ``count_recomposed`` restores COUNT's zero identity; ``MergeSpec.distinct``
 # separates requested dimension-only grain from internal fragment row bags.
+# Exact residual values use DecimalLiteral's tagged string representation.
 # Consumers declare their supported version independently.
 FEDERATED_PLAN_VERSION = 5
 
@@ -1393,14 +1395,11 @@ def _source_merge_predicate_equivalent(
     dialects: dict[Dialect, DialectStrategy] | None,
 ) -> bool:
     """Shared premise for source filtering and protected truth projection."""
-    if (
-        owner.dialect is Dialect.POSTGRES
-        and filt.op == "contains"
-        and any("\\" in str(value) for value in filt.values)
-    ):
-        # PostgreSQL LIKE/ILIKE interprets backslash as an escape character;
-        # DuckDB's merge ILIKE treats it literally. The residual cannot restore
-        # matches already removed by the source, even when negated or in an OR.
+    if owner.dialect is Dialect.POSTGRES and filt.op == "contains":
+        # PostgreSQL and DuckDB ILIKE disagree on Unicode case folding even
+        # for ASCII patterns (e.g. i against İ), as well as backslash escaping.
+        # An ASCII pattern proves nothing about the source haystack. A residual
+        # cannot restore rows removed by unproven source filtering.
         return False
     if owner.dialect is Dialect.CLICKHOUSE:
         if (
@@ -2484,7 +2483,8 @@ def _merge_spec_dump(spec: MergeSpec) -> dict[str, object]:
         "mode": spec.mode,
         "distinct": spec.distinct,
         "cross_partition_clauses": [
-            [list(literal) for literal in clause] for clause in spec.cross_partition_clauses
+            [_cross_literal_dump(literal) for literal in clause]
+            for clause in spec.cross_partition_clauses
         ],
         "merge_key_requirements": [
             {
@@ -2500,6 +2500,72 @@ def _merge_spec_dump(spec: MergeSpec) -> dict[str, object]:
         ],
         "analysis": spec.analysis.model_dump(mode="json"),
     }
+
+
+def _cross_literal_dump(literal: _ResolvedCrossLiteral) -> list[object]:
+    negated, fragment_index, column_name, op, values = literal
+    encoded: list[object] = []
+    for value in values:
+        if isinstance(value, DecimalLiteral):
+            encoded.append(value.model_dump(mode="json"))
+        elif isinstance(value, (str, int, float, bool)):
+            encoded.append(value)
+        else:
+            raise ValueError("Unsupported residual filter value.")
+    return [negated, fragment_index, column_name, op, encoded]
+
+
+def _cross_literal_validate(data: object) -> _ResolvedCrossLiteral:
+    if not isinstance(data, (list, tuple)) or len(cast(Sequence[object], data)) != 5:
+        raise ValueError("Residual filter literal must contain five items.")
+    literal = cast(Sequence[object], data)
+    negated, fragment_index, column_name, op, raw_values = literal
+    if not isinstance(negated, bool) or not isinstance(column_name, str):
+        raise ValueError("Residual filter requires a Boolean negation and string column.")
+    if not isinstance(op, str) or op not in _RESIDUAL_FILTER_OPS:
+        raise ValueError("Unsupported residual filter operation.")
+    if not isinstance(raw_values, (list, tuple)):
+        raise ValueError("Residual filter values must be an array.")
+    values: list[str | int | float | bool | DecimalLiteral] = []
+    for value in cast(Sequence[object], raw_values):
+        if isinstance(value, dict):
+            payload = cast(dict[str, object], value)
+            if payload.get("kind") != "decimal":
+                raise ValueError("Unsupported residual filter value tag.")
+            try:
+                values.append(DecimalLiteral.model_validate(payload))
+            except ValueError:
+                raise ValueError("Invalid residual decimal literal.") from None
+        elif isinstance(value, (str, int, float, bool)):
+            values.append(value)
+        else:
+            raise ValueError("Unsupported residual filter value.")
+    if op in ("is_true", "is_not_false"):
+        # These compact truth tests are private merge operations, not FilterOp.
+        if values:
+            raise ValueError("Residual truth tests do not accept values.")
+    elif op not in ("is_null", "not_null") and not values:
+        raise ValueError("Residual comparison and membership require values.")
+    return (
+        negated,
+        _wire_int(fragment_index, field="MergeSpec.cross_partition_clauses[].fragment_index"),
+        column_name,
+        op,
+        tuple(values),
+    )
+
+
+def _cross_clauses_validate(data: object) -> tuple[_ResolvedCrossClause, ...]:
+    if not isinstance(data, (list, tuple)):
+        raise ValueError("Residual clauses must be an array.")
+    clauses: list[_ResolvedCrossClause] = []
+    for clause in cast(Sequence[object], data):
+        if not isinstance(clause, (list, tuple)) or not clause:
+            raise ValueError("Residual clause must be a nonempty array.")
+        clauses.append(
+            tuple(_cross_literal_validate(item) for item in cast(Sequence[object], clause))
+        )
+    return tuple(clauses)
 
 
 def _fragment_column_dump(source: FragmentColumn | None) -> dict[str, object] | None:
@@ -2583,22 +2649,7 @@ def _merge_spec_validate(data: dict[str, object]) -> MergeSpec:
         offset=cast(int | None, data.get("offset")),
         mode=cast(Literal["distributive", "raw_rows"], data["mode"]),
         distinct=bool(data.get("distinct", False)),
-        cross_partition_clauses=tuple(
-            tuple(
-                (
-                    bool(literal[0]),
-                    _wire_int(
-                        literal[1],
-                        field="MergeSpec.cross_partition_clauses[].fragment_index",
-                    ),
-                    str(literal[2]),
-                    str(literal[3]),
-                    tuple(cast(list[object], literal[4])),
-                )
-                for literal in clause
-            )
-            for clause in cast(list[list[list[object]]], data.get("cross_partition_clauses", []))
-        ),
+        cross_partition_clauses=_cross_clauses_validate(data.get("cross_partition_clauses", [])),
         merge_key_requirements=tuple(
             MergeKeyRequirement(
                 fragment_index=_wire_int(

@@ -12,6 +12,9 @@ packages version in lockstep. Format loosely follows
 - Bump federation artifacts to version 5 for final masked-output constants and
   compact NULL-aware predicate truth.
   Upgrade compiler and executor together and recompile stored plans.
+- Bump compiled-query artifacts to version 2 so exact Decimal bindings survive
+  JSON without reinterpreting host-owned dictionary parameters. Upgrade compiler
+  and executor together and recompile stored version-0 or version-1 queries.
 - Document existing predicate normalization/placement and physical rewrite
   premises: CNF alone does not permit movement across authorization scopes,
   outer joins or aggregation stages. Clarify returned-row authorization
@@ -23,6 +26,9 @@ packages version in lockstep. Format loosely follows
 
 ### Fixed
 
+- Preserve exact decimal residuals across JSON round-trips and reject malformed
+  codec metadata or non-integer artifact versions. Preflight every staged
+  fragment version before the first database call.
 - Apply field authorization consistently to dimension input aliases, retain
   canonical identity through residual dependencies, and preserve output aliases.
 - Preserve final measure masks and masking metadata in raw-row federation,
@@ -53,7 +59,8 @@ packages version in lockstep. Format loosely follows
   identity on empty qualifying input without changing SUM's NULL identity or
   an absent symmetric fact's NULL count. Preserve distinct dimension-only
   result projections separately from internal row bags.
-- Keep PostgreSQL backslash-containing patterns at the merge. Refuse protected
+- Keep foreign PostgreSQL `contains` at the merge; Unicode case matching is not
+  proven equivalent across backends. Refuse protected
   predicates whose owning-backend truth is not equivalent, rather than exporting
   protected values or silently changing matching semantics.
 - Lower masked NULL-test predicates without exponential synthetic CNF expansion,

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from semql import (
+    BoolExpr,
     Cube,
     Dialect,
     Dimension,
@@ -22,6 +23,7 @@ from semql import (
 )
 from semql.errors import ContractError
 from semql.federate import FederatedPlan, FragmentColumn, MergeKeyRequirement
+from semql.spec import DecimalLiteral
 from semql_engine import AdapterResult, DuckDBMergeEngine, Engine
 from semql_engine.merge import render_merge_sql
 
@@ -552,6 +554,95 @@ def test_merge_renderer_rejects_stale_or_wrong_role_output_coordinates(
     for artifact in (spec, restored.merge_spec):
         with pytest.raises(ValueError, match="not a selected"):
             render_merge_sql(artifact)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("shape", ["eq", "membership", "mixed-or"])
+def test_exact_decimal_wire_executes_at_materialized_merge_boundary(
+    mode: Literal["distributive", "raw_rows"], shape: str
+) -> None:
+    high = DecimalLiteral(value="9007199254740993.100000000000000001")
+    lower = DecimalLiteral(value="9007199254740992.999999999999999999")
+    upper = Decimal("9007199254740993.100000000000000002")
+    lookup = Cube(
+        name="numbers",
+        table="numbers",
+        alias="p",
+        dialect=Dialect.POSTGRES,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{p}.id", type="number"),
+            Dimension(name="value", sql="{p}.value", type="number"),
+        ],
+    )
+    facts = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to=lookup.name, on="{f}.id = {p}.id", relationship="many_to_one")],
+    )
+    leaf = Filter(
+        dimension="numbers.value",
+        op="in" if shape == "membership" else "eq",
+        values=[high, lower] if shape == "membership" else [high],
+    )
+    # A primary disjunct prevents pushdown; this test supplies the real
+    # materialized fragment boundary, not a stand-in source SQL dialect.
+    query = SemanticQuery(
+        dimensions=["facts.id"],
+        measures=["facts.n"],
+        where=BoolExpr(
+            op="or",
+            children=[
+                leaf,
+                Filter(dimension="facts.id", op="eq", values=[99 if shape == "mixed-or" else -1]),
+            ],
+        ),
+    )
+    plan = compile_federated_query(query, {cube.name: cube for cube in (facts, lookup)}, mode=mode)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    assert restored == plan
+    ids = [1, 1, 2, 3, 4, 99] if mode == "raw_rows" else [1, 2, 3, 4, 99]
+    counts = [1] * 6 if mode == "raw_rows" else [2, 1, 1, 1, 1]
+    lookup_values: dict[str, list[Any]] = {
+        "id": [1, 2, 3, 4],
+        "value": [Decimal(high.value), upper, Decimal(lower.value), None],
+    }
+    for artifact in (plan, restored):
+        fragments: list[AdapterResult] = []
+        for fragment in artifact.fragments:
+            values = (
+                {column: ids if column == "id" else counts for column in fragment.columns}
+                if fragment.dialect == Dialect.DUCKDB
+                else lookup_values
+            )
+            fragments.append(
+                AdapterResult(
+                    columns=fragment.columns,
+                    rows=list(zip(*(values[column] for column in fragment.columns), strict=True)),
+                    column_types=[
+                        "DECIMAL(38,18)" if column == "value" else "BIGINT"
+                        for column in fragment.columns
+                    ],
+                )
+            )
+        _sql, params = render_merge_sql(artifact.merge_spec)
+        exact_params = [value for value in params.values() if isinstance(value, Decimal)]
+        assert [value.as_tuple() for value in exact_params] == [
+            Decimal(value.value).as_tuple()
+            for value in leaf.values
+            if isinstance(value, DecimalLiteral)
+        ]
+        result = DuckDBMergeEngine().merge(fragments, artifact.merge_spec)
+        expected = (
+            [(1, 2), (3, 1)]
+            if shape == "membership"
+            else ([(1, 2), (99, 1)] if shape == "mixed-or" else [(1, 2)])
+        )
+        assert sorted(result.rows, key=lambda row: row[0]) == expected
 
 
 def test_observed_fact_presence_renders_a_non_null_source_predicate() -> None:

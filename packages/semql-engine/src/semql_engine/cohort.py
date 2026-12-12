@@ -18,7 +18,6 @@ from semql.errors import ContractError
 from semql.spec import SemanticQuery
 
 from semql_engine.engine import (
-    SUPPORTED_COMPILED_QUERY_VERSION,
     Engine,
     ExecutionContractError,
     ExecutionResult,
@@ -198,10 +197,7 @@ def run_cohort(
         ):
             raise _fail("cohort_plan_invalid", "preflight")
         for index, fragment in enumerate(stage.plan.fragments):
-            if (
-                fragment.version != SUPPORTED_COMPILED_QUERY_VERSION
-                or fragment.binding_requirements is None
-            ):
+            if fragment.binding_requirements is None:
                 raise _fail("artifact_version_unsupported", "preflight")
             try:
                 validate_bindings(

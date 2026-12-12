@@ -98,6 +98,32 @@ class _CountingAdapter:
         return self.inner.execute(sql, params)
 
 
+@pytest.mark.parametrize("stage_name", ["source", "measurement"])
+def test_stale_cohort_compiled_fragment_refuses_before_selection_io(
+    connection: duckdb.DuckDBPyConnection, stage_name: str
+) -> None:
+    cube = _cube()
+    plan = compile_cohort_query(_query(), {cube.name: cube}, viewer=AuthContext(viewer_id="reader"))
+    stage = plan.source if stage_name == "source" else plan.measurements[0]
+    stale = replace(
+        stage,
+        plan=replace(
+            stage.plan,
+            fragments=[replace(stage.plan.fragments[0], version=1)],
+        ),
+    )
+    plan = (
+        replace(plan, source=stale)
+        if stage_name == "source"
+        else replace(plan, measurements=(stale,))
+    )
+    adapter = _CountingAdapter(connection)
+    with pytest.raises(ExecutionContractError) as error:
+        run_cohort(plan, Engine(adapters={Dialect.DUCKDB: adapter}))
+    assert error.value.reason == "artifact_version_unsupported"
+    assert adapter.calls == []
+
+
 def test_null_selection_key_aborts_before_dependent_io(
     connection: duckdb.DuckDBPyConnection,
 ) -> None:

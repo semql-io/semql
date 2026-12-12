@@ -164,6 +164,56 @@ def test_stale_semi_join_artifacts_refuse_before_any_inner_io(
     assert error.value.reason == "artifact_version_unsupported"
 
 
+@pytest.mark.parametrize("stale_inner_index", [0, 1])
+@pytest.mark.parametrize("fragment_version", [0, 1, 99])
+def test_stale_compiled_fragment_in_any_inner_refuses_before_all_staged_io(
+    stale_inner_index: int, fragment_version: int
+) -> None:
+    cube = Cube(
+        name="rows",
+        table="rows",
+        alias="r",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{r}.id", type="number")],
+    )
+    query = SemanticQuery(
+        dimensions=["rows.id"],
+        semi_joins=[
+            SemiJoin(
+                dimension="rows.id",
+                select="rows.id",
+                source=SemanticQuery(dimensions=["rows.id"]),
+            )
+        ],
+    )
+    plan = compile_semi_join_query(query, {cube.name: cube})
+    current = plan.inner_plans[0]
+    stale = replace(current, fragments=[replace(current.fragments[0], version=fragment_version)])
+    plan = replace(
+        plan,
+        inner_plans=(stale, current) if stale_inner_index == 0 else (current, stale),
+        bindings=(plan.bindings[0], plan.bindings[0]),
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE rows(id INTEGER)")
+        connection.execute("INSERT INTO rows VALUES (1)")
+
+        class CountingAdapter:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.inner = DuckDBAdapter(connection)
+
+            def execute(self, sql: str, params: Mapping[str, Any]) -> AdapterResult:
+                self.calls += 1
+                return self.inner.execute(sql, params)
+
+        adapter = CountingAdapter()
+        with pytest.raises(ExecutionContractError) as error:
+            run_semi_join(plan, Engine(adapters={Dialect.DUCKDB: adapter}))
+        assert error.value.reason == "artifact_version_unsupported"
+        assert adapter.calls == 0
+
+
 def test_semi_join_restricts_outer_to_inner_value_list(
     pg_con: duckdb.DuckDBPyConnection, bq_con: duckdb.DuckDBPyConnection
 ) -> None:

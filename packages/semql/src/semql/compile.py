@@ -250,7 +250,9 @@ class ColumnMeta:
         )
 
 
-COMPILED_QUERY_VERSION = 1
+# v2 records which parameters were encoded from Decimal. Their dictionary
+# representation alone cannot distinguish them from host-owned STRUCT values.
+COMPILED_QUERY_VERSION = 2
 
 
 @dataclass
@@ -302,16 +304,24 @@ class CompiledQuery:
     def model_dump(self) -> dict[str, Any]:
         """JSON-safe dict view of this CompiledQuery (round-trip helper).
 
-        Stable across versions for the same query + catalog. The shape
-        matches Pydantic's ``BaseModel.model_dump`` so callers writing
+        Versioned alongside executable bindings. The shape matches
+        Pydantic's ``BaseModel.model_dump`` so callers writing
         tool-call payloads / eval-loop fixtures can swap to a plain dict
         without changing the call site.
         """
         assert self.binding_requirements is not None
-        return {
+        params = dict(self.params)
+        decimal_params: list[str] = []
+        for name, value in self.params.items():
+            if isinstance(value, Decimal):
+                if self.version != COMPILED_QUERY_VERSION:
+                    raise ValueError("Decimal encoding requires compiled query version 2.")
+                params[name] = DecimalLiteral(value=str(value)).model_dump(mode="json")
+                decimal_params.append(name)
+        payload: dict[str, Any] = {
             "dialect": self.dialect.value,
             "sql": self.sql,
-            "params": dict(self.params),
+            "params": params,
             "columns": list(self.columns),
             "column_meta": [m.model_dump() for m in self.column_meta],
             "touched_cube_names": list(self.touched_cube_names),
@@ -324,6 +334,9 @@ class CompiledQuery:
             "diagnostics": [item.model_dump(mode="json") for item in self.diagnostics],
             "warnings": list(self.warnings),
         }
+        if self.version == COMPILED_QUERY_VERSION:
+            payload["decimal_params"] = decimal_params
+        return payload
 
     @classmethod
     def model_validate(cls, data: dict[str, Any]) -> CompiledQuery:
@@ -334,9 +347,19 @@ class CompiledQuery:
         equals ``cq`` field-for-field.
         """
         dialect = data["dialect"]
-        version = int(data.get("version", 0))
-        if version not in (0, COMPILED_QUERY_VERSION):
+        version = data.get("version", 0)
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ValueError("CompiledQuery.version must be an integer.")
+        if version not in (0, 1, COMPILED_QUERY_VERSION):
             raise ValueError(f"Unsupported compiled query version {version}.")
+        if version == COMPILED_QUERY_VERSION:
+            params = _bound_params_validate(data.get("params", {}), data.get("decimal_params"))
+        else:
+            if "decimal_params" in data:
+                raise ValueError("Decimal parameter metadata requires compiled query version 2.")
+            # Legacy parameters had no SemQL-owned value codec. In particular,
+            # a host dictionary with kind='decimal' must remain a dictionary.
+            params = dict(data.get("params", {}))
         if isinstance(dialect, str):
             dialect = Dialect(dialect)
         column_meta = [ColumnMeta.model_validate(m) for m in data.get("column_meta", [])]
@@ -354,7 +377,7 @@ class CompiledQuery:
         return cls(
             dialect=dialect,
             sql=data["sql"],
-            params=dict(data.get("params", {})),
+            params=params,
             columns=list(data.get("columns", [])),
             column_meta=column_meta,
             touched_cube_names=list(data.get("touched_cube_names", [])),
@@ -369,6 +392,30 @@ class CompiledQuery:
                 Diagnostic.model_validate(item) for item in data.get("diagnostics", ())
             ),
         )
+
+
+def _bound_params_validate(raw_params: object, raw_decimal_params: object) -> dict[str, Any]:
+    if not isinstance(raw_params, dict) or not isinstance(raw_decimal_params, list):
+        raise ValueError("Compiled query requires parameter objects and decimal parameter names.")
+    params = dict(cast(dict[str, Any], raw_params))
+    names: set[str] = set()
+    for name in cast(list[object], raw_decimal_params):
+        if not isinstance(name, str) or name in names or name not in params:
+            raise ValueError("Invalid compiled query decimal parameter names.")
+        names.add(name)
+        # Decode only the parameters named by producer-owned metadata. Every
+        # other value belongs to the host, regardless of dictionary shape.
+        value: object = params[name]
+        if not isinstance(value, dict):
+            raise ValueError("Invalid bound decimal literal.")
+        payload = cast(dict[str, object], value)
+        if payload.get("kind") != "decimal":
+            raise ValueError("Invalid bound decimal literal.")
+        try:
+            params[name] = Decimal(DecimalLiteral.model_validate(payload).value)
+        except ValueError:
+            raise ValueError("Invalid bound decimal literal.") from None
+    return params
 
 
 def _collect_derived_sources(

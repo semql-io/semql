@@ -16,7 +16,8 @@ These assert the gaps closed in F-M1:
 from __future__ import annotations
 
 import json
-from typing import Literal
+from dataclasses import replace
+from typing import Any, Literal
 
 import pytest
 from semql import (
@@ -29,8 +30,9 @@ from semql import (
     SemanticQuery,
     TimeDimension,
 )
+from semql.errors import CompileError
 from semql.federate import DimensionOutput, FederatedPlan, MeasureOutput, compile_federated_query
-from semql.spec import BoolExpr, Filter, TimeWindow
+from semql.spec import BoolExpr, DecimalLiteral, Filter, TimeWindow
 
 
 def _orders(dialect: Dialect = Dialect.POSTGRES) -> Cube:
@@ -251,6 +253,97 @@ def test_cross_partition_clause_resolved_to_fragment_coords() -> None:
         assert isinstance(values, tuple)
     coords = {(frag_idx, col) for _neg, frag_idx, col, _op, _vals in literals}
     assert coords == {(0, "status"), (1, "tier")}
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_residual_wire_restores_exact_decimals_simple_values_and_private_truth(
+    mode: Literal["distributive", "raw_rows"],
+) -> None:
+    plan = compile_federated_query(
+        SemanticQuery(measures=["orders.revenue"], dimensions=["customers.region"]),
+        _catalog(),
+        mode=mode,
+    )
+    exact = DecimalLiteral(value="9007199254740993.100000000000000001")
+    values = ("text", 2**64 - 1, 0.25, True, exact)
+    spec = replace(
+        plan.merge_spec,
+        cross_partition_clauses=(
+            ((False, 1, "id", "in", values),),
+            ((False, 1, "truth", "is_true", ()), (True, 1, "truth", "is_not_false", ())),
+        ),
+        having=[Filter(dimension="revenue", op="gte", values=[exact])],
+    )
+    plan = replace(plan, merge_spec=spec)
+    payload = json.loads(json.dumps(plan.model_dump()))
+    encoded = payload["merge_spec"]["cross_partition_clauses"][0][0][4]
+    assert encoded[-1] == {"kind": "decimal", "value": exact.value}
+    restored = FederatedPlan.model_validate(payload)
+    assert restored == plan
+    restored_values = restored.merge_spec.cross_partition_clauses[0][0][4]
+    assert [type(value) for value in restored_values] == [str, int, float, bool, DecimalLiteral]
+    assert tuple(restored.merge_spec.having[0].values) == (exact,)
+    assert restored.merge_spec.cross_partition_clauses[1] == spec.cross_partition_clauses[1]
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        [False, 1, "id", "eq", [{"kind": "decimal", "value": 1.5}]],
+        [False, 1, "id", "eq", [{"kind": "decimal", "value": "NaN"}]],
+        [False, 1, "id", "eq", [{"kind": "decimal", "value": "private-invalid-number"}]],
+        [False, 1, "id", "eq", [{"kind": "decimal", "value": "1.0", "extra": "private"}]],
+        [False, 1, "id", "eq", [{"kind": "unknown", "value": "private"}]],
+        [False, 1, "id", "eq", [{"value": "private"}]],
+        [False, 1, "id", "eq", [None]],
+        [False, 1, "id", "eq", [list[object]()]],
+        [False, 1, "id", "in", []],
+        [False, 1, "id", "not_in", []],
+        [False, 1, "id", "eq", []],
+        [False, 1, "truth", "is_true", [True]],
+        [False, 1, "truth", "is_not_false", [False]],
+        [False, 1, "id", "unknown", ["private"]],
+        ["false", 1, "id", "eq", [1]],
+        [False, True, "id", "eq", [1]],
+        [False, 1, "id", "eq"],
+    ],
+)
+def test_residual_wire_refuses_malformed_values_without_echoing_payload(literal: Any) -> None:
+    plan = compile_federated_query(
+        SemanticQuery(measures=["orders.revenue"], dimensions=["customers.region"]), _catalog()
+    )
+    payload = json.loads(json.dumps(plan.model_dump()))
+    payload["merge_spec"]["cross_partition_clauses"] = [[literal]]
+    with pytest.raises(ValueError) as error:
+        FederatedPlan.model_validate(payload)
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("op", ["in", "not_in"])
+def test_public_empty_membership_still_refuses_before_residual_encoding(
+    mode: Literal["distributive", "raw_rows"], op: Literal["in", "not_in"]
+) -> None:
+    with pytest.raises(CompileError, match="requires at least one value"):
+        compile_federated_query(
+            SemanticQuery(
+                measures=["orders.revenue"],
+                filters=[Filter(dimension="customers.id", op=op, values=[])],
+            ),
+            _catalog(),
+            mode=mode,
+        )
+
+
+@pytest.mark.parametrize("clauses", [None, {}, [[]]])
+def test_residual_wire_refuses_malformed_clause_structure(clauses: Any) -> None:
+    plan = compile_federated_query(
+        SemanticQuery(measures=["orders.revenue"], dimensions=["customers.region"]), _catalog()
+    )
+    payload = json.loads(json.dumps(plan.model_dump()))
+    payload["merge_spec"]["cross_partition_clauses"] = clauses
+    with pytest.raises(ValueError, match="Residual"):
+        FederatedPlan.model_validate(payload)
 
 
 def test_many_to_one_merge_records_exact_materialized_one_side_key() -> None:

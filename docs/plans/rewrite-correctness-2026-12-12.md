@@ -543,3 +543,25 @@ affected files; API comparison found no breaking changes. Scoped Large source
 review reported no remaining actionable findings after paired-invalid-key
 diagnostic closure. Native empty SUM expectations retain each backend's ordinary
 identity rather than imposing a new cross-backend default.
+
+### Predicate and wire closure
+
+Foreign PostgreSQL `contains` stays merge-only when source/merge Unicode truth
+is not proven equivalent. Protected or required-source predicates refuse before
+execution when they cannot be evaluated safely; automatic planning uses the
+same premise.
+
+Exact decimal residuals survive real JSON serialization and materialized
+execution without float conversion. Compiled-query wire version 2 records only
+actual Decimal bindings in explicit `decimal_params` metadata, preserving
+host-owned dictionary parameters, including colliding decimal-looking
+dictionaries. Legacy parameter meanings remain readable; engine execution
+requires current compiled fragments. Strict integer versions and upfront checks
+across all staged inputs prevent coercion and partial execution before a stale
+later fragment is rejected. Federation remains version 5.
+
+Final targeted checks passed 705 compiler/caller tests and 157 native cases,
+with 314 inapplicable backend cells skipped. Ruff, mypy and Pyright passed for
+13 affected files; API comparison found no breaking Python API changes.
+Scoped Large source review cleared the predicate, codec-collision and staged
+version-boundary findings after their repairs.

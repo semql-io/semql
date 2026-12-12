@@ -9811,6 +9811,427 @@ def postgres_contains_sources(
         yield {lookup.name: lookup, facts.name: facts}, engine, connection
 
 
+@pytest.fixture(scope="module")
+def postgres_unicode_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection]]:
+    if backend.dialect != Dialect.POSTGRES:
+        pytest.skip("actual PostgreSQL/DuckDB Unicode ILIKE semantics")
+    table = backend.prefix + "unicode_lookup"
+    backend.setup(f"CREATE TABLE {table} (id INTEGER, label VARCHAR, visible BOOLEAN)")
+    labels = [
+        (1, "ı", True),
+        (2, "i", True),
+        (3, "I", True),
+        (4, "İ", True),
+        (5, None, True),
+        (6, "İ", False),
+        (7, "other", True),
+    ]
+    for key, label, visible in labels:
+        backend.adapter.execute(
+            f"INSERT INTO {table} VALUES (%(id)s, %(label)s, %(visible)s) RETURNING id",
+            {"id": key, "label": label, "visible": visible},
+        )
+    lookup = Cube(
+        name="unicode_lookup",
+        table=table,
+        alias="p",
+        dialect=Dialect.POSTGRES,
+        primary_key="id",
+        scope="visible",
+        dimensions=[
+            Dimension(name="id", sql="{p}.id", type="number"),
+            Dimension(name="label", sql="{p}.label", type="string"),
+            Dimension(name="visible", sql="{p}.visible", type="bool"),
+        ],
+    )
+    facts = Cube(
+        name="unicode_facts",
+        table="unicode_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to=lookup.name, on="{f}.id = {p}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE unicode_facts (id INTEGER)")
+        connection.execute(
+            "INSERT INTO unicode_facts VALUES (1),(2),(2),(3),(4),(5),(6),(7),(99),(NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE unicode_lookup (id INTEGER, label VARCHAR, visible BOOLEAN)"
+        )
+        connection.executemany("INSERT INTO unicode_lookup VALUES (?, ?, ?)", labels)
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), Dialect.POSTGRES: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        yield {lookup.name: lookup, facts.name: facts}, engine, connection
+
+
+def _unicode_visible(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+    return ScopePredicate(sql="{p}.visible = TRUE")
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("value", "shape", "scanned_ids", "expected_ids", "oracle_where"),
+    [
+        ("i", "flat", [1, 2, 3, 4, 5, 7], [2, 2, 3, 4], "p.label ILIKE $pattern"),
+        ("İ", "flat", [1, 2, 3, 4, 5, 7], [2, 2, 3, 4], "p.label ILIKE $pattern"),
+        ("_", "flat", [1, 2, 3, 4, 5, 7], [1, 2, 2, 3, 4, 7], "p.label ILIKE $pattern"),
+        ("i", "not", [1, 2, 3, 4, 5, 7], [1, 7], "NOT (p.label ILIKE $pattern)"),
+        (
+            "i",
+            "mixed-or",
+            [1, 2, 3, 4, 5, 7],
+            [2, 2, 3, 4, 6, 99, None],
+            "p.label ILIKE $pattern OR p.id IS NULL",
+        ),
+        (
+            "i",
+            "null-conjunction",
+            [1, 2, 3, 4, 5, 7],
+            [],
+            "p.label ILIKE $pattern AND p.label IS NULL",
+        ),
+        ("i", "safe-scope", [2, 4, 5], [2, 2, 4], "p.label ILIKE $pattern AND p.id IN (2,4,5)"),
+        (
+            "i",
+            "nested-not",
+            [1, 2, 3, 4, 7],
+            [1, 7],
+            "NOT (p.label ILIKE $pattern OR p.label IS NULL)",
+        ),
+        (
+            "i",
+            "boolean-scope",
+            [1, 2, 3, 4, 5, 7],
+            [2, 2, 3, 4],
+            "p.label ILIKE $pattern AND p.visible = TRUE",
+        ),
+    ],
+)
+def test_postgres_unicode_contains_preserves_merge_membership_scopes_and_scan(
+    backend: _Backend,
+    postgres_unicode_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: Literal["distributive", "raw_rows"],
+    value: str,
+    shape: str,
+    scanned_ids: list[int],
+    expected_ids: list[int | None],
+    oracle_where: str,
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederatedPlan
+
+    catalog, engine, connection = postgres_unicode_sources
+    leaf = Filter(dimension="unicode_lookup.label", op="contains", values=[value])
+    predicate: Filter | BoolExpr = leaf
+    if shape == "not":
+        predicate = BoolExpr(op="not", children=[leaf])
+    elif shape in ("mixed-or", "null-conjunction", "safe-scope", "boolean-scope"):
+        companion = (
+            Filter(dimension="unicode_lookup.id", op="is_null")
+            if shape == "mixed-or"
+            else Filter(dimension="unicode_lookup.label", op="is_null")
+            if shape == "null-conjunction"
+            else Filter(dimension="unicode_lookup.visible", op="eq", values=[True])
+            if shape == "boolean-scope"
+            else Filter(dimension="unicode_lookup.id", op="in", values=[2, 4, 5])
+        )
+        predicate = BoolExpr(op="or" if shape == "mixed-or" else "and", children=[leaf, companion])
+    elif shape == "nested-not":
+        predicate = BoolExpr(
+            op="not",
+            children=[
+                BoolExpr(
+                    op="or",
+                    children=[leaf, Filter(dimension="unicode_lookup.label", op="is_null")],
+                )
+            ],
+        )
+    query = SemanticQuery(
+        dimensions=["unicode_facts.id"],
+        measures=["unicode_facts.n"],
+        filters=[leaf] if shape == "flat" else [],
+        where=predicate if isinstance(predicate, BoolExpr) else None,
+    )
+    assert autoplan(query, catalog).query is query
+    plan = compile_federated_query(
+        query,
+        catalog,
+        mode=mode,
+        viewer=AuthContext(viewer_id="reader"),
+        scope_fns={"visible": _unicode_visible},
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    foreign = next(
+        fragment for fragment in restored.fragments if fragment.dialect == Dialect.POSTGRES
+    )
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    index = scanned.columns.index("id")
+    assert Counter(row[index] for row in scanned.rows) == Counter(scanned_ids)
+    oracle = connection.execute(
+        "SELECT f.id FROM unicode_facts f LEFT JOIN "
+        "(SELECT * FROM unicode_lookup WHERE visible = TRUE) p ON f.id = p.id "
+        f"WHERE {oracle_where}",
+        {"pattern": "%" + value + "%"},
+    ).fetchall()
+    assert Counter(row[0] for row in oracle) == Counter(expected_ids)
+    for artifact in (plan, restored):
+        result = engine.run(artifact)
+        assert Counter({row[0]: int(row[1]) for row in result.rows}) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_postgres_unicode_required_contains_refuses_before_io(
+    postgres_unicode_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+    mode: Literal["distributive", "raw_rows"],
+) -> None:
+    from semql.autoplan import autoplan
+
+    original, _engine, _connection = postgres_unicode_sources
+    catalog = dict(original)
+    catalog["unicode_lookup"] = catalog["unicode_lookup"].model_copy(
+        update={"required_filters": ["label"]}
+    )
+    query = SemanticQuery(
+        dimensions=["unicode_facts.id"],
+        measures=["unicode_facts.n"],
+        filters=[Filter(dimension="unicode_lookup.label", op="contains", values=["i"])],
+    )
+    assert autoplan(query, catalog).query is query
+    with pytest.raises(CompileError, match="requires a filter on 'label'"):
+        Engine().run(
+            compile_federated_query(
+                query,
+                catalog,
+                mode=mode,
+                viewer=AuthContext(viewer_id="reader"),
+                scope_fns={"visible": _unicode_visible},
+            )
+        )
+
+
+def test_postgres_primary_contains_keeps_native_truth_and_masked_output(
+    backend: _Backend,
+    postgres_unicode_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
+) -> None:
+    original, _engine, connection = postgres_unicode_sources
+    lookup = original["unicode_lookup"]
+    lookup = lookup.model_copy(
+        update={
+            "dimensions": [
+                dim.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": "'REDACTED'",
+                    }
+                )
+                if dim.name == "label"
+                else dim
+                for dim in lookup.dimensions
+            ]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["unicode_lookup.id", "unicode_lookup.label"],
+        filters=[Filter(dimension="unicode_lookup.label", op="contains", values=["i"])],
+    )
+    compiled = compile_query(
+        query,
+        {lookup.name: lookup},
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        scope_fns={"visible": _unicode_visible},
+    )
+    rows = backend.rows(CompiledQuery.model_validate(json.loads(json.dumps(compiled.model_dump()))))
+    # PostgreSQL's native truth remains native; it is not a merge predicate.
+    assert Counter((row["id"], row["label"]) for row in rows) == Counter(
+        [(2, "REDACTED"), (3, "REDACTED")]
+    )
+    assert connection.execute(
+        "SELECT id FROM unicode_lookup WHERE visible AND label ILIKE '%i%' ORDER BY id"
+    ).fetchall() == [(2,), (3,), (4,)]
+
+
+@pytest.fixture(scope="module")
+def postgres_decimal_sources(
+    backend: _Backend,
+) -> collections.abc.Iterator[tuple[dict[str, Cube], Engine]]:
+    if backend.dialect != Dialect.POSTGRES:
+        pytest.skip("actual exact Decimal parameter and residual round-trip")
+    table = backend.prefix + "decimal_lookup"
+    backend.setup(f"CREATE TABLE {table} (id INTEGER, value NUMERIC(38,18))")
+    numbers = [
+        (1, Decimal("9007199254740993.100000000000000001")),
+        (2, Decimal("9007199254740993.100000000000000002")),
+        (3, Decimal("9007199254740992.999999999999999999")),
+        (4, Decimal("-9007199254740993.100000000000000001")),
+        (5, None),
+        (6, Decimal("0.000000000000000001")),
+        (7, Decimal("0.000000000000000000")),
+    ]
+    for key, value in numbers:
+        backend.adapter.execute(
+            f"INSERT INTO {table} VALUES (%(id)s, %(value)s) RETURNING id",
+            {"id": key, "value": value},
+        )
+    lookup = Cube(
+        name="decimal_lookup",
+        table=table,
+        alias="p",
+        dialect=Dialect.POSTGRES,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{p}.id", type="number"),
+            Dimension(name="value", sql="{p}.value", type="number"),
+        ],
+    )
+    facts = Cube(
+        name="decimal_facts",
+        table="decimal_facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[
+            Measure(name="n", sql="*", agg="count"),
+            Measure(name="total", sql="{f}.amount", agg="sum"),
+        ],
+        joins=[Join(to=lookup.name, on="{f}.id = {p}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE decimal_facts (id INTEGER, amount DECIMAL(38,18))")
+        connection.executemany(
+            "INSERT INTO decimal_facts VALUES (?, ?)",
+            [*numbers, numbers[0], (99, None), (None, None)],
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), Dialect.POSTGRES: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        yield {lookup.name: lookup, facts.name: facts}, engine
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize(
+    ("op", "texts", "shape", "expected_ids"),
+    [
+        ("eq", ["9007199254740993.100000000000000001"], "flat", [1, 1]),
+        ("neq", ["9007199254740993.100000000000000001"], "flat", [2, 3, 4, 6, 7]),
+        ("gt", ["9007199254740993.100000000000000001"], "flat", [2]),
+        ("lt", ["0.000000000000000001"], "flat", [4, 7]),
+        ("in", ["9007199254740993.100000000000000001", "0.000000000000000001"], "flat", [1, 1, 6]),
+        (
+            "not_in",
+            ["9007199254740993.100000000000000001", "0.000000000000000001"],
+            "flat",
+            [2, 3, 4, 7],
+        ),
+        ("eq", ["9007199254740993.100000000000000001"], "not", [2, 3, 4, 6, 7]),
+        (
+            "in",
+            ["9007199254740993.100000000000000001", "0.000000000000000001"],
+            "not",
+            [2, 3, 4, 7],
+        ),
+        ("eq", ["9007199254740993.100000000000000001"], "mixed-or", [1, 1, 99]),
+        ("eq", ["9007199254740993.100000000000000001"], "null-or", [1, 1, 5, 99, None]),
+        ("eq", ["-9007199254740993.100000000000000001"], "flat", [4]),
+    ],
+)
+def test_exact_decimal_residual_json_executes_losslessly(
+    postgres_decimal_sources: tuple[dict[str, Cube], Engine],
+    mode: Literal["distributive", "raw_rows"],
+    op: FilterOp,
+    texts: list[str],
+    shape: str,
+    expected_ids: list[int | None],
+) -> None:
+    from semql.federate import FederatedPlan
+    from semql_engine.merge.duckdb import render_merge_sql
+
+    catalog, engine = postgres_decimal_sources
+    values = [DecimalLiteral(value=text) for text in texts]
+    leaf = Filter(dimension="decimal_lookup.value", op=op, values=values)
+    predicate: Filter | BoolExpr = leaf
+    if shape == "not":
+        predicate = BoolExpr(op="not", children=[leaf])
+    elif shape in ("mixed-or", "null-or"):
+        predicate = BoolExpr(
+            op="or",
+            children=[
+                leaf,
+                Filter(dimension="decimal_facts.id", op="eq", values=[99])
+                if shape == "mixed-or"
+                else Filter(dimension="decimal_lookup.value", op="is_null"),
+            ],
+        )
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["decimal_facts.id"],
+            measures=["decimal_facts.n"],
+            filters=[leaf] if shape == "flat" else [],
+            where=predicate if isinstance(predicate, BoolExpr) else None,
+        ),
+        catalog,
+        mode=mode,
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    assert restored == plan
+    residual_values = [
+        value
+        for clause in restored.merge_spec.cross_partition_clauses
+        for literal in clause
+        for value in literal[4]
+        if isinstance(value, DecimalLiteral)
+    ]
+    assert [value.value for value in residual_values] == texts
+    _sql, params = render_merge_sql(restored.merge_spec)
+    decimals = [value for value in params.values() if isinstance(value, Decimal)]
+    assert [value.as_tuple() for value in decimals] == [Decimal(text).as_tuple() for text in texts]
+    for artifact in (plan, restored):
+        result = engine.run(artifact)
+        assert Counter({row[0]: int(row[1]) for row in result.rows}) == Counter(expected_ids)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_exact_decimal_fragment_residual_and_having_share_lossless_json(
+    postgres_decimal_sources: tuple[dict[str, Cube], Engine],
+    mode: Literal["distributive", "raw_rows"],
+) -> None:
+    from semql.federate import FederatedPlan
+
+    catalog, engine = postgres_decimal_sources
+    high = DecimalLiteral(value="9007199254740993.100000000000000001")
+    upper = DecimalLiteral(value="9007199254740993.100000000000000002")
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=["decimal_facts.id"],
+            measures=["decimal_facts.n", "decimal_facts.total"],
+            filters=[Filter(dimension="decimal_lookup.value", op="in", values=[high, upper])],
+            having=[Filter(dimension="decimal_facts.total", op="eq", values=[upper])],
+        ),
+        catalog,
+        mode=mode,
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    foreign = next(
+        fragment for fragment in restored.fragments if fragment.dialect == Dialect.POSTGRES
+    )
+    assert all(isinstance(value, Decimal) for value in foreign.params.values())
+    assert {value.as_tuple() for value in foreign.params.values()} == {
+        Decimal(high.value).as_tuple(),
+        Decimal(upper.value).as_tuple(),
+    }
+    assert tuple(restored.merge_spec.having[0].values) == (upper,)
+    for artifact in (plan, restored):
+        assert engine.run(artifact).rows == [(2, 1, Decimal(upper.value))]
+
+
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
 @pytest.mark.parametrize("required", [False, True])
 @pytest.mark.parametrize(
@@ -9819,8 +10240,8 @@ def postgres_contains_sources(
         (r"a\b", "flat", list(range(1, 11)), [1, 1]),
         (r"a\_b", "flat", list(range(1, 11)), [3, 5]),
         (r"a\%b", "flat", list(range(1, 11)), [1, 1, 3, 5]),
-        ("gold", "flat", [10], [10]),
-        ("_", "flat", [1, 2, 3, 4, 5, 6, 7, 9, 10], [1, 1, 2, 3, 4, 5, 6, 7, 9, 10]),
+        ("gold", "flat", list(range(1, 11)), [10]),
+        ("_", "flat", list(range(1, 11)), [1, 1, 2, 3, 4, 5, 6, 7, 9, 10]),
         (r"a\b", "not", list(range(1, 11)), [2, 3, 4, 5, 6, 7, 9, 10]),
         (r"a\b", "or", list(range(1, 11)), [1, 1, 99, None]),
         (r"a\b", "and", [1, 2, 3], [1, 1]),
@@ -9877,9 +10298,8 @@ def test_postgres_contains_escaping_preserves_actual_scan_and_final_bag(
         filters=[contains] if shape == "flat" else [],
         where=predicate if isinstance(predicate, BoolExpr) else None,
     )
-    if "\\" in value:
-        assert not autoplan(query, catalog).query.semi_joins
-    if required and ("\\" in value or shape != "flat"):
+    assert not autoplan(query, catalog).query.semi_joins
+    if required:
         with pytest.raises(CompileError, match="requires a filter on 'label'"):
             engine.run(compile_federated_query(query, catalog, mode=cast(FederationMode, mode)))
         return
@@ -9901,16 +10321,19 @@ def test_postgres_contains_escaping_preserves_actual_scan_and_final_bag(
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
 @pytest.mark.parametrize("shape", ["flat", "not", "mixed-or"])
 @pytest.mark.parametrize("mask_value", [None, "'REDACTED'"])
-def test_protected_postgres_contains_escape_refuses_before_adapter_io(
+@pytest.mark.parametrize("value", [r"a\b", "i", "İ", "_"])
+def test_protected_postgres_contains_refuses_before_adapter_io(
     postgres_contains_sources: tuple[dict[str, Cube], Engine, duckdb.DuckDBPyConnection],
     mode: str,
     shape: str,
     mask_value: str | None,
+    value: str,
 ) -> None:
     from semql.errors import FederationError
     from semql.federate import FederationMode
 
-    original, engine, _connection = postgres_contains_sources
+    original, _engine, _connection = postgres_contains_sources
+    engine = Engine()
     catalog = dict(original)
     lookup = catalog["escaped_lookup"]
     catalog[lookup.name] = lookup.model_copy(
@@ -9929,7 +10352,7 @@ def test_protected_postgres_contains_escape_refuses_before_adapter_io(
             ]
         }
     )
-    leaf = Filter(dimension="escaped_lookup.label", op="contains", values=[r"a\b"])
+    leaf = Filter(dimension="escaped_lookup.label", op="contains", values=[value])
     predicate = (
         BoolExpr(op="not", children=[leaf])
         if shape == "not"
@@ -9953,7 +10376,9 @@ def test_protected_postgres_contains_escape_refuses_before_adapter_io(
         )
     assert error.value.reason == "residual_predicate_not_equivalent"
     assert "parameter codec" in str(error.value)
-    assert r"a\b" not in str(error.value)
+    assert "values=" not in str(error.value)
+    if "\\" in value:
+        assert value not in str(error.value)
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])

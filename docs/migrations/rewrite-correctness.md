@@ -4,6 +4,22 @@ This change describes existing executable aggregation semantics more precisely;
 it does not add entity-local aggregate syntax or change a joined average into an
 entity-deduplicated average. Query input schemas and release versions are unchanged.
 
+## Compiled-query artifact upgrade
+
+Compiled queries now use wire version **2**, independently of the federation
+version below. Upgrade compiler and executor together and recompile stored
+version-0 or version-1 queries before execution. Older payloads remain readable
+with their original parameter meanings, but the engine requires current
+compiled fragments and checks every staged input before the first database
+call.
+
+Exact Python `Decimal` bindings record their parameter names in `decimal_params`
+and use tagged, finite decimal strings. Only those named bindings decode as
+Decimal; host-owned dictionaries, including dictionaries with `kind="decimal"`,
+remain dictionaries. Residual decimal predicates preserve the same exact values
+through JSON without a float conversion. Non-integer artifact versions and
+malformed codec metadata refuse rather than being coerced.
+
 ## Federation artifact upgrade
 
 Federation artifacts now use version **5**. Upgrade `semql` and `semql-engine`
@@ -127,8 +143,10 @@ qualifying input; SUM remains NULL. This does not zero-fill absent symmetric
 fact states, whose existing NULL behavior is retained. Dimension-only queries
 keep their requested distinct result grain separately from internal row bags.
 
-PostgreSQL `contains` patterns with backslashes stay merge-only. A protected
-residual predicate whose owning-backend truth is not equivalent now refuses
+Foreign PostgreSQL `contains` remains merge-only because Unicode case matching
+is not proven equivalent to DuckDB's matching, even for an ASCII pattern.
+A protected residual predicate whose owning-backend truth is not equivalent
+now refuses
 with `residual_predicate_not_equivalent` before execution; it does not export
 the protected raw value. Use equivalent supported predicates or a catalog
 definition with compatible semantics. Backend-local required filters still
