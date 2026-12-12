@@ -40,10 +40,14 @@ The integration point in ``compile_query`` calls
 
 from __future__ import annotations
 
+import re
+
 import sqlglot
 import sqlglot.expressions as exp
 
 from semql.backend import _ident
+from semql.dialect import dialect_for
+from semql.errors import CompileError
 from semql.instant import parse_instant
 from semql.model import Cube, TimePartitionedSource
 from semql.spec import TimeWindow
@@ -105,59 +109,70 @@ def _projected_field_list(
     cube: Cube,
     src: TimePartitionedSource,
 ) -> list[exp.Expression]:
-    """Build the ``SELECT <expr> AS <logical>, ...`` list for one
-    source CTE.
+    """Project raw dependencies under the vocabulary used by outer field SQL.
 
-    Every measure / dimension / time dimension on the cube is
-    projected. ``column_renames`` maps a logical field name to
-    this source's physical column expression; missing renames
-    fall back to the logical name verbatim (the source's
-    physical column has the same name as the cube's logical
-    field). The projection is aliased to the logical name so
-    the outer query sees a uniform column vocabulary."""
-    projections: list[exp.Expression] = []
-    for d in cube.dimensions:
-        physical = src.column_renames.get(d.name, d.name)
-        projections.append(_project(physical, d.name))
-    for td in cube.time_dimensions:
-        physical = src.column_renames.get(td.name, td.name)
-        projections.append(_project(physical, td.name))
-    for m in cube.measures:
-        # Measures are aggregations; their underlying column is
-        # referenced in ``m.sql`` with the cube alias, which
-        # doesn't bind inside the source subquery. We treat the
-        # measure's column reference the same way — a bare
-        # identifier matching the source's physical column, or a
-        # rename if the source calls it something different.
-        physical = src.column_renames.get(m.name, _column_from_sql(m.sql))
-        projections.append(_project(physical, m.name))
-    return projections
+    Aggregates and computed expressions belong above the UNION. In particular,
+    COUNT(*) needs rows, not a ``* AS measure`` column, and several measures may
+    consume the same underlying column without renaming it to their aliases.
+    """
+    source_dialect = dialect_for(cube.dialect)
+    parser = sqlglot.Dialect.get_or_raise(source_dialect)
+    columns: dict[str, tuple[str, exp.Identifier]] = {}
+
+    def dependencies(fragment: str, field_name: str | None = None) -> None:
+        if not fragment.strip():
+            return
+        sql = fragment.replace(f"{{{cube.alias}}}", cube.alias)
+        sql = re.sub(r"\{ctx\.[a-z_][a-z0-9_]*\}", "NULL", sql)
+        expression = sqlglot.parse_one(sql, read=source_dialect)
+        for column in expression.find_all(exp.Column):
+            if column.table and column.table != cube.alias:
+                continue
+            identifier = column.this
+            if not isinstance(identifier, exp.Identifier):
+                continue
+            name = column.name
+            key = parser.normalize_identifier(identifier.copy()).name
+            physical = src.column_renames.get(name, identifier.sql(dialect=source_dialect))
+            if (
+                isinstance(expression, exp.Column)
+                and field_name is not None
+                and field_name in src.column_renames
+            ):
+                physical = src.column_renames[field_name]
+            elif name not in src.column_renames:
+                previous_column = columns.get(key)
+                if previous_column is not None:
+                    physical = previous_column[0]
+            previous_column = columns.get(key)
+            previous = previous_column[0] if previous_column is not None else None
+            if previous is not None and previous != physical:
+                raise CompileError(
+                    f"Physical source {src.name!r} maps input column {name!r} inconsistently."
+                )
+            columns[key] = (physical, identifier.copy())
+
+    for field in (*cube.dimensions, *cube.time_dimensions, *cube.measures):
+        dependencies(field.sql, field.name)
+    for measure in cube.measures:
+        if measure.filter:
+            dependencies(measure.filter)
+    for fragment in (cube.base_predicate, cube.security_sql):
+        if fragment:
+            dependencies(fragment)
+    for name in cube.tenancy_columns:
+        identifier = exp.to_identifier(name)
+        key = parser.normalize_identifier(identifier.copy()).name
+        columns.setdefault(key, (src.column_renames.get(name, name), identifier))
+    return [
+        _project(physical, identifier, source_dialect) for physical, identifier in columns.values()
+    ] or [exp.Alias(this=exp.Literal.number(1), alias=exp.to_identifier("_semql_row"))]
 
 
-def _project(physical: str, logical: str) -> exp.Expression:
-    """Parse ``physical`` as a column reference and alias it to
-    ``logical``. A simple identifier is the common case; more
-    complex expressions (computed columns) fall through
-    unchanged.
-
-    The ``type: ignore[return-value]`` follows the existing project
-    convention in :mod:`semql.compile` (``_parse_fragment``): the
-    sqlglot ``parse_one`` stub is typed as returning the broad
-    ``Expr`` superclass, but the dialect-tagged branch we pass
-    always returns a concrete ``Expression`` at runtime."""
-    parsed = sqlglot.parse_one(physical, read="postgres")
-    if isinstance(parsed, exp.Column):
-        return exp.alias_(parsed, logical, quoted=False, copy=False)  # type: ignore[return-value]
-    return exp.alias_(parsed, logical, quoted=parsed.is_string, copy=False)  # type: ignore[return-value]
-
-
-def _column_from_sql(sql: str) -> str:
-    """Extract a bare column name from a fragment like
-    ``{o}.amount``. The ``{o}`` placeholder is the cube's
-    alias; on the source side we just want the column name.
-    Strips the alias prefix and any whitespace."""
-    cleaned = sql.replace("{o}.", "").replace("{", "").replace("}", "").strip()
-    return cleaned
+def _project(physical: str, logical: exp.Identifier, source_dialect: str) -> exp.Expression:
+    """Keep raw input spelling and quoting consistent with outer field SQL."""
+    parsed = sqlglot.parse_one(physical, read=source_dialect)
+    return exp.Alias(this=parsed, alias=logical.copy())
 
 
 def _table_node(table: str) -> exp.Table:

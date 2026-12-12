@@ -35,6 +35,12 @@ _AGGREGATES = {
     "stddev",
     "sum",
 }
+_WEIGHTINGS = {
+    "row_occurrences": "row occurrences (join repetition retained)",
+    "distinct_values": "distinct expression values, not entity identities",
+    "duplicate_insensitive": "duplicate-insensitive inputs",
+    "operand_defined": "defined by operand aggregates",
+}
 _JOIN_KINDS = {
     "full": "full",
     "inner": "inner",
@@ -91,6 +97,10 @@ def _node_description(node: SemanticNode) -> str:
     parts = [_KINDS.get(node.kind, "semantic value")]
     if node.aggregate is not None:
         parts.append(f"aggregation {_safe_token(node.aggregate, _AGGREGATES)}")
+    if node.kind == "aggregate":
+        parts.append(f"input weighting {_safe_token(node.weighting, _WEIGHTINGS)}")
+        if node.source_ref is not None:
+            parts.append("owning source recorded separately from result grain")
     if node.unit is not None:
         state = "declared" if node.unit_state == "declared" else "not established"
         parts.append(f"unit {_display(node.unit)} ({state})")

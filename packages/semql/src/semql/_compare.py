@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import BaseModel
@@ -34,6 +35,9 @@ _AGGREGATES = frozenset(
     }
 )
 _ARITHMETIC = frozenset({"sum", "diff", "ratio"})
+_WEIGHTINGS = frozenset(
+    {"row_occurrences", "distinct_values", "duplicate_insensitive", "operand_defined"}
+)
 _PREDICATES = frozenset(
     {
         "eq",
@@ -157,6 +161,27 @@ class _Graph:
         return descriptor
 
     def descriptor(self, model: BaseModel) -> object:
+        from semql.analysis import SemanticJoin
+
+        if (
+            isinstance(model, SemanticJoin)
+            and "aggregation_inputs" in self.analysis.required_semantics
+        ):
+            source, target = model.source_ref, model.target_ref
+            kind, relationship = model.kind, model.relationship
+            if source > target:
+                source, target = target, source
+                kind = {"left": "right", "right": "left"}.get(kind, kind)
+                relationship = {
+                    "one_to_many": "many_to_one",
+                    "many_to_one": "one_to_many",
+                }.get(relationship, relationship)
+            return (
+                ("source_ref", source),
+                ("target_ref", target),
+                ("kind", kind),
+                ("relationship", relationship),
+            )
         fields: list[tuple[str, object]] = []
         for name in type(model).model_fields:
             if name in {"node_id", "population_id", "slot", "evaluated_scopes"}:
@@ -170,6 +195,10 @@ class _Graph:
                     normalized = tuple(sorted(normalized, key=repr))
             elif name == "population_ref":
                 normalized = self.population(value)
+            elif name == "input_population_refs":
+                normalized = tuple(sorted((self.population(item) for item in value), key=repr))
+            elif name == "joins":
+                normalized = tuple(self.descriptor(join) for join in value)
             elif name == "binding_refs":
                 normalized = tuple(sorted((self.binding(item) for item in value), key=repr))
             elif name.endswith("binding_ref"):
@@ -201,12 +230,62 @@ class _Graph:
             self.node(node_id)
         for population_id in self.populations:
             self.population(population_id)
+        for population in self.populations.values():
+            if population.inclusion not in {"query_rows", "observed_facts"}:
+                raise _UnknownSemantics
+            if population.input_population_refs and population.inclusion != "observed_facts":
+                raise _UnknownSemantics
+            if (
+                "aggregation_inputs" in self.analysis.required_semantics
+                and population.inclusion == "observed_facts"
+                and not population.input_population_refs
+            ):
+                raise _UnknownSemantics
+            if (
+                "aggregation_inputs" in self.analysis.required_semantics
+                and not population.source_refs
+            ):
+                raise _UnknownSemantics
+            if (
+                "aggregation_inputs" in self.analysis.required_semantics
+                and population.inclusion == "query_rows"
+                and len(population.source_refs) > 1
+                and not population.joins
+            ):
+                raise _UnknownSemantics
+        for join in chain(
+            self.analysis.joins,
+            chain.from_iterable(population.joins for population in self.populations.values()),
+        ):
+            if join.kind not in {"inner", "left", "right", "full"} or join.relationship not in {
+                "one_to_one",
+                "many_to_one",
+                "one_to_many",
+                "many_to_many",
+            }:
+                raise _UnknownSemantics
         if self.analysis.result is not None:
             self.descriptor(self.analysis.result)
         for derivation in self.analysis.derivations:
             for node_id in derivation.logical_node_ids:
                 self.node(node_id)
         for node in self.nodes.values():
+            if node.weighting is not None and node.weighting not in _WEIGHTINGS:
+                raise _UnknownSemantics
+            if (
+                "aggregation_inputs" in self.analysis.required_semantics
+                and node.kind == "aggregate"
+            ):
+                if not node.source_ref or node.weighting is None or node.population_ref is None:
+                    raise _UnknownSemantics
+                if node.aggregate == "ratio" and len(node.operand_ids) != 2:
+                    raise _UnknownSemantics
+            if (
+                "aggregation_inputs" in self.analysis.required_semantics
+                and node.kind == "arithmetic"
+                and (node.weighting is None or node.population_ref is None or not node.operand_ids)
+            ):
+                raise _UnknownSemantics
             if node.kind not in _KINDS:
                 raise _UnknownSemantics
             if node.kind == "aggregate" and node.aggregate not in _AGGREGATES:
@@ -269,9 +348,22 @@ def compare_analysis(
 
     if left.schema_version != 1 or right.schema_version != 1:
         return result(ComparisonResult.NOT_ESTABLISHED, "analysis_version_unsupported")
-    supported_required = {"partition_ranking"}
+    supported_required = {"partition_ranking", "aggregation_inputs"}
     if not (set(left.required_semantics) | set(right.required_semantics)) <= supported_required:
         return result(ComparisonResult.NOT_ESTABLISHED, "required_semantics_unsupported")
+    left_inputs = "aggregation_inputs" in left.required_semantics
+    right_inputs = "aggregation_inputs" in right.required_semantics
+    if left_inputs != right_inputs:
+        return result(ComparisonResult.NOT_ESTABLISHED, "aggregation_inputs_not_established")
+    if not left_inputs and (
+        any(node.weighting is not None for analysis in (left, right) for node in analysis.nodes)
+        or any(
+            population.input_population_refs or population.joins
+            for analysis in (left, right)
+            for population in analysis.populations
+        )
+    ):
+        return result(ComparisonResult.NOT_ESTABLISHED, "aggregation_inputs_capability_missing")
     lg, rg = _Graph(left), _Graph(right)
     try:
         lg.validate()

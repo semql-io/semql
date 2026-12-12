@@ -196,6 +196,20 @@ steps in the [0.7-to-0.8 migration guide](docs/migrations/0.7-to-0.8.md).
 For the next release's budget-admission and prompt-result changes, see the
 [0.8-to-0.9 migration guide](docs/migrations/0.8-to-0.9.md).
 
+### Aggregate input meaning
+
+Compiled analysis separates aggregate ownership (`source_ref`), qualifying
+population (`population_ref`), contribution weighting (`weighting`), and output
+grouping (`grain_refs`). A joined `AVG` weights row occurrences; it does not
+deduplicate entities. Distinct expression values are not distinct entity IDs.
+Hidden ratio operands retain their own filtered populations, and symmetric
+facts contribute independently to an observed-fact union, not the whole bridge
+universe. Population joins also distinguish native INNER membership from
+federation's lookup LEFT behavior, which can retain a NULL lookup bucket.
+These additive descriptors require the `aggregation_inputs` reader capability.
+See the [rewrite correctness contract](docs/migrations/rewrite-correctness.md)
+for compatibility, trusted premises, and authorization limits.
+
 ## The four-role prompt pipeline
 
 Bring your own LLM. Each role pairs a **prompt-fragment builder**

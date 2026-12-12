@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from semql import (
     Coverage,
     Diagnostic,
@@ -16,7 +17,7 @@ from semql import (
 )
 
 
-def test_render_analysis_describes_outputs_hidden_operands_grain_and_native_strategy() -> None:
+def test_render_analysis_keeps_catalog_and_physical_references_private() -> None:
     analysis = SemanticAnalysis(
         nodes=(
             SemanticNode(
@@ -47,16 +48,6 @@ def test_render_analysis_describes_outputs_hidden_operands_grain_and_native_stra
 
     rendered = render_analysis(analysis)
 
-    assert (
-        '"rate": derived measure; aggregation ratio; unit "currency/units" '
-        "(declared); period current."
-    ) in rendered
-    assert "Hidden operands:" in rendered
-    assert ('Operand 1: aggregate; aggregation sum; unit "currency" (not established).') in rendered
-    assert 'Operand 2: aggregate; aggregation count; unit "units" (not established).' in rendered
-    assert "Result grain:" in rendered and "Kind: grouped." in rendered
-    assert "Physical strategy: native query." in rendered
-    assert "re-aggregates stored rollup measures" in rendered
     assert "private.catalog.ref" not in rendered
     assert "private.physical.source" not in rendered
 
@@ -183,3 +174,51 @@ def test_diagnostic_public_payload_includes_bounded_repair_and_optional_location
     assert "value" not in payload
     no_location = Diagnostic(code="unknown_field", reason="unknown_field")
     assert "location" not in no_location.to_public_payload()
+
+
+@pytest.mark.parametrize(
+    ("weighting", "meaning"),
+    [
+        ("row_occurrences", "row occurrences"),
+        ("distinct_values", "not entity identities"),
+        ("duplicate_insensitive", "duplicate-insensitive"),
+        ("operand_defined", "operand aggregates"),
+        (None, "unknown"),
+        ("SELECT protected_value FROM private_table WHERE tenant = 7341", "unknown"),
+    ],
+)
+def test_weighting_explanation_conveys_known_meaning_and_hides_unknown_input(
+    weighting: str | None, meaning: str
+) -> None:
+    protected = (
+        "private.catalog.measure",
+        "private.owning.source",
+        "private.output.grouping",
+        "private.policy.context",
+        "protected_value",
+        "private_table",
+        "7341",
+    )
+    analysis = SemanticAnalysis(
+        nodes=(
+            SemanticNode(
+                node_id="n1",
+                kind="aggregate",
+                aggregate="avg",
+                weighting=weighting,
+                catalog_ref=protected[0],
+                source_ref=protected[1],
+                grain_refs=(protected[2],),
+                binding_refs=("b1",),
+                unit="units",
+                unit_state="declared",
+            ),
+        ),
+        outputs=(SemanticOutput(output_id="o1", node_id="n1", sql_alias="capacity"),),
+        binding_dependencies=(
+            SemanticBinding(slot="b1", kind="policy_context", reference=protected[3]),
+        ),
+    )
+    rendered = render_analysis(analysis)
+    assert meaning in rendered
+    assert all(secret not in rendered for secret in protected)

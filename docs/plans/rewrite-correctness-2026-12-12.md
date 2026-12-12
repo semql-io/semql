@@ -57,13 +57,23 @@ Update comparison/serialization and required-semantic compatibility together. Un
 
 The bounded representation is `SemanticNode.source_ref` for aggregate ownership plus an additive `weighting` vocabulary: `row_occurrences`, `distinct_values`, `duplicate_insensitive`, and `operand_defined`. Keep `grain_refs` for output grouping. Mark newly emitted aggregation-input semantics as required so older readers cannot ignore the added meaning. The comparator must not certify absent/unknown required aggregation inputs, including unprojected operands. This is descriptive analysis of existing supported execution, not a new user-selected aggregation mode.
 
+Independently filtered symmetric facts also require additive `SemanticPopulation.input_population_refs`: the observed-fact result population links the union of fact populations, rather than conjoining fact-local predicates. Each aggregate references its own fact-plus-bridge restrictions. The same required capability covers this graph extension; comparison must follow local population references, validate dangling references/cycles, and normalize union inputs without depending on allocation order.
+
+Native inner joins and the existing federated LEFT-lookup contract can admit different populations when bridge rows are absent or filtered. Retain those witnesses and describe the actual join/population meaning; do not certify equivalence from matching measure labels or compare only the matching groups. State-decomposition equivalence tests must align join semantics explicitly and still check the complete bag. Reuse existing join descriptors if population lineage needs this distinction; do not silently change federation's established lookup contract.
+
+The selected representation is `SemanticPopulation.joins`, containing existing `SemanticJoin` descriptors and covered by `aggregation_inputs`. Record actual merge-side preservation and normalize directed relationship meaning, including bridge-declared reverse joins. Rollup analysis must retain original resolved logical fields; physical-source unions project raw expression dependencies rather than semantic measure aliases or `* AS name`.
+
 ## Bounded metamorphic design
+
+Parenthesize the complete predicate explicitly before the test-only `IS NULL` wrapper; do not rely on an expression renderer to protect a compound AND/OR operand. A small DuckDB SQLGlot probe verified repeated named bindings through wrapped UNION ALL and a compound UNKNOWN branch. PostgreSQL/ClickHouse placeholder shapes were render-checked only; the final suite must execute those backends.
 
 Use at most 32 deterministic generated predicate examples per backend and 16 aggregate-state examples, with predicate depth at most three and at most 24 generated rows. Include fixed NULL, duplicate and unauthorized-row witnesses independently of generated data. Keep the supported leaf vocabulary to typed, total comparisons, membership and NULL tests on small nullable integers; no division, casts, volatility, arbitrary raw SQL or order/limit transformations.
 
 Execute original supplied trees and their CNF forms through `compile_plan`. Check their selected bags against a small independent three-valued evaluator over the fixture rows. For TLP, partition the same compiled authorized relation into TRUE, FALSE and UNKNOWN. The UNKNOWN branch is SQL `predicate IS NULL`, not `NOT (predicate OR NOT predicate)`; the latter remains UNKNOWN and does not select these rows. SQLGlot may wrap the emitted predicate in test-only partition ASTs without adding a production expression algebra. Retain bindings and backend-native placeholder rendering; do not substitute fake backends.
 
 Check each branch's expected membership as well as UNION ALL bag reconstruction. For averages, combine SUM and non-NULL COUNT states with explicit zero-count handling, never average partial averages. Exercise empty, all-NULL and uneven partitions. Reuse existing disposable backend fixtures and bound generation independently of the larger nightly profile so CI cost cannot grow accidentally.
+
+Row-mode compiler limits must remain nonbinding for the bounded fixture; do not claim a LIMIT rewrite. Compile the predicate-free authorized reference separately so its parameter map contains no unused predicate bindings (DuckDB rejects surplus bindings). Execute SQLGlot-built UNION ALL over the three partition queries with appropriate subquery wrapping; compare complete projected row tuples, including duplicate multiplicities, not just counts or sets.
 
 ## Verification evidence
 
@@ -76,3 +86,13 @@ Check each branch's expected membership as well as UNION ALL bag reconstruction.
 - Large source review findings were repaired before commit: masked predicate truth, temporal dependencies, alias collisions, visibility ordering, physical-source schema separation and empty routing, valid fixture construction, and PostgreSQL physical-type normalization. Production source follow-ups reported no remaining actionable findings in their reviewed deltas.
 
 Execution exposed and repaired invalid multi-source UNION SQL and PostgreSQL empty/all-NULL materialization metadata, rather than weakening or skipping those cases. The first predicate slice is verified; aggregate descriptors and the bounded generated suite remain subsequent serial slices.
+
+### Aggregate slice
+
+- Focused aggregation-input, safe-rendering and complete native backend conformance modules: 545 passed, 125 explicitly inapplicable cells skipped. Required PostgreSQL/ClickHouse containers and DuckDB executed; the run completed in 20.48 seconds.
+- API comparison against origin/main: no breaking changes in the three checked packages.
+- Follow-up partition regressions: 23 passed, including live PostgreSQL unquoted/quoted case distinctions and skewed partition means. Snowflake and opt-in SQL Server use compile-time lineage/schema binding checks only; neither is claimed as live backend evidence.
+- Native oracles cover repeated equal values on distinct entities, joined row weighting versus represented/whole populations, hidden operands, independently filtered symmetric facts in both join-declaration directions, lookup-missing NULL buckets, uneven non-NULL mean states, and filtered/empty rollup COUNT identity.
+- Large follow-up source review passed after repairing detected symmetric-shape reconstruction, renderer coverage, physical raw dependencies, original rollup inputs/FILTER handling, and dialect-aware identifier projection.
+- Final required-backend `just check`: 4,006 passed, 130 explicitly skipped, one expected failure, 77 snapshots; Ruff, mypy (287 files), Pyright and all structural checks passed. Core branch-aware coverage rounded to 92%. This run includes the final identifier/dialect repairs.
+

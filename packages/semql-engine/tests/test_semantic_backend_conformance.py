@@ -646,11 +646,13 @@ def test_real_source_federation_aliases_and_average(backend: _Backend, mode: str
             assert float(rows["Shared"]["rate"]) == pytest.approx(0.375)
         assert result.analysis == plan.analysis
         assert rows == native_rows
+        # This complete fixture agrees numerically, but catalog uniqueness
+        # alone does not make native INNER and federated lookup LEFT equal.
         assert (
             compare_analysis(
                 native.analysis, result.analysis, scope="result", bound_context_equal=True
             ).outcome
-            == "equivalent"
+            == "different"
         )
     finally:
         local.close()
@@ -2797,3 +2799,752 @@ def test_postgres_bigint_bridge_survives_native_metadata_materialization(
         )
         result = engine.run(plan)
         assert list(result.rows) == [("wide", 7, 1)]
+
+
+@pytest.fixture(scope="module")
+def aggregation_inputs_catalog(backend: _Backend) -> dict[str, Cube]:
+    """Equal values, unequal join repetition, absent entities and NULL inputs."""
+    from semql.model import TimePartition, TimePartitionedSource
+
+    models_table = f"{backend.prefix}input_models"
+    observations_table = f"{backend.prefix}input_observations"
+    if backend.dialect == Dialect.CLICKHOUSE:
+        model_columns = "id Int32, capacity Nullable(Float64), active Int32, category String"
+        observation_columns = (
+            "id Int32, model_id Int32, bucket String, keep Int32, "
+            "value Nullable(Float64), occurred_at DateTime"
+        )
+        suffix = " ENGINE=Memory"
+    else:
+        model_columns = "id INTEGER, capacity DOUBLE PRECISION, active INTEGER, category VARCHAR"
+        observation_columns = (
+            "id INTEGER, model_id INTEGER, bucket VARCHAR, keep INTEGER, "
+            "value DOUBLE PRECISION, occurred_at TIMESTAMP"
+        )
+        suffix = ""
+    backend.setup(f"CREATE TABLE {models_table} ({model_columns}){suffix}")
+    backend.setup(
+        f"INSERT INTO {models_table} VALUES "
+        "(1,100,1,'Shared'),(2,100,1,'Shared'),(3,300,1,'Shared'),"
+        "(4,900,1,'Unused'),(5,NULL,1,'Null'),(6,10000,0,'Hidden')"
+    )
+    early = (
+        "(1,1,'represented',0,10,'2026-01-01 00:00:00'),"
+        "(2,1,'represented',0,NULL,'2026-01-01 00:00:00'),"
+        "(3,1,'represented',1,30,'2026-01-01 00:00:00')"
+    )
+    late = (
+        "(4,2,'represented',1,900,'2026-01-02 00:00:00'),"
+        "(5,3,'represented',1,NULL,'2026-01-02 00:00:00'),"
+        "(6,5,'nulls',1,NULL,'2026-01-02 00:00:00'),"
+        "(7,6,'hidden',1,10000,'2026-01-02 00:00:00'),"
+        "(8,999,'orphan',1,1000,'2026-01-02 00:00:00')"
+    )
+    for name, values in (
+        ("input_observations", early + "," + late),
+        ("input_early", early),
+        ("input_late", late),
+    ):
+        table = f"{backend.prefix}{name}"
+        backend.setup(f"CREATE TABLE {table} ({observation_columns}){suffix}")
+        backend.setup(f"INSERT INTO {table} VALUES {values}")
+    models = Cube(
+        name="models",
+        table=models_table,
+        alias="m",
+        dialect=backend.dialect,
+        primary_key="id",
+        base_predicate="{m}.active = 1",
+        dimensions=[
+            Dimension(name="id", sql="{m}.id", type="number"),
+            Dimension(name="category", sql="{m}.category", type="string"),
+        ],
+        measures=[
+            Measure(name="mean", sql="{m}.capacity", agg="avg"),
+            Measure(name="large_mean", sql="{m}.capacity", agg="avg", filter="{m}.capacity >= 300"),
+            Measure(name="minimum", sql="{m}.capacity", agg="min"),
+            Measure(name="distinct_capacity", sql="{m}.capacity", agg="count_distinct"),
+            Measure(name="total", sql="{m}.capacity", agg="sum"),
+            Measure(
+                name="rate", sql="", agg="ratio", numerator="large_mean", denominator="minimum"
+            ),
+        ],
+        joins=[Join(to="observations", on="{m}.id = {o}.model_id", relationship="one_to_many")],
+    )
+    observations = Cube(
+        name="observations",
+        table=observations_table,
+        alias="o",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{o}.id", type="number"),
+            Dimension(name="model_id", sql="{o}.model_id", type="number"),
+            Dimension(name="bucket", sql="{o}.bucket", type="string"),
+            Dimension(name="keep", sql="{o}.keep", type="number"),
+        ],
+        measures=[
+            Measure(name="mean", sql="{o}.value", agg="avg"),
+            Measure(name="selected_mean", sql="{o}.value", agg="avg", filter="{o}.keep = 1"),
+            Measure(name="total", sql="{o}.value", agg="sum"),
+            Measure(name="nonnull", sql="{o}.value", agg="count"),
+            Measure(name="rows", sql="*", agg="count"),
+        ],
+        time_dimensions=[TimeDimension(name="at", sql="{o}.occurred_at")],
+        joins=[Join(to="models", on="{o}.model_id = {m}.id", relationship="many_to_one")],
+    )
+    partitioned = observations.model_copy(
+        update={
+            "table": "",
+            "physical_sources": [
+                TimePartitionedSource(
+                    name="early", table=f"{backend.prefix}input_early", range_end="2026-01-02"
+                ),
+                TimePartitionedSource(
+                    name="late", table=f"{backend.prefix}input_late", range_start="2026-01-02"
+                ),
+            ],
+            "time_partition": TimePartition(time_dimension="at"),
+        }
+    )
+    return {"models": models, "observations": observations, "partitioned": partitioned}
+
+
+def test_joined_average_is_occurrence_weighted_not_entity_or_value_distinct(
+    backend: _Backend, aggregation_inputs_catalog: dict[str, Cube]
+) -> None:
+    from semql.errors import ContractError
+
+    catalog = {name: aggregation_inputs_catalog[name] for name in ("models", "observations")}
+    context = CatalogContext(namespace="aggregation-inputs", semantic_revision="1")
+    query = SemanticQuery(
+        dimensions=["observations.bucket"],
+        measures=["models.mean", "models.distinct_capacity", "models.rate"],
+    )
+    joined = compile_query(query, catalog, catalog_context=context)
+    restored = CompiledQuery.model_validate(json.loads(json.dumps(joined.model_dump())))
+    rows = {row["bucket"]: row for row in backend.rows(restored)}
+    assert set(rows) == {"represented", "nulls"}
+    # IDs 1 and 2 have equal capacity but are different represented models.
+    # Occurrences: [100,100,100,100,300]; entities: [100,100,300].
+    assert float(rows["represented"]["mean"]) == 140
+    assert int(rows["represented"]["distinct_capacity"]) == 2
+    assert float(rows["represented"]["rate"]) == 3
+    assert rows["nulls"]["mean"] is None
+    assert rows["nulls"]["rate"] is None
+    assert int(rows["nulls"]["distinct_capacity"]) == 0
+    whole = compile_query(SemanticQuery(measures=["models.mean"]), catalog, catalog_context=context)
+    represented = compile_query(
+        SemanticQuery(
+            measures=["models.mean"],
+            filters=[Filter(dimension="models.id", op="in", values=[1, 2, 3])],
+        ),
+        catalog,
+        catalog_context=context,
+    )
+    assert float(backend.rows(whole)[0]["mean"]) == 350
+    assert float(backend.rows(represented)[0]["mean"]) == pytest.approx(500 / 3)
+    value_distinct = backend.adapter.execute(
+        f"SELECT AVG(DISTINCT capacity) FROM {backend.prefix}input_models "
+        "WHERE active = 1 AND id IN (1,2,3)",
+        {},
+    )
+    (distinct_row,) = value_distinct.rows
+    assert float(distinct_row[0]) == 200
+    assert float(rows["represented"]["mean"]) != float(distinct_row[0])
+    nodes = {node.catalog_ref: node for node in restored.analysis.nodes if node.kind == "aggregate"}
+    assert nodes["models.mean"].source_ref == "models"
+    assert nodes["models.mean"].weighting == "row_occurrences"
+    assert nodes["models.mean"].grain_refs == ("observations.bucket",)
+    assert nodes["models.distinct_capacity"].weighting == "distinct_values"
+    assert nodes["models.rate"].weighting == "operand_defined"
+    populations = {p.population_id: p for p in restored.analysis.populations}
+    large = populations[nodes["models.large_mean"].population_ref or ""]
+    common = populations[nodes["models.minimum"].population_ref or ""]
+    assert large.policy_refs == (*common.policy_refs, "catalog:models.large_mean:filter")
+    assert "catalog:models:base_predicate" in large.policy_refs
+    assert compare_analysis(joined.analysis, restored.analysis).outcome == "equivalent"
+    assert all(item.verification == "catalog_trust" for item in joined.analysis.assumptions)
+    with pytest.raises(ContractError) as error:
+        compile_query(query.model_copy(update={"measures": ["models.total"]}), catalog)
+    assert error.value.reason == "unsafe_fanout"
+
+
+@pytest.mark.parametrize(
+    ("filters", "expected"),
+    [
+        ([Filter(dimension="observations.keep", op="eq", values=[1])], 500 / 3),
+        ([Filter(dimension="models.id", op="neq", values=[3])], 100),
+        ([Filter(dimension="observations.keep", op="eq", values=[-1])], None),
+    ],
+)
+def test_joined_aggregate_population_respects_fact_bridge_and_empty_inputs(
+    backend: _Backend,
+    aggregation_inputs_catalog: dict[str, Cube],
+    filters: list[Filter],
+    expected: float | None,
+) -> None:
+    catalog = {name: aggregation_inputs_catalog[name] for name in ("models", "observations")}
+    compiled = compile_query(
+        SemanticQuery(
+            dimensions=["observations.bucket"], measures=["models.mean"], filters=filters
+        ),
+        catalog,
+    )
+    rows = {row["bucket"]: row for row in backend.rows(compiled)}
+    if expected is None:
+        assert rows == {}
+    else:
+        assert float(rows["represented"]["mean"]) == pytest.approx(expected)
+        assert rows["nulls"]["mean"] is None
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_skewed_mean_uses_nonnull_counts_with_stable_partition_meaning(
+    backend: _Backend, aggregation_inputs_catalog: dict[str, Cube], partitioned: bool
+) -> None:
+    catalog = {name: aggregation_inputs_catalog[name] for name in ("models", "observations")}
+    context = CatalogContext(namespace="aggregation-inputs", semantic_revision="1")
+    query = SemanticQuery(
+        dimensions=["models.category"],
+        measures=[
+            "observations.mean",
+            "observations.total",
+            "observations.nonnull",
+            "observations.rows",
+            "observations.selected_mean",
+        ],
+    )
+    base = compile_query(query, catalog, catalog_context=context)
+    if partitioned:
+        catalog["observations"] = aggregation_inputs_catalog["partitioned"]
+    compiled = compile_query(query, catalog, catalog_context=context)
+    rows = {row["category"]: row for row in backend.rows(compiled)}
+    assert set(rows) == {"Shared", "Null"}
+    assert float(rows["Shared"]["total"]) == 940
+    assert int(rows["Shared"]["nonnull"]) == 3
+    assert int(rows["Shared"]["rows"]) == 5
+    assert float(rows["Shared"]["mean"]) == pytest.approx(940 / 3)
+    assert float(rows["Shared"]["selected_mean"]) == 465
+    assert rows["Null"]["mean"] is None
+    assert rows["Null"]["selected_mean"] is None
+    assert int(rows["Null"]["nonnull"]) == 0
+    assert int(rows["Null"]["rows"]) == 1
+    assert (
+        compare_analysis(
+            base.analysis, compiled.analysis, scope="result", bound_context_equal=True
+        ).outcome
+        == "equivalent"
+    )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_native_federated_skewed_mean_state_preserves_logical_input_contract(
+    backend: _Backend,
+    aggregation_inputs_catalog: dict[str, Cube],
+    mode: str,
+    partitioned: bool,
+) -> None:
+    from semql.analysis import ComparisonScope
+    from semql.federate import FederatedPlan, FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("requires native foreign fragments and a DuckDB merge")
+    catalog = {name: aggregation_inputs_catalog[name] for name in ("models", "observations")}
+    context = CatalogContext(namespace="aggregation-inputs", semantic_revision="1")
+    query = SemanticQuery(
+        dimensions=["models.category"],
+        measures=[
+            "observations.mean",
+            "observations.total",
+            "observations.nonnull",
+            "observations.rows",
+            "observations.selected_mean",
+        ],
+    )
+    native = compile_query(query, catalog, catalog_context=context)
+    native_rows = {row["category"]: row for row in backend.rows(native)}
+    assert set(native_rows) == {"Shared", "Null"}
+    assert float(native_rows["Shared"]["mean"]) == pytest.approx(940 / 3)
+    assert native_rows["Null"]["mean"] is None
+    left_reference = backend.adapter.execute(
+        "SELECT m.category AS category, AVG(o.value) AS mean, SUM(o.value) AS total, "
+        "COUNT(o.value) AS nonnull, COUNT(*) AS rows, "
+        "AVG(CASE WHEN o.keep = 1 THEN o.value END) AS selected_mean "
+        f"FROM {backend.prefix}input_observations AS o "
+        f"LEFT JOIN (SELECT * FROM {backend.prefix}input_models WHERE active = 1) AS m "
+        "ON o.model_id = m.id GROUP BY m.category",
+        {},
+    )
+    left_rows = {
+        row[0]: dict(zip(left_reference.columns, row, strict=True)) for row in left_reference.rows
+    }
+    assert set(left_rows) == {"Shared", "Null", None}
+    assert left_rows[None] == {
+        "category": None,
+        "mean": 5500,
+        "total": 11000,
+        "nonnull": 2,
+        "rows": 2,
+        "selected_mean": 5500,
+    }
+    # An explicit native LEFT SQL reference, not a new query syntax. Its
+    # descriptor differs from the compiled INNER only in the executed joins.
+    left_analysis = native.analysis.model_copy(
+        update={
+            "joins": tuple(
+                join.model_copy(update={"kind": "left"}) for join in native.analysis.joins
+            ),
+            "populations": tuple(
+                population.model_copy(
+                    update={
+                        "joins": tuple(
+                            join.model_copy(update={"kind": "left"}) for join in population.joins
+                        )
+                    }
+                )
+                for population in native.analysis.populations
+            ),
+        }
+    )
+    if partitioned:
+        catalog["observations"] = aggregation_inputs_catalog["partitioned"]
+    with duckdb.connect(":memory:") as local:
+        local.execute(
+            "CREATE TABLE input_models "
+            "(id INTEGER, capacity DOUBLE, active INTEGER, category VARCHAR)"
+        )
+        local.execute(
+            "INSERT INTO input_models VALUES "
+            "(1,100,1,'Shared'),(2,100,1,'Shared'),(3,300,1,'Shared'),"
+            "(4,900,1,'Unused'),(5,NULL,1,'Null'),(6,10000,0,'Hidden')"
+        )
+        catalog["models"] = catalog["models"].model_copy(
+            update={"dialect": Dialect.DUCKDB, "table": "input_models"}
+        )
+        plan = compile_federated_query(
+            query, catalog, mode=cast(FederationMode, mode), catalog_context=context
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        result = engine.run(restored)
+        rows = {row[0]: dict(zip(result.columns, row, strict=True)) for row in result.rows}
+        assert set(rows) == {"Shared", "Null", None}
+        assert float(rows["Shared"]["mean"]) == pytest.approx(940 / 3)
+        assert float(rows["Shared"]["selected_mean"]) == 465
+        assert float(rows["Shared"]["total"]) == 940
+        assert int(rows["Shared"]["nonnull"]) == 3
+        assert int(rows["Shared"]["rows"]) == 5
+        assert rows["Null"]["mean"] is None
+        assert rows["Null"]["selected_mean"] is None
+        assert int(rows["Null"]["nonnull"]) == 0
+        assert rows == left_rows
+        assert result.analysis == restored.analysis == plan.analysis
+        assert (
+            compare_analysis(
+                left_analysis, result.analysis, scope="result", bound_context_equal=True
+            ).outcome
+            == "equivalent"
+        )
+        assert rows[None] == left_rows[None]
+        assert {join.kind for join in result.analysis.joins} == {"left"}
+        assert all(
+            {join.kind for join in population.joins} == {"left"}
+            for population in result.analysis.populations
+        )
+        for scope in (ComparisonScope.EXPRESSION, ComparisonScope.RESULT):
+            assert (
+                compare_analysis(
+                    native.analysis, result.analysis, scope=scope, bound_context_equal=True
+                ).outcome
+                == "different"
+            )
+
+
+def test_rollup_retains_logical_aggregate_inputs_not_stored_row_weighting(
+    backend: _Backend,
+) -> None:
+    query = SemanticQuery(dimensions=["events.region"], measures=["events.amount", "events.n"])
+    base, rolled = backend.compile(query), backend.compile(query, rollup=True)
+    assert rolled.applied_rollup == "by_region"
+    assert (
+        compare_analysis(
+            base.analysis, rolled.analysis, scope="result", shared_catalog_snapshot=True
+        ).outcome
+        == "equivalent"
+    )
+    assert {
+        (node.catalog_ref, node.source_ref, node.weighting)
+        for node in rolled.analysis.nodes
+        if node.kind == "aggregate"
+    } == {
+        ("events.amount", "events", "row_occurrences"),
+        ("events.n", "events", "row_occurrences"),
+    }
+
+
+def test_symmetric_filtered_fact_populations_are_independent_and_union_membership(
+    backend: _Backend,
+) -> None:
+    from semql.federate import FederatedPlan
+
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        base_predicate="{e}.id <> 2",
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        measures=[Measure(name="amount", sql="{e}.amount", agg="sum", filter="{e}.amount > 15")],
+        joins=[Join(to="regions", on="{e}.region = {r}.id", relationship="many_to_one")],
+    )
+    worklog = Cube(
+        name="worklog",
+        table=f"{backend.prefix}worklog",
+        alias="w",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="region", sql="{w}.region", type="string")],
+        measures=[Measure(name="hours", sql="{w}.hours", agg="sum")],
+        joins=[Join(to="regions", on="{w}.region = {r}.id", relationship="many_to_one")],
+    )
+    regions = Cube(
+        name="regions",
+        table=f"{backend.prefix}regions",
+        alias="r",
+        dialect=backend.dialect,
+        primary_key="id",
+        security_sql="{r}.id <> {ctx.excluded_region}",
+        security_ctx_keys=["excluded_region"],
+        dimensions=[Dimension(name="id", sql="{r}.id", type="string")],
+    )
+    query = SemanticQuery(
+        dimensions=["regions.id"],
+        measures=["events.amount", "worklog.hours"],
+        filters=[
+            Filter(dimension="events.region", op="neq", values=["B"]),
+            Filter(dimension="worklog.region", op="neq", values=["A"]),
+            Filter(dimension="regions.id", op="neq", values=["Z"]),
+        ],
+    )
+    catalog = {cube.name: cube for cube in (events, worklog, regions)}
+    context = {"ctx.excluded_region": "Hidden"}
+    catalog_context = CatalogContext(namespace="aggregation-inputs", semantic_revision="1")
+    viewer = AuthContext(viewer_id="fixture-viewer")
+    native = compile_query(
+        query, catalog, context=context, viewer=viewer, catalog_context=catalog_context
+    )
+    expected = {"A": (30, None), "C": (None, 5)}
+    assert {row["id"]: (row["amount"], row["hours"]) for row in backend.rows(native)} == expected
+    analysis = native.analysis
+    populations = {p.population_id: p for p in analysis.populations}
+    nodes = {node.node_id: node for node in analysis.nodes}
+    by_ref = {node.catalog_ref: node for node in analysis.nodes if node.kind == "aggregate"}
+    event_population = populations[by_ref["events.amount"].population_ref or ""]
+    work_population = populations[by_ref["worklog.hours"].population_ref or ""]
+    assert event_population.population_id != work_population.population_id
+    assert {
+        nodes[ref].source_ref
+        for ref in event_population.predicate_ids
+        if nodes[ref].aggregate == "neq"
+    } == {"events", "regions"}
+    assert {
+        nodes[ref].source_ref
+        for ref in work_population.predicate_ids
+        if nodes[ref].aggregate == "neq"
+    } == {"worklog", "regions"}
+    assert "catalog:events.amount:filter" in event_population.policy_refs
+    assert "catalog:events:base_predicate" in event_population.policy_refs
+    assert "catalog:events.amount:filter" not in work_population.policy_refs
+    assert "catalog:events:base_predicate" not in work_population.policy_refs
+    assert "catalog:regions:security_sql" in event_population.policy_refs
+    assert "catalog:regions:security_sql" in work_population.policy_refs
+    assert analysis.result is not None
+    result_population = populations[analysis.result.population_ref or ""]
+    assert result_population.inclusion == "observed_facts"
+    assert len(result_population.input_population_refs) == 2
+    assert all(
+        set(populations[ref].source_refs) in ({"events", "regions"}, {"worklog", "regions"})
+        for ref in result_population.input_population_refs
+    )
+    assert all(
+        nodes[ref].source_ref not in {"events", "worklog"}
+        for ref in result_population.predicate_ids
+    )
+    if backend.dialect == Dialect.DUCKDB:
+        return
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE worklog (region VARCHAR, hours DOUBLE)")
+        local.execute("INSERT INTO worklog VALUES ('A',8),('C',5),('Hidden',99)")
+        catalog["worklog"] = worklog.model_copy(
+            update={"dialect": Dialect.DUCKDB, "table": "worklog"}
+        )
+        plan = compile_federated_query(
+            query, catalog, context=context, viewer=viewer, catalog_context=catalog_context
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        result = engine.run(restored)
+        assert {row[0]: tuple(row[1:]) for row in result.rows} == expected
+        assert (
+            compare_analysis(
+                native.analysis, restored.analysis, scope="result", bound_context_equal=True
+            ).outcome
+            == "equivalent"
+        )
+        filtered_plan = compile_federated_query(
+            query.model_copy(
+                update={"having": [Filter(dimension="worklog.hours", op="gt", values=[0])]}
+            ),
+            catalog,
+            context=context,
+            viewer=viewer,
+            catalog_context=catalog_context,
+        )
+        filtered_result = engine.run(filtered_plan)
+        assert {row[0]: tuple(row[1:]) for row in filtered_result.rows} == {"C": (None, 5)}
+        assert filtered_plan.analysis.result is not None
+        assert filtered_plan.analysis.result.predicate_ids
+        filtered_populations = {p.population_id: p for p in filtered_plan.analysis.populations}
+        assert (
+            len(
+                filtered_populations[
+                    filtered_plan.analysis.result.population_ref or ""
+                ].input_population_refs
+            )
+            == 2
+        )
+
+
+@pytest.mark.parametrize(("ids", "row_count"), [([6], 1), ([-1], 0)])
+def test_scalar_empty_and_allnull_inputs_preserve_sum_count_and_mean(
+    backend: _Backend,
+    aggregation_inputs_catalog: dict[str, Cube],
+    ids: list[int],
+    row_count: int,
+) -> None:
+    observations = aggregation_inputs_catalog["observations"]
+    compiled = compile_query(
+        SemanticQuery(
+            measures=[
+                "observations.mean",
+                "observations.total",
+                "observations.nonnull",
+                "observations.rows",
+            ],
+            filters=[Filter(dimension="observations.id", op="in", values=ids)],
+        ),
+        {"observations": observations},
+    )
+    rows = backend.rows(compiled)
+    assert len(rows) == 1
+    assert rows[0]["mean"] is None
+    assert rows[0]["total"] is None
+    assert int(rows[0]["nonnull"]) == 0
+    assert int(rows[0]["rows"]) == row_count
+
+
+@pytest.mark.parametrize("having", [False, True])
+def test_bridge_declared_symmetric_joins_execute_independent_fact_population_union(
+    backend: _Backend, having: bool
+) -> None:
+    from semql.federate import FederatedPlan
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("requires native foreign fact fragments and a DuckDB bridge")
+    events = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        base_predicate="{e}.id <> 2",
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        measures=[Measure(name="amount", sql="{e}.amount", agg="sum", filter="{e}.amount > 15")],
+    )
+    worklog = Cube(
+        name="worklog",
+        table="worklog",
+        alias="w",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="region", sql="{w}.region", type="string")],
+        measures=[Measure(name="hours", sql="{w}.hours", agg="sum")],
+    )
+    regions = Cube(
+        name="regions",
+        table="regions",
+        alias="r",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        security_sql="{r}.id <> {ctx.excluded_region}",
+        security_ctx_keys=["excluded_region"],
+        dimensions=[Dimension(name="id", sql="{r}.id", type="string")],
+        joins=[
+            Join(to="events", on="{r}.id = {e}.region", relationship="one_to_many"),
+            Join(to="worklog", on="{r}.id = {w}.region", relationship="one_to_many"),
+        ],
+    )
+    query = SemanticQuery(
+        dimensions=["regions.id"],
+        measures=["events.amount", "worklog.hours"],
+        filters=[
+            Filter(dimension="events.region", op="neq", values=["B"]),
+            Filter(dimension="worklog.region", op="neq", values=["A"]),
+            Filter(dimension="regions.id", op="neq", values=["Z"]),
+        ],
+        having=[Filter(dimension="worklog.hours", op="gt", values=[0])] if having else [],
+    )
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE regions (id VARCHAR)")
+        local.execute("INSERT INTO regions VALUES ('A'),('B'),('C'),('Z'),('Hidden'),('Absent')")
+        local.execute("CREATE TABLE worklog (region VARCHAR, hours DOUBLE)")
+        local.execute("INSERT INTO worklog VALUES ('A',8),('C',5),('Hidden',99)")
+        plan = compile_federated_query(
+            query,
+            {cube.name: cube for cube in (events, worklog, regions)},
+            context={"ctx.excluded_region": "Hidden"},
+            viewer=AuthContext(viewer_id="fixture-viewer"),
+            catalog_context=CatalogContext(namespace="aggregation-inputs", semantic_revision="1"),
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(backend.dialect, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(local))
+        result = engine.run(restored)
+        expected = {"C": (None, 5)} if having else {"A": (30, None), "C": (None, 5)}
+        assert {row[0]: tuple(row[1:]) for row in result.rows} == expected
+        analysis = restored.analysis
+        assert "aggregation_inputs" in analysis.required_semantics
+        assert (
+            compare_analysis(analysis, analysis, scope="result", bound_context_equal=True).outcome
+            == "equivalent"
+        )
+        populations = {p.population_id: p for p in analysis.populations}
+        nodes = {node.node_id: node for node in analysis.nodes}
+        assert analysis.result is not None
+        union = populations[analysis.result.population_ref or ""]
+        assert union.inclusion == "observed_facts"
+        assert len(union.input_population_refs) == 2
+        for node in analysis.nodes:
+            if node.kind != "aggregate":
+                continue
+            population = populations[node.population_ref or ""]
+            assert set(population.source_refs) == {node.source_ref, "regions"}
+            assert {
+                nodes[ref].source_ref
+                for ref in population.predicate_ids
+                if nodes[ref].aggregate == "neq"
+            } == {node.source_ref, "regions"}
+            assert "catalog:regions:security_sql" in population.policy_refs
+            assert len(population.joins) == 1
+            join = population.joins[0]
+            if join.source_ref == "regions":
+                assert join.target_ref == node.source_ref
+                assert join.relationship == "one_to_many"
+            else:
+                assert join.source_ref == node.source_ref
+                assert join.target_ref == "regions"
+                assert join.relationship == "many_to_one"
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_filtered_rollup_states_preserve_original_inputs_and_empty_count_identity(
+    backend: _Backend, empty: bool
+) -> None:
+    table = f"{backend.prefix}filtered_rollup_{int(empty)}"
+    if backend.dialect == Dialect.CLICKHOUSE:
+        backend.setup(
+            f"CREATE TABLE {table} (region String, paid_amount Nullable(Float64), "
+            "paid_n Int64) ENGINE=Memory"
+        )
+    else:
+        backend.setup(
+            f"CREATE TABLE {table} (region VARCHAR, paid_amount DOUBLE PRECISION, paid_n BIGINT)"
+        )
+    backend.setup(f"INSERT INTO {table} VALUES ('A',50,2),('B',90,1),('Z',NULL,0)")
+    cube = Cube(
+        name="events",
+        table=f"{backend.prefix}events",
+        alias="e",
+        dialect=backend.dialect,
+        dimensions=[Dimension(name="region", sql="{e}.region", type="string")],
+        measures=[
+            Measure(name="paid_amount", sql="{e}.amount", agg="sum", filter="{e}.amount > 15"),
+            Measure(name="paid_n", sql="*", agg="count", filter="{e}.amount > 15"),
+        ],
+        rollups=[
+            Rollup(
+                name="paid_by_region",
+                physical_table=table,
+                dimensions=["region"],
+                measures=["paid_amount", "paid_n"],
+            )
+        ],
+    )
+    query = SemanticQuery(
+        dimensions=[] if empty else ["events.region"],
+        measures=["events.paid_amount", "events.paid_n"],
+        filters=[Filter(dimension="events.region", op="eq", values=["Missing"])] if empty else [],
+    )
+    base = compile_query(query, {"events": cube.model_copy(update={"rollups": []})})
+    rolled = compile_query(query, {"events": cube})
+    assert rolled.applied_rollup == "paid_by_region"
+    for compiled in (base, rolled):
+        rows = backend.rows(compiled)
+        if empty:
+            assert rows == [{"paid_amount": None, "paid_n": 0}]
+        else:
+            assert {row["region"]: (row["paid_amount"], row["paid_n"]) for row in rows} == {
+                "A": (50, 2),
+                "B": (90, 1),
+                "Z": (None, 0),
+            }
+    assert (
+        compare_analysis(
+            base.analysis,
+            rolled.analysis,
+            scope="result",
+            shared_catalog_snapshot=True,
+            bound_context_equal=True,
+        ).outcome
+        == "equivalent"
+    )
+
+
+@pytest.mark.parametrize("backend", [Dialect.POSTGRES], indirect=True)
+@pytest.mark.parametrize("include_variants", [False, True])
+def test_partition_raw_dependencies_preserve_identifier_case(
+    backend: _Backend, include_variants: bool
+) -> None:
+    from semql import TimePartition, TimePartitionedSource
+
+    table = f"{backend.prefix}case_inputs_{int(include_variants)}"
+    backend.setup(f'CREATE TABLE {table} (amount INTEGER, "Amount" INTEGER, occurred_at TIMESTAMP)')
+    backend.setup(f"INSERT INTO {table} VALUES (7, 70, '2026-01-01')")
+    measures = [Measure(name="mixed", sql="{o}.Amount", agg="sum")]
+    expected = {"mixed": 7}
+    if include_variants:
+        measures.extend(
+            [
+                Measure(name="lower", sql="{o}.amount", agg="sum"),
+                Measure(name="quoted", sql='{o}."Amount"', agg="sum"),
+            ]
+        )
+        expected.update(lower=7, quoted=70)
+    cube = Cube(
+        name="case_inputs",
+        dialect=backend.dialect,
+        alias="o",
+        measures=measures,
+        time_dimensions=[TimeDimension(name="at", sql="{o}.occurred_at")],
+        time_partition=TimePartition(time_dimension="at"),
+        physical_sources=[TimePartitionedSource(name="only", table=table)],
+    )
+    compiled = compile_query(
+        SemanticQuery(measures=[f"{cube.name}.{measure.name}" for measure in measures]),
+        {cube.name: cube},
+    )
+    assert backend.rows(compiled) == [expected]

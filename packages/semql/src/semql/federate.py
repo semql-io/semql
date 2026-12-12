@@ -68,6 +68,7 @@ from semql.analysis import (
     SemanticAnalysis,
     SemanticAssumption,
     SemanticDerivation,
+    SemanticJoin,
     build_analysis,
 )
 from semql.cnf import to_cnf as core_to_cnf
@@ -79,7 +80,13 @@ from semql.compile import (
     visible_query_catalog,
 )
 from semql.errors import FederationError
-from semql.logical import output_alias, output_column_collisions, to_logical_plan
+from semql.logical import (
+    FactAgg,
+    SymmetricAgg,
+    output_alias,
+    output_column_collisions,
+    to_logical_plan,
+)
 from semql.model import Cube, Dialect, Dimension, Join, Measure, Segment, TimeDimension
 from semql.refs import cube_of, field_of, is_qualified
 from semql.spec import BoolExpr, Filter, SemanticQuery, TimeWindow
@@ -2273,15 +2280,40 @@ def compile_federated_query(
         fragments: Sequence[CompiledQuery],
         merge_spec: MergeSpec | None = None,
         *,
-        observed_facts: bool = False,
+        symmetric: _CrossBackendSymmetric | None = None,
     ) -> SemanticAnalysis:
         logical = to_logical_plan(q, catalog, views=views, resolved=resolved)
+        if symmetric is not None:
+            # The federated detector also accepts bridge-declared joins and
+            # merge-stage HAVING. Preserve that proven shape, rather than
+            # reconstructing it through the narrower native detector.
+            logical = dc_replace(
+                logical,
+                symmetric=SymmetricAgg(
+                    facts=tuple(
+                        FactAgg(
+                            cube=fact.cube,
+                            key_sql=resolve_field(f"{fact.cube.name}.{fact.key_dim}", catalog)[
+                                1
+                            ].sql,
+                        )
+                        for fact in symmetric.facts
+                    ),
+                    bridge=symmetric.bridge,
+                    bridge_key_sql=resolve_field(
+                        f"{symmetric.bridge.name}.{symmetric.bridge_key_dim}", catalog
+                    )[1].sql,
+                ),
+            )
         population_evidence = [
             population for fragment in fragments for population in fragment.analysis.populations
         ]
         policy_refs = tuple(
             dict.fromkeys(
-                ref for population in population_evidence for ref in population.policy_refs
+                ref
+                for population in population_evidence
+                for ref in population.policy_refs
+                if not (ref.startswith("catalog:") and ref.endswith(":filter"))
             )
         )
         required_scopes = {
@@ -2315,7 +2347,6 @@ def compile_federated_query(
             effective_scope_refs=policy_refs,
             evaluated_scopes=evaluated_scopes,
             scope_coverage=scope_coverage,
-            population_inclusion="observed_facts" if observed_facts else None,
             applied_rollup=fragments[0].applied_rollup
             if len(fragments) == 1 and merge_spec is None
             else None,
@@ -2325,6 +2356,50 @@ def compile_federated_query(
                 else ()
             ),
         )
+        if merge_spec is not None and symmetric is None:
+            fragment_indices = {
+                name: index
+                for index, fragment in enumerate(fragments)
+                for name in fragment.touched_cube_names
+            }
+            merge_bridges = merge_spec.bridges
+
+            def executed_join(join: SemanticJoin) -> SemanticJoin:
+                left_index = fragment_indices.get(join.source_ref)
+                right_index = fragment_indices.get(join.target_ref)
+                if left_index is None or right_index is None or left_index == right_index:
+                    return join
+                for bridge in merge_bridges:
+                    if {bridge.left.fragment_index, bridge.right.fragment_index} != {
+                        left_index,
+                        right_index,
+                    }:
+                        continue
+                    # Keep relationship direction tied to source_ref/target_ref.
+                    # RIGHT expresses a merge LEFT whose preserved host is the
+                    # target in this logical descriptor's fixed orientation.
+                    kind: str = bridge.join_kind
+                    if bridge.left.fragment_index != left_index:
+                        kind = {"left": "right", "right": "left"}.get(kind, kind)
+                    return join.model_copy(update={"kind": kind})
+                raise FederationError(
+                    "Semantic join has no executed merge edge.",
+                    reason="missing_merge_join_lineage",
+                )
+
+            analysis = analysis.model_copy(
+                update={
+                    "joins": tuple(executed_join(join) for join in analysis.joins),
+                    "populations": tuple(
+                        population.model_copy(
+                            update={
+                                "joins": tuple(executed_join(join) for join in population.joins)
+                            }
+                        )
+                        for population in analysis.populations
+                    ),
+                }
+            )
         output_nodes = {output.sql_alias: output.node_id for output in analysis.outputs}
         derivations: list[SemanticDerivation] = []
         assumptions: list[SemanticAssumption] = []
@@ -2532,9 +2607,7 @@ def compile_federated_query(
                     scope_fns=scope_fns,
                     catalog_context=catalog_context,
                 )
-                analysis = build_query_analysis(
-                    plan.fragments, plan.merge_spec, observed_facts=True
-                )
+                analysis = build_query_analysis(plan.fragments, plan.merge_spec, symmetric=sym)
                 return dc_replace(
                     plan,
                     analysis=analysis,

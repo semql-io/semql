@@ -1590,6 +1590,7 @@ class _CompileEnv:
         # ``self.plan.scans``.  The picked name is surfaced on
         # ``CompiledQuery.applied_rollup``.
         self.applied_rollup: str | None = None
+        logical_catalog = catalog
         picked = None if plan is not None else pick_rollup(q, catalog)
         if picked is not None:
             rollup_cube, rollup = picked
@@ -1642,6 +1643,13 @@ class _CompileEnv:
         # cubes the viewer can't access (SEMQL-RESOLVER-DIAGNOSTIC-HIDDEN-CATALOG-ENUMERATION).
         resolved = resolve_query_fields(q, self.visible_catalog, self.views_map)
         self.resolved_fields = resolved
+        # Rollup fields contain stored-column SQL, not logical input semantics
+        # (notably COUNT(*)). Keep their original declarations for analysis.
+        self.analysis_fields = (
+            resolve_query_fields(q, logical_catalog, self.views_map)
+            if picked is not None
+            else resolved
+        )
         self.measure_fields = resolved.measure_fields
         self.dim_fields = resolved.dim_fields
         self.time_cube = resolved.time_cube
@@ -2151,11 +2159,16 @@ class _CompileEnv:
             agg: exp.Expression = self.strategy.emit_percentile(q_val, inner)
         else:
             agg = (
-                exp.Sum(this=inner)
+                exp.Coalesce(
+                    this=exp.Sum(this=inner),
+                    expressions=[exp.Literal.number(0)],
+                )
                 if self.applied_rollup is not None and m.agg == "count"
                 else _agg_node(m, inner)
             )
-        if m.filter:
+        # A rollup stores the already-filtered aggregate state. Its catalog
+        # measure predicate must not be applied again to stored output columns.
+        if m.filter and self.applied_rollup is None:
             agg = exp.Filter(
                 this=agg,
                 expression=exp.Where(this=self.parse(m.filter)),
@@ -2555,7 +2568,7 @@ class _CompileEnv:
             analysis=build_analysis(
                 self.q,
                 self.plan,
-                self.resolved_fields,
+                self.analysis_fields,
                 self.catalog_context,
                 viewer_roles=frozenset(self.viewer.roles) if self.viewer else frozenset(),
                 effective_scope_refs=tuple(sorted(self.effective_scope_refs)),

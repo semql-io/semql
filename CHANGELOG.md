@@ -13,6 +13,10 @@ packages version in lockstep. Format loosely follows
   premises: CNF alone does not permit movement across authorization scopes,
   outer joins or aggregation stages. Clarify returned-row authorization
   containment versus backend evaluation-order security barriers.
+- Semantic comparison refuses unsupported or missing required aggregation-input
+  meaning, including hidden nodes and population operations. New-versus-legacy
+  artifacts without that capability are `not_established`, not inferred equal
+  or different from absent metadata.
 
 ### Fixed
 
@@ -34,11 +38,29 @@ packages version in lockstep. Format loosely follows
   multi-source unions as valid subqueries.
 - Resolve PostgreSQL DB-API physical types through the driver's registry,
   preserving BIGINT width and empty/all-NULL fragment schemas at merge.
+- Project raw dependencies rather than aggregate aliases or `* AS measure`
+  through physical-source unions; preserve original COUNT input/NULL semantics
+  when describing stored rollup counts.
+- Preserve COUNT's zero identity for empty stored-state reaggregation, and
+  avoid applying catalog measure FILTER again to already-filtered rollup states.
 
 ### Added
 
 - Real-backend original-tree/CNF execution coverage with independent bag and
   membership oracles for duplicates, NULLs, LEFT JOIN placement and viewer scope.
+- Aggregate owning-source locality and explicit row-occurrence, distinct-value,
+  duplicate-insensitive or operand-defined weighting in compiled analysis,
+  including hidden operands. Output grain remains separate from input identity.
+- Measure-local filtered populations and explicit observed-fact unions of
+  independently filtered, authorized symmetric inputs. Catalog SQL remains
+  opaque; source locality/weighting remain independent of physical derivation.
+- Record actual population join kinds, distinguishing native INNER membership
+  from federated lookup LEFT membership, including unmatched/scoped-out lookups.
+  Symmetric lineage retains supported bridge-declared join directions.
+- Independent native-backend aggregation oracles for unequal join repetition,
+  equal-valued distinct entities, absent/NULL/empty populations and skewed
+  sum/non-NULL-count average recomposition; public artifact compatibility and
+  graph-integrity coverage. See `docs/migrations/rewrite-correctness.md`.
 
 ## [0.14.0] - 2026-10-23
 

@@ -320,3 +320,38 @@ def test_security_sql_wraps_the_outer_union() -> None:
     # the union" not "wrapper appears once and only once" (sqlglot
     # may render the same predicate into multiple positions).
     assert "region" in compiled.sql.lower()
+
+
+@pytest.mark.parametrize("dialect", [Dialect.SNOWFLAKE, Dialect.SQLSERVER])
+def test_partitioned_measure_lineage_resolves_backend_identifier_rules(dialect: Dialect) -> None:
+    import sqlglot.expressions as exp
+    from semql.backend import experimental_dialects
+    from semql.compile import compile_query
+    from semql.dialect import dialect_for
+    from sqlglot.lineage import lineage
+
+    cube = _partitioned_orders_cube(sources=_default_sources()).model_copy(
+        update={"dialect": dialect}
+    )
+    compiled = compile_query(
+        SemanticQuery(measures=["orders.revenue"]),
+        {cube.name: cube},
+        dialects=experimental_dialects(),
+    )
+    schema = {
+        table: {"amount": "FLOAT", "region": "VARCHAR", "placed_at": "TIMESTAMP"}
+        for table in ("orders_archive", "orders_live")
+    }
+    output = lineage(
+        compiled.columns[0],
+        compiled.sql,
+        schema=schema,
+        dialect=dialect_for(dialect),
+    )
+    # This is compile-time binding evidence, not live Snowflake/SQL Server coverage.
+    leaves = {
+        (node.expression.name.casefold(), node.name.rsplit(".", 1)[-1].casefold())
+        for node in output.walk()
+        if not node.downstream and isinstance(node.expression, exp.Table)
+    }
+    assert leaves == {("orders_archive", "amount"), ("orders_live", "amount")}

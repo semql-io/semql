@@ -48,6 +48,8 @@ class SemanticNode(_FrozenModel):
     masked: bool = False
     mask_roles: tuple[str, ...] = ()
     source_ref: str | None = None
+    # Owning source and contribution weighting are independent of output grain.
+    weighting: str | None = None
     grain_refs: tuple[str, ...] = ()
     time_granularity: str | None = None
     time_fill_value: int | None = None
@@ -74,6 +76,10 @@ class SemanticPopulation(_FrozenModel):
     source_refs: tuple[str, ...] = ()
     policy_refs: tuple[str, ...] = ()
     evaluated_scopes: tuple[str, ...] = ()
+    # observed_facts unions these independently qualified fact populations.
+    input_population_refs: tuple[str, ...] = ()
+    # Source-local policies and join preservation jointly define admitted rows.
+    joins: tuple[SemanticJoin, ...] = ()
 
 
 class SemanticJoin(_FrozenModel):
@@ -226,6 +232,7 @@ def build_analysis(
     outputs: list[SemanticOutput] = []
     ids: dict[str, str] = {}
     fields: dict[str, tuple[Cube, BaseField]] = {}
+    measure_populations: dict[str, str] = {}
 
     def register_field(ref: str, pair: tuple[Cube, BaseField]) -> None:
         fields[ref] = pair
@@ -270,6 +277,7 @@ def build_analysis(
         node_id = allocate_node()
         ids[canonical_ref] = node_id
         ids[ref] = node_id
+        population_ref = measure_populations.get(canonical_ref, "p1")
         operands: tuple[str, ...] = ()
         if isinstance(field, Measure) and field.agg == "ratio":
             refs = tuple(
@@ -300,7 +308,7 @@ def build_analysis(
                     else "group_by"
                 ),
                 operand_ids=operands,
-                population_ref="p1",
+                population_ref=population_ref,
                 unit=getattr(field, "unit", None),
                 unit_state="declared" if getattr(field, "unit", None) is not None else "unproven",
                 quantile_method=(
@@ -322,6 +330,18 @@ def build_analysis(
                 zero_denominator="null" if is_ratio else None,
                 masked=bool(set(roles) & set(viewer_roles)),
                 mask_roles=roles,
+                source_ref=cube.name if isinstance(field, Measure) else None,
+                weighting=(
+                    "operand_defined"
+                    if is_ratio
+                    else "duplicate_insensitive"
+                    if isinstance(field, Measure) and field.agg in {"min", "max"}
+                    else "distinct_values"
+                    if isinstance(field, Measure) and field.agg == "count_distinct"
+                    else "row_occurrences"
+                    if isinstance(field, Measure)
+                    else None
+                ),
                 grain_refs=tuple(f"{c.name}.{f.name}" for c, f in resolved_fields.dim_fields),
                 time_granularity=(
                     query.time_dimension.granularity
@@ -525,6 +545,7 @@ def build_analysis(
     # Opaque private context slots let the host attest those inputs without
     # publishing values or evaluating scope functions a second time.
     context_refs = policy_refs | {f"scope:{name}" for name in evaluated_scopes}
+    policy_predicates: dict[str, str] = {}
     for reference in sorted(context_refs):
         slot = f"b{len(bindings) + 1}"
         bindings.append(
@@ -542,12 +563,19 @@ def build_analysis(
             )
         )
         predicate_ids.append(node_id)
+        policy_predicates[reference] = node_id
     joins = tuple(
         SemanticJoin(
             source_ref=join.left.name,
             target_ref=join.right.name,
             kind=join.kind,
-            relationship=join.model.relationship,
+            relationship=(
+                join.model.relationship
+                if join.model.to == join.right.name
+                else {"many_to_one": "one_to_many", "one_to_many": "many_to_one"}.get(
+                    join.model.relationship, join.model.relationship
+                )
+            ),
         )
         for join in plan.joins
     )
@@ -568,7 +596,101 @@ def build_analysis(
         source_refs=tuple(cube.name for cube in resolved_fields.touched),
         policy_refs=tuple(sorted(policy_refs)),
         evaluated_scopes=tuple(sorted(evaluated_scopes)),
+        joins=joins if plan.symmetric is None else (),
     )
+    populations = [population]
+    source_populations: dict[str, SemanticPopulation] = {}
+    if plan.symmetric is not None:
+        bridge = plan.symmetric.bridge
+
+        def source_policies(cubes: tuple[Cube, ...]) -> tuple[str, ...]:
+            names = {cube.name for cube in cubes}
+            scopes = {cube.scope for cube in cubes if cube.scope is not None}
+            return tuple(
+                sorted(
+                    ref
+                    for ref in policy_refs
+                    if (ref.startswith("catalog:") and ref.split(":")[1] in names)
+                    or (ref.startswith("scope:") and ref.removeprefix("scope:") in scopes)
+                )
+            )
+
+        def source_predicates(
+            cubes: tuple[Cube, ...], policies: tuple[str, ...]
+        ) -> tuple[str, ...]:
+            names = {cube.name for cube in cubes}
+            by_id = {node.node_id: node for node in nodes}
+            return tuple(root for root in filter_roots if by_id[root].source_ref in names) + tuple(
+                policy_predicates[ref] for ref in policies
+            )
+
+        bridge_policies = source_policies((bridge,))
+        fact_populations: list[str] = []
+        for fact in plan.symmetric.facts:
+            sources = (fact.cube, bridge)
+            policies = source_policies(sources)
+            fact_population = SemanticPopulation(
+                population_id=f"p{len(populations) + 1}",
+                inclusion="query_rows",
+                source_refs=tuple(cube.name for cube in sources),
+                predicate_ids=source_predicates(sources, policies),
+                policy_refs=policies,
+                joins=tuple(
+                    join
+                    for join in joins
+                    if {join.source_ref, join.target_ref} <= {fact.cube.name, bridge.name}
+                ),
+                evaluated_scopes=tuple(
+                    sorted(
+                        {
+                            cube.scope
+                            for cube in sources
+                            if cube.scope is not None and cube.scope in evaluated_scopes
+                        }
+                    )
+                ),
+            )
+            populations.append(fact_population)
+            source_populations[fact.cube.name] = fact_population
+            fact_populations.append(fact_population.population_id)
+        # Membership is the union of surviving fact keys, not an intersection
+        # of the independent fact predicates. Bridge restrictions apply to all.
+        populations[0] = population.model_copy(
+            update={
+                "predicate_ids": source_predicates((bridge,), bridge_policies),
+                "policy_refs": bridge_policies,
+                "input_population_refs": tuple(fact_populations),
+            }
+        )
+
+    for node in nodes:
+        if node.kind != "aggregate" or node.catalog_ref is None:
+            continue
+        cube, field = fields[node.catalog_ref]
+        base_population = source_populations.get(cube.name, population)
+        measure_population = base_population
+        if isinstance(field, Measure) and field.agg != "ratio" and field.filter:
+            # Catalog code is trusted but protected. Only its declaration
+            # identity belongs in public analysis, never its SQL or literals.
+            measure_population = base_population.model_copy(
+                update={
+                    "population_id": f"p{len(populations) + 1}",
+                    "policy_refs": (
+                        *base_population.policy_refs,
+                        f"catalog:{node.catalog_ref}:filter",
+                    ),
+                }
+            )
+            populations.append(measure_population)
+        measure_populations[node.catalog_ref] = measure_population.population_id
+    nodes = [
+        node.model_copy(update={"population_ref": measure_populations[node.catalog_ref]})
+        if node.kind == "aggregate"
+        and node.catalog_ref is not None
+        and node.catalog_ref in measure_populations
+        else node
+        for node in nodes
+    ]
 
     aliases = dict(query.aliases)
     seen: set[str] = set()
@@ -620,6 +742,7 @@ def build_analysis(
                 kind="arithmetic",
                 aggregate=inline.op,
                 logical_stage="post_aggregate",
+                weighting="operand_defined",
                 operand_ids=operand_ids,
                 population_ref="p1",
                 null_policy="null_propagates",
@@ -907,7 +1030,7 @@ def build_analysis(
     return SemanticAnalysis(
         nodes=tuple(nodes),
         outputs=tuple(outputs),
-        populations=(population,),
+        populations=tuple(populations),
         catalog_context=catalog_context,
         coverage=coverage,
         binding_dependencies=tuple(bindings),
@@ -915,7 +1038,10 @@ def build_analysis(
         joins=joins,
         assumptions=tuple(declared_assumptions),
         derivations=tuple(physical_derivations),
-        required_semantics=("partition_ranking",) if ranking is not None else (),
+        required_semantics=(
+            *(("aggregation_inputs",) if measure_populations or joins else ()),
+            *(("partition_ranking",) if ranking is not None else ()),
+        ),
     )
 
 
