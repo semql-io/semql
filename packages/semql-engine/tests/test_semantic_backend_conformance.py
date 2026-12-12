@@ -3679,7 +3679,10 @@ def test_physical_sources_keep_residual_computations_above_mapped_authorized_sca
     assert set(foreign.physical_sources_hit) == ({"current"} if bounded else {"archive", "current"})
     artifact = backend.adapter.execute(foreign.sql, foreign.params)
     id_index = artifact.columns.index("id")
-    assert {int(row[id_index]) for row in artifact.rows} == ({10} if bounded else {10, 11})
+    # NULL-rejecting predicates narrow the scan; NULL-accepting predicates
+    # retain existing matches so filtering cannot manufacture qualifying rows.
+    source_ids = {10, 11} if not bounded and predicate.op == "is_null" else {10}
+    assert {int(row[id_index]) for row in artifact.rows} == source_ids
     assert all(value not in ("gold", "silver") for row in artifact.rows for value in row)
     assert all(row[artifact.columns.index("tier")] is None for row in artifact.rows)
     assert "gold" not in foreign.sql
