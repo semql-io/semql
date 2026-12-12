@@ -27,7 +27,9 @@ from semql.model import (
     Dimension,
     Join,
     Measure,
+    Segment,
     TimeDimension,
+    View,
 )
 from semql.spec import Filter, InlineDerived, SemanticQuery, TimeWindow
 
@@ -92,6 +94,57 @@ def _federated_catalog() -> dict[str, Cube]:
 # ---------------------------------------------------------------------------
 # Single-backend degenerate path — wraps CompiledQuery in a one-fragment plan.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["dimension", "time", "segment", "synonym"])
+def test_selected_catalog_names_are_not_shadowed_by_mean_state_declarations(kind: str) -> None:
+    orders = _orders()
+    dimensions = list(orders.dimensions)
+    time_dimensions = list(orders.time_dimensions)
+    segments = list(orders.segments)
+    ref = "orders.avg_amount__avg_sum"
+    query = SemanticQuery(dimensions=["customers.region"], measures=["orders.avg_amount"])
+    if kind == "dimension":
+        dimensions.append(Dimension(name="avg_amount__avg_sum", sql="{o}.amount", type="number"))
+        query = query.model_copy(update={"dimensions": [*query.dimensions, ref]})
+    elif kind == "time":
+        time_dimensions.append(TimeDimension(name="avg_amount__avg_sum", sql="{o}.created_at"))
+        query = query.model_copy(
+            update={"time_dimension": TimeWindow(dimension=ref, range=("2026-01-01", "2026-02-01"))}
+        )
+    elif kind == "segment":
+        segments.append(Segment(name="avg_amount__avg_sum", sql="{o}.amount > 0"))
+        query = query.model_copy(update={"segments": [ref]})
+    else:
+        dimensions = [
+            dimension.model_copy(update={"aliases": ["avg_amount__avg_sum"]})
+            if dimension.name == "status"
+            else dimension
+            for dimension in dimensions
+        ]
+        query = query.model_copy(update={"dimensions": [*query.dimensions, ref]})
+    orders = orders.model_copy(
+        update={
+            "dimensions": dimensions,
+            "time_dimensions": time_dimensions,
+            "segments": segments,
+        }
+    )
+    plan = compile_federated_query(query, _catalog(orders, _customers()))
+    assert plan.columns == (
+        ["region", "avg_amount__avg_sum", "avg_amount"]
+        if kind == "dimension"
+        else ["region", "status", "avg_amount"]
+        if kind == "synonym"
+        else ["region", "avg_amount"]
+    )
+    # Logical AVG remains the declared metric, independent of its physical state.
+    averages = [
+        node
+        for node in plan.analysis.nodes
+        if node.kind == "aggregate" and node.catalog_ref == "orders.avg_amount"
+    ]
+    assert len(averages) == 1 and averages[0].aggregate == "avg"
 
 
 def test_single_backend_query_returns_one_fragment_plan() -> None:
@@ -1138,6 +1191,73 @@ def _employees_bridge(dialect: Dialect = Dialect.POSTGRES) -> Cube:
 
 def _symmetric_catalog() -> dict[str, Cube]:
     return _catalog(_activity_fact(), _worklog_fact(), _employees_bridge())
+
+
+@pytest.mark.parametrize("owner", ["activity", "worklog", "employees"])
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_symmetric_fragments_refuse_masked_keys_even_on_shared_backend(
+    owner: str, mode: Literal["distributive", "raw_rows"]
+) -> None:
+    catalog = _symmetric_catalog()
+    cube = catalog[owner]
+    key = "id" if owner == "employees" else "employee_id"
+    catalog[owner] = cube.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(
+                    update={"required_roles": ["reader"], "mask_roles": ["reader"]}
+                )
+                if dimension.name == key
+                else dimension
+                for dimension in cube.dimensions
+            ]
+        }
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(
+            SemanticQuery(
+                measures=["activity.active_secs", "worklog.hours"], dimensions=["employees.name"]
+            ),
+            catalog,
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=mode,
+        )
+    assert error.value.reason == "masked_bridge_key"
+
+
+@pytest.mark.parametrize("owner", ["orders", "customers"])
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_view_projection_cannot_bypass_bridge_key_mask(
+    owner: str, mode: Literal["distributive", "raw_rows"]
+) -> None:
+    catalog = _federated_catalog()
+    cube = catalog[owner]
+    key = "customer_id" if owner == "orders" else "id"
+    catalog[owner] = cube.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": "'same'",
+                    }
+                )
+                if dimension.name == key
+                else dimension
+                for dimension in cube.dimensions
+            ]
+        }
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(
+            SemanticQuery(measures=["orders.revenue"], dimensions=["public.region"]),
+            catalog,
+            views={"public": View(name="public", fields={"region": "customers.region"})},
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=mode,
+        )
+    assert error.value.reason == "masked_bridge_key"
 
 
 def test_cross_backend_symmetric_compiles_to_bridge_plus_facts() -> None:

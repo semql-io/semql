@@ -9709,20 +9709,30 @@ def test_native_empty_semi_join_foreign_binding_keeps_scalar_and_missing_lookup_
                 ]
             }
         )
+    binding = "customers.region" if mask_case == "unmasked" else "customers.id"
     query = SemanticQuery(
         dimensions=["residual_facts.id"] if grouped else [],
         measures=["residual_facts.n", "residual_facts.amount"],
         semi_joins=[
             SemiJoin(
-                dimension="customers.region",
+                dimension=binding,
                 op=op,
-                select="customers.region",
+                select=binding,
                 source=SemanticQuery(
-                    dimensions=["customers.region"],
+                    dimensions=[binding],
                     filters=[Filter(dimension="customers.id", op="gt", values=[1000])],
                 ),
             )
         ],
+        where=BoolExpr(
+            op="or",
+            children=[
+                Filter(dimension="customers.region", op="is_null"),
+                Filter(dimension="customers.region", op="not_null"),
+            ],
+        )
+        if mask_case != "unmasked"
+        else None,
         order=[("residual_facts.id", "asc")] if grouped else [],
     )
     plan = compile_semi_join_query(
@@ -10352,6 +10362,519 @@ def test_protected_null_truth_stays_compact_with_native_missing_and_real_null_ro
     assert Counter({int(row[0]): int(row[2]) for row in result.rows}) == Counter(
         int(row[0]) for row in oracle.rows
     )
+
+
+@pytest.mark.parametrize("backend", [Dialect.POSTGRES], indirect=True)
+@pytest.mark.parametrize("shape", ["window", "flat", "where"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "session-clock",
+        "submicrosecond-start",
+        "submicrosecond-end",
+        "implicit-clock",
+        "calendar-date",
+    ],
+)
+def test_postgres_time_rollup_requires_physical_clock_and_exact_boundary(
+    backend: _Backend, case: str, shape: str
+) -> None:
+    table = backend.prefix + "review_clock_" + case.replace("-", "_") + "_" + shape
+    stored = table + "_daily"
+    timestamp = (
+        "DATE"
+        if case == "calendar-date"
+        else "TIMESTAMPTZ"
+        if case in ("session-clock", "implicit-clock")
+        else "TIMESTAMP"
+    )
+    backend.setup(f"CREATE TABLE {table} (occurred_at {timestamp}, amount DOUBLE PRECISION)")
+    stored_type = "DATE" if case == "calendar-date" else "TIMESTAMP"
+    backend.setup(f"CREATE TABLE {stored} (occurred_at_day {stored_type}, amount DOUBLE PRECISION)")
+    start, end = "2026-01-01", "2026-01-02"
+    if case == "calendar-date":
+        source_values = "('2026-01-01',10),('2026-01-02',20)"
+        stored_values = source_values
+        expected = 10
+    elif case == "submicrosecond-end":
+        source_values = (
+            "('2026-01-01 12:00:00',10),('2026-01-02 00:00:00',20),('2026-01-02 12:00:00',99)"
+        )
+        stored_values = "('2026-01-01 00:00:00',10),('2026-01-02 00:00:00',119)"
+        end = "2026-01-02T00:00:00.0000009"
+        expected = 30
+    else:
+        first = (
+            "2026-01-01 00:00:00" if case == "submicrosecond-start" else "2026-01-01 01:00:00+00"
+        )
+        source_values = f"('{first}',10),('2026-01-01 12:00:00+00',20)"
+        stored_values = (
+            "('2025-12-31 00:00:00',10),('2026-01-01 00:00:00',20)"
+            if case == "implicit-clock"
+            else "('2026-01-01 00:00:00',30)"
+        )
+        if case == "submicrosecond-start":
+            start = "2026-01-01T00:00:00.0000009"
+        expected = 20
+    backend.setup(f"INSERT INTO {table} VALUES {source_values}")
+    backend.setup(f"INSERT INTO {stored} VALUES {stored_values}")
+    cube = Cube(
+        name="timed",
+        table=table,
+        alias="t",
+        dialect=backend.dialect,
+        timezone="UTC" if case == "session-clock" else None,
+        measures=[Measure(name="amount", sql="{t}.amount", agg="sum")],
+        time_dimensions=[
+            TimeDimension(
+                name="occurred_at",
+                sql="{t}.occurred_at",
+                type="date" if case == "calendar-date" else "time",
+            )
+        ],
+        rollups=[
+            Rollup(
+                name="daily",
+                physical_table=stored,
+                measures=["amount"],
+                time_dimension="occurred_at",
+                granularity="day",
+            )
+        ],
+    )
+    filters = [
+        Filter(dimension="timed.occurred_at", op="gte", values=[start]),
+        Filter(dimension="timed.occurred_at", op="lt", values=[end]),
+    ]
+    query = SemanticQuery(
+        measures=["timed.amount"],
+        time_dimension=TimeWindow(
+            dimension="timed.occurred_at", granularity="day", range=(start, end)
+        )
+        if shape == "window"
+        else None,
+        filters=filters if shape == "flat" else [],
+        where=BoolExpr(op="and", children=filters) if shape == "where" else None,
+    )
+    previous = next(iter(backend.adapter.execute("SHOW TIME ZONE", {}).rows))[0]
+    try:
+        backend.setup("SET TIME ZONE 'America/New_York'")
+        base = compile_query(query, {"timed": cube.model_copy(update={"rollups": []})})
+        # Independent native population/group oracle, not agreement between
+        # routes or just an equal grand total hiding a different bucket bag.
+        expected_amounts = (
+            [10, 20] if case == "submicrosecond-end" and shape == "window" else [expected]
+        )
+        base_amounts = [row["amount"] for row in backend.rows(base)]
+        assert Counter(base_amounts) == Counter(expected_amounts)
+        routed = compile_query(query, {"timed": cube})
+        assert Counter(row["amount"] for row in backend.rows(routed)) == Counter(expected_amounts)
+        assert routed.applied_rollup == (
+            "daily" if case in ("implicit-clock", "calendar-date") else None
+        )
+        if case.startswith("submicrosecond"):
+            endpoint = start if case.endswith("start") else end
+            assert endpoint in base.params.values()
+            assert endpoint in routed.params.values()
+    finally:
+        backend.adapter.execute(
+            "SELECT set_config('TimeZone', %(zone)s, false)", {"zone": previous}
+        )
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("side", ["primary", "foreign"])
+@pytest.mark.parametrize("mask_value", [None, "'A'"])
+def test_bridge_mask_refuses_instead_of_changing_native_membership(
+    backend: _Backend, mode: str, side: str, mask_value: str | None
+) -> None:
+    from semql import SemiJoin, compile_semi_join_query
+    from semql.autoplan import autoplan
+    from semql.errors import FederationError
+    from semql.federate import FederationMode
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("requires a native bridge")
+
+    def key(name: str, sql: str, masked: bool) -> Dimension:
+        return Dimension(
+            name=name,
+            sql=sql,
+            type="string",
+            required_roles=["reader"] if masked else [],
+            mask_roles=["reader"] if masked else [],
+            mask_value=mask_value if masked else None,
+        )
+
+    lookup = Cube(
+        name="lookup",
+        table=backend.prefix + "regions",
+        alias="l",
+        dialect=backend.dialect,
+        primary_key="id",
+        dimensions=[
+            key("id", "{l}.id", side == "foreign"),
+            Dimension(name="label", sql="{l}.label", type="string"),
+        ],
+    )
+    facts = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[key("key", "{f}.key", side == "primary")],
+        measures=[Measure(name="total", sql="{f}.amount", agg="sum")],
+        joins=[Join(to="lookup", relationship="many_to_one", on="{f}.key = {l}.id")],
+    )
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+    # All four public paths must refuse before a plan can reach an adapter.
+    # Independent underlying membership: A/B -> Shared, total 10 + 40 = 50.
+    bridge_query = SemanticQuery(dimensions=["lookup.label"], measures=["facts.total"])
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(
+            bridge_query,
+            {"facts": facts, "lookup": lookup},
+            viewer=viewer,
+            mode=cast(FederationMode, mode),
+        )
+    assert error.value.reason == "masked_bridge_key"
+    for hint in (1, 10_001):
+        catalog = {"facts": facts, "lookup": lookup.model_copy(update={"size_hint": hint})}
+        query = SemanticQuery(
+            measures=["facts.total"],
+            filters=[Filter(dimension="lookup.label", op="not_null")],
+        )
+        planned = autoplan(query, catalog)
+        assert [decision.strategy for decision in planned.decisions] == [
+            "semi_join" if hint == 1 else "bridge_merge"
+        ]
+        with pytest.raises(FederationError) as error:
+            if planned.query.semi_joins:
+                compile_semi_join_query(
+                    planned.query, catalog, viewer=viewer, mode=cast(FederationMode, mode)
+                )
+            else:
+                compile_federated_query(
+                    planned.query, catalog, viewer=viewer, mode=cast(FederationMode, mode)
+                )
+        assert error.value.reason == "masked_bridge_key"
+    staged = SemanticQuery(
+        measures=["facts.total"],
+        semi_joins=[
+            SemiJoin(
+                dimension="facts.key",
+                select="lookup.id",
+                source=SemanticQuery(dimensions=["lookup.id"]),
+            )
+        ],
+    )
+    with pytest.raises(FederationError) as error:
+        compile_semi_join_query(
+            staged,
+            {"facts": facts, "lookup": lookup},
+            viewer=viewer,
+            mode=cast(FederationMode, mode),
+        )
+    assert error.value.reason == "masked_bridge_key"
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("control", ["no_viewer", "authorized", "nonkey_mask"])
+def test_native_bridge_keeps_unmasked_identity_and_masked_nonkey_outputs(
+    backend: _Backend, mode: str, control: str
+) -> None:
+    from semql import SemiJoin, compile_semi_join_query
+    from semql.federate import FederatedPlan, FederationMode
+    from semql_engine import run_semi_join
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("requires a native bridge")
+    lookup = Cube(
+        name="lookup",
+        table=backend.prefix + "regions",
+        alias="l",
+        dialect=backend.dialect,
+        dimensions=[
+            Dimension(
+                name="id",
+                sql="{l}.id",
+                type="string",
+                aliases=["identifier"],
+                required_roles=["reader", "admin"],
+                mask_roles=[] if control == "nonkey_mask" else ["reader"],
+            ),
+            Dimension(
+                name="label",
+                sql="{l}.label",
+                type="string",
+                required_roles=["reader", "admin"],
+                mask_roles=["reader"] if control == "nonkey_mask" else [],
+                mask_value="'HIDDEN'",
+            ),
+        ],
+    )
+    facts = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="key", sql="{f}.key", type="string")],
+        measures=[Measure(name="total", sql="{f}.amount", agg="sum")],
+        joins=[Join(to="lookup", relationship="many_to_one", on="{f}.key = {l}.id")],
+    )
+    viewer = (
+        None
+        if control == "no_viewer"
+        else AuthContext(
+            viewer_id="viewer", roles=["admin" if control == "authorized" else "reader"]
+        )
+    )
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE facts (key VARCHAR, amount DOUBLE)")
+        local.execute("INSERT INTO facts VALUES ('A',10),('B',40)")
+        query = SemanticQuery(dimensions=["lookup.label"], measures=["facts.total"])
+        plan = compile_federated_query(
+            query,
+            {"facts": facts, "lookup": lookup},
+            viewer=viewer,
+            mode=cast(FederationMode, mode),
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(local), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        label = "HIDDEN" if control == "nonkey_mask" else "Shared"
+        assert engine.run(restored).rows == [(label, 50)]
+        staged = compile_semi_join_query(
+            SemanticQuery(
+                measures=["facts.total"],
+                semi_joins=[
+                    SemiJoin(
+                        dimension="facts.key",
+                        select="lookup.identifier",
+                        source=SemanticQuery(
+                            dimensions=["lookup.identifier"],
+                            aliases={"exported": "lookup.identifier"},
+                            filters=[Filter(dimension="lookup.label", op="eq", values=["Shared"])],
+                        ),
+                    )
+                ],
+            ),
+            {"facts": facts, "lookup": lookup},
+            viewer=viewer,
+            mode=cast(FederationMode, mode),
+        )
+        assert run_semi_join(staged, engine).rows == [(50,)]
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("listing", [False, True])
+def test_row_preserving_lookup_does_not_read_collapsed_rollup(
+    backend: _Backend, multiplying_lookup: Cube, mode: str, listing: bool
+) -> None:
+    from semql.autoplan import autoplan
+    from semql.federate import FederatedPlan, FederationMode
+
+    table = backend.prefix + "bag_rollup_" + mode + str(int(listing))
+    suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    backend.setup(
+        f"CREATE TABLE {table}{suffix} AS SELECT DISTINCT id, label FROM {multiplying_lookup.table}"
+    )
+    lookup = multiplying_lookup.model_copy(
+        update={
+            "rollups": [Rollup(name="collapsed", physical_table=table, dimensions=["id", "label"])]
+        }
+    )
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        local.execute("INSERT INTO bag_facts VALUES (1,10),(2,40)")
+        query = SemanticQuery(
+            dimensions=["bag_facts.id", "bag_lookup.label"] if listing else [],
+            measures=[]
+            if listing
+            else ["bag_facts.amount", "bag_facts.n", "bag_facts.nonnull", "bag_facts.mean"],
+            filters=[Filter(dimension="bag_lookup.label", op="not_null")],
+            ungrouped=listing,
+            limit=10 if listing else None,
+        )
+        catalog = {"bag_facts": _bag_facts_cube(), "bag_lookup": lookup}
+        planned = autoplan(query, catalog)
+        plan = compile_federated_query(
+            planned.query,
+            catalog,
+            mode=cast(FederationMode, mode),
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(local), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        # Each of the two facts has two real lookup occurrences. Full bags,
+        # not distinct output grain, determine SUM/COUNT/non-NULL COUNT/AVG.
+        expected = [(1, "X"), (1, "X"), (2, "Y"), (2, "Z")] if listing else [(100, 4, 4, 25)]
+        assert Counter(engine.run(restored).rows) == Counter(expected)
+        assert all(fragment.applied_rollup is None for fragment in plan.fragments)
+        grouped = compile_query(
+            SemanticQuery(dimensions=["bag_lookup.id", "bag_lookup.label"]), {"bag_lookup": lookup}
+        )
+        assert grouped.applied_rollup == "collapsed"
+        assert Counter((row["id"], row["label"]) for row in backend.rows(grouped)) == Counter(
+            set(_BAG_LOOKUP_ROWS)
+        )
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_avg_component_declaration_does_not_resolve_real_measure(
+    backend: _Backend, masked: bool
+) -> None:
+    from semql.federate import FederatedPlan
+
+    if backend.dialect == Dialect.DUCKDB:
+        pytest.skip("requires native foreign fragments")
+    lookup = Cube(
+        name="lookup",
+        table=backend.prefix + "regions",
+        alias="l",
+        dialect=backend.dialect,
+        dimensions=[
+            Dimension(name="id", sql="{l}.id", type="string"),
+            Dimension(name="label", sql="{l}.label", type="string"),
+        ],
+    )
+    facts = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[
+            Dimension(
+                name="key",
+                sql="{f}.key",
+                type="string",
+                aliases=["mean__avg_sum_", "selected_mean__avg_count"],
+            ),
+        ],
+        time_dimensions=[TimeDimension(name="mean__avg_count_", sql="{f}.occurred_at")],
+        segments=[Segment(name="selected_mean__avg_sum", sql="{f}.amount > 0")],
+        measures=[
+            Measure(name="mean", sql="{f}.amount", agg="avg", unit="currency"),
+            Measure(
+                name="selected_mean",
+                sql="{f}.amount",
+                agg="avg",
+                filter="{f}.amount > 10",
+                unit="currency",
+                required_roles=["reader"],
+                mask_roles=["reader"] if masked else [],
+                mask_value="'HIDDEN'",
+            ),
+            Measure(name="mean__avg_sum", sql="{f}.amount * 10", agg="sum"),
+            Measure(name="mean__avg_count", sql="{f}.amount * 100", agg="sum"),
+        ],
+        joins=[Join(to="lookup", relationship="many_to_one", on="{f}.key = {l}.id")],
+    )
+    with duckdb.connect(":memory:") as local:
+        local.execute("CREATE TABLE facts (key VARCHAR, amount DOUBLE, occurred_at TIMESTAMP)")
+        local.execute("INSERT INTO facts VALUES ('A',10,NULL),('B',40,NULL),('B',NULL,NULL)")
+        query = SemanticQuery(
+            dimensions=["lookup.label"],
+            measures=[
+                "facts.mean",
+                "facts.selected_mean",
+                "facts.mean__avg_sum",
+                "facts.mean__avg_count",
+            ],
+        )
+        catalog = {"facts": facts, "lookup": lookup}
+        viewer = AuthContext(viewer_id="reader", roles=["reader"])
+        plan = compile_federated_query(query, catalog, viewer=viewer)
+        assert compile_federated_query(query, catalog, viewer=viewer) == plan
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(local), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        assert engine.run(restored).rows == [("Shared", 25, "HIDDEN" if masked else 40, 500, 5000)]
+        assert plan.column_meta[1].unit == plan.column_meta[2].unit == "currency"
+        assert plan.column_meta[2].masked == masked
+
+
+@pytest.mark.parametrize("shape", ["window", "flat", "where"])
+@pytest.mark.parametrize(
+    ("start", "end", "expected", "routed"),
+    [
+        ("2024-01-01T12:00:00", "2024-01-02T00:00:00", [20], False),
+        ("2024-01-01T00:00:00", "2024-01-01T12:00:00", [10], False),
+        ("2024-01-01T00:00:00", "2024-01-02T00:00:00", [30], True),
+        ("2024-01-01T12:00:00", "2024-01-01T12:00:00", [], False),
+    ],
+    ids=["partial-start", "partial-end", "whole-day", "empty"],
+)
+def test_partial_time_bucket_rollup_falls_back_to_native_base(
+    backend: _Backend, shape: str, start: str, end: str, expected: list[int], routed: bool
+) -> None:
+    token = uuid.uuid4().hex
+    table = backend.prefix + "partial_bucket_base_" + token
+    stored = backend.prefix + "partial_bucket_daily_" + token
+    timestamp = "DateTime" if backend.dialect == Dialect.CLICKHOUSE else "TIMESTAMP"
+    number = "Float64" if backend.dialect == Dialect.CLICKHOUSE else "DOUBLE PRECISION"
+    suffix = " ENGINE=Memory" if backend.dialect == Dialect.CLICKHOUSE else ""
+    backend.setup(f"CREATE TABLE {table} (occurred_at {timestamp}, amount {number}){suffix}")
+    backend.setup(f"CREATE TABLE {stored} (occurred_at_day {timestamp}, amount {number}){suffix}")
+    backend.setup(
+        f"INSERT INTO {table} VALUES ('2024-01-01 06:00:00',10),('2024-01-01 18:00:00',20),"
+        "('2024-01-02 00:00:00',99)"
+    )
+    backend.setup(
+        f"INSERT INTO {stored} VALUES ('2024-01-01 00:00:00',30),('2024-01-02 00:00:00',99)"
+    )
+    cube = Cube(
+        name="timed",
+        table=table,
+        alias="t",
+        dialect=backend.dialect,
+        measures=[Measure(name="amount", sql="{t}.amount", agg="sum")],
+        time_dimensions=[TimeDimension(name="occurred_at", sql="{t}.occurred_at")],
+        rollups=[
+            Rollup(
+                name="daily",
+                physical_table=stored,
+                measures=["amount"],
+                time_dimension="occurred_at",
+                granularity="day",
+            )
+        ],
+    )
+    filters = [
+        Filter(dimension="timed.occurred_at", op="gte", values=[start]),
+        Filter(dimension="timed.occurred_at", op="lt", values=[end]),
+    ]
+    query = SemanticQuery(
+        measures=["timed.amount"],
+        time_dimension=TimeWindow(
+            dimension="timed.occurred_at", granularity="day", range=(start, end)
+        )
+        if shape == "window"
+        else None,
+        filters=filters if shape == "flat" else [],
+        where=BoolExpr(op="and", children=filters) if shape == "where" else None,
+    )
+    compiled = compile_query(query, {"timed": cube})
+    actual_rows = backend.rows(compiled)
+    actual = [row["amount"] for row in actual_rows]
+    # Preserve each native backend's ordinary empty SUM identity.
+    assert actual == (
+        [0 if backend.dialect == Dialect.CLICKHOUSE else None]
+        if not expected and shape != "window"
+        else expected
+    )
+    # ClickHouse's typed DateTime parameter and a source column may use
+    # different clocks; the declaration does not prove that they coincide.
+    proven_route = routed and backend.dialect in (Dialect.POSTGRES, Dialect.DUCKDB)
+    assert compiled.applied_rollup == ("daily" if proven_route else None)
+    base = compile_query(query, {"timed": cube.model_copy(update={"rollups": []})})
+    assert actual_rows == backend.rows(base)
 
 
 _BAG_LOOKUP_ROWS: tuple[tuple[int, str | None], ...] = (

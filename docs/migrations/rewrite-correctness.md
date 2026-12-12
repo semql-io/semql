@@ -424,12 +424,29 @@ raw-row and distributive federation without falling back to coercion.
 ## Empty populations and masked aggregates
 
 An empty staged semi-join still executes the outer query's empty population.
-Global COUNT returns zero and SUM returns NULL; grouped output has no groups.
-HAVING and pagination retain their normal effect. Empty staged `NOT IN` does
-not restrict the outer query. Public `Filter` membership lists remain nonempty.
+Global aggregates retain that query's native empty-input identities; grouped
+output has no groups. HAVING and pagination retain their normal effect.
+Empty staged `NOT IN` does not restrict the outer query. Public `Filter`
+membership lists remain nonempty.
 
 Native masked aggregates preserve their global or grouped cardinality, even
 with empty input, without reading protected inputs solely for a masked output.
 Supported comparison facets all receive the final mask and matching metadata;
 dense filling does not replace a selected mask. An explicitly unmasked catalog
 ratio retains its existing authorized calculation semantics.
+
+## Cross-source identities and rollup selection
+
+Cross-source equality keys must be unmasked for the current viewer. Otherwise
+federation and staged semi-joins refuse before execution: comparing public
+masks changes membership, while exporting the protected raw identity is not
+supported. Use an authorized unmasked key instead. Masked non-key outputs and
+protected predicate truth remain supported. Hidden and missing staged view
+keys share viewer-safe diagnostics, including when both keys are invalid.
+
+Row-preserving queries and fragments do not read aggregate rollups that have
+collapsed source occurrences. Time-rollup routing also requires proven whole
+bucket coverage, compatible binding and grouping clocks, and exact boundary
+precision. Unproven or partial bounds fall back to the base table; they do not
+make an otherwise valid query fail. Direct `pick_rollup` callers can pass the
+compiler's strategy overrides with the optional keyword-only `dialects` argument.

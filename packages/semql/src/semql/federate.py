@@ -437,6 +437,17 @@ def _parse_bridge(left_cube: Cube, right_cube: Cube, join: Join) -> _Bridge:
     )
 
 
+def _require_unmasked_key(cube: Cube, dimension: Dimension, viewer: AuthContext | None) -> None:
+    """Public masks cannot carry equality identity across a fragment boundary."""
+    if field_is_masked(dimension, viewer):
+        raise FederationError(
+            f"Cross-source equality requires {cube.name}.{dimension.name}, which is masked "
+            "for the current viewer. Comparing its public mask would change membership; "
+            "exporting the protected raw key is not supported.",
+            reason="masked_bridge_key",
+        )
+
+
 def _accepted_types(dim: Dimension) -> set[str]:
     """The set of types a dimension is willing to be compared as: its own
     declared ``type`` plus any ``coerce_to`` opt-in."""
@@ -555,11 +566,21 @@ class _MeanState:
     merge_agg: Literal["avg_recomposed"] = "avg_recomposed"
 
 
-def _decompose_avg_measure(m: Measure) -> _MeanState:
-    """Lift an existing mean into the state consumed by fragment and merge lowering."""
+def _decompose_avg_measure(m: Measure, reserved_names: set[str]) -> _MeanState:
+    """Allocate declarations before lookup, separately from physical output names."""
+
+    def reserve(suffix: str) -> str:
+        name = m.name + suffix
+        while name in reserved_names:
+            name += "_"
+        reserved_names.add(name)
+        return name
+
+    sum_name = reserve(_AVG_DECOMP_SUM_SUFFIX)
+    count_name = reserve(_AVG_DECOMP_COUNT_SUFFIX)
     sum_m = m.model_copy(
         update={
-            "name": m.name + _AVG_DECOMP_SUM_SUFFIX,
+            "name": sum_name,
             "agg": "sum",
             "display_name": None,
             "format": None,
@@ -569,7 +590,7 @@ def _decompose_avg_measure(m: Measure) -> _MeanState:
     )
     count_m = m.model_copy(
         update={
-            "name": m.name + _AVG_DECOMP_COUNT_SUFFIX,
+            "name": count_name,
             "agg": "count",
             "display_name": None,
             "format": None,
@@ -669,6 +690,7 @@ def _build_partition_sub_query(
     avg_columns: dict[str, _MeanState] = {}
     # Synthetic Measures we add to the cube for avg decomposition.
     synthetic_measures: dict[str, list[Measure]] = {}
+    reserved_names: set[str] | None = None
 
     for ref in q.measures:
         owner = _resolve_field_to_cube(ref, catalog)
@@ -691,7 +713,21 @@ def _build_partition_sub_query(
             sub_measures.append(ref)
             measure_columns[ref] = m_name
         elif m.agg == "avg":
-            state = _decompose_avg_measure(m)
+            if reserved_names is None:
+                reserved_names = {
+                    field.name
+                    for cube in catalog.values()
+                    for field in chain(
+                        cube.measures, cube.dimensions, cube.time_dimensions, cube.segments
+                    )
+                }
+                reserved_names.update(
+                    alias
+                    for cube in catalog.values()
+                    for dimension in cube.dimensions
+                    for alias in dimension.aliases
+                )
+            state = _decompose_avg_measure(m, reserved_names)
             sum_m, count_m = state.components
             synthetic_measures.setdefault(owner.name, []).extend([sum_m, count_m])
             sub_measures.append(f"{owner.name}.{sum_m.name}")
@@ -2273,6 +2309,11 @@ def _compile_cross_backend_symmetric(
     The merge applies the existing bridge joins, then excludes bridge-only
     rows using the non-null fact-key sources recorded on its MergeSpec.
     """
+    # Symmetric lowering also splits facts sharing the bridge's backend into
+    # separate fragments. Their keys cross a merge boundary just like remote keys.
+    _require_unmasked_key(sym.bridge, _dim_by_name(sym.bridge, sym.bridge_key_dim), viewer)
+    for fact in sym.facts:
+        _require_unmasked_key(fact.cube, _dim_by_name(fact.cube, fact.key_dim), viewer)
 
     def _compile(sub: SemanticQuery, cubes: list[Cube]) -> CompiledQuery:
         return compile_query(
@@ -2652,6 +2693,17 @@ def compile_federated_query(
     # Only compiler-owned fragments may bypass the row-listing cap.
     _validate_query_invariants(q, allow_unbounded_ungrouped=False)
     backends_seen = {c.dialect for c in touched}
+    # Check declaration identity before either regular or symmetric lowering.
+    # Staged semi-joins enforce the same premise even after autoplan removes
+    # the foreign cube from the outer query.
+    bridges = _find_bridges(touched, catalog) if len(backends_seen) > 1 else []
+    for bridge in bridges:
+        _require_unmasked_key(
+            bridge.left_cube, _dim_by_name(bridge.left_cube, bridge.left_dim), viewer
+        )
+        _require_unmasked_key(
+            bridge.right_cube, _dim_by_name(bridge.right_cube, bridge.right_dim), viewer
+        )
     if len(backends_seen) > 1 and q.rank is not None:
         raise FederationError(
             "Partitioned ranking is not supported for multi-backend queries.",
@@ -3050,7 +3102,6 @@ def compile_federated_query(
     else:
         primary_partition = touched[0].dialect
 
-    bridges = _find_bridges(touched, catalog)
     if not bridges:
         raise FederationError("No cross-backend join.", reason="no_cross_backend_join")
 

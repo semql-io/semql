@@ -1531,7 +1531,7 @@ class _CompileEnv:
         # ``CompiledQuery.applied_rollup``.
         self.applied_rollup: str | None = None
         logical_catalog = catalog
-        picked = None if plan is not None else pick_rollup(q, catalog)
+        picked = None if plan is not None else pick_rollup(q, catalog, dialects=dialects)
         if picked is not None:
             rollup_cube, rollup = picked
             catalog = apply_rollup(catalog, rollup_cube, rollup)

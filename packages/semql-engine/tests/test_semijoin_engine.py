@@ -21,6 +21,7 @@ import duckdb
 import pytest
 from semql import (
     AuthContext,
+    BoolExpr,
     Cube,
     Dialect,
     Dimension,
@@ -331,20 +332,30 @@ def test_empty_semi_join_on_foreign_dimension_preserves_population_and_missing_l
                 ]
             }
         )
+    binding = "employees.dept" if mask_case == "unmasked" else "employees.id"
     query = SemanticQuery(
         dimensions=["activity.employee_id"] if grouped else [],
         measures=["activity.n", "activity.active_secs"],
         semi_joins=[
             SemiJoin(
-                dimension="employees.dept",
+                dimension=binding,
                 op=op,
-                select="employees.dept",
+                select=binding,
                 source=SemanticQuery(
-                    dimensions=["employees.dept"],
+                    dimensions=[binding],
                     filters=[Filter(dimension="employees.id", op="gt", values=[1000])],
                 ),
             )
         ],
+        where=BoolExpr(
+            op="or",
+            children=[
+                Filter(dimension="employees.dept", op="is_null"),
+                Filter(dimension="employees.dept", op="not_null"),
+            ],
+        )
+        if mask_case != "unmasked"
+        else None,
         order=[("activity.employee_id", "asc")] if grouped else [],
     )
     plan = compile_semi_join_query(

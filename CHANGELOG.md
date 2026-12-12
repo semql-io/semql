@@ -93,6 +93,12 @@ packages version in lockstep. Format loosely follows
   semantic evidence, including qualified-looking and explicit time labels.
   Resolve cohort view keys and metrics by their owning declarations without
   changing public labels. Ungrouped time filters do not claim bucketed results.
+- Refuse cross-source equality on masked keys instead of changing membership or
+  exporting protected identities. Keep hidden and missing staged view keys
+  indistinguishable, including requests with two invalid keys.
+- Preserve duplicate-bearing fragment inputs and AVG results when catalog names
+  overlap generated state names. Fall back to base tables when time-rollup
+  bucket coverage, clock alignment or boundary precision is unproven.
 - Preserve empty semi-join scalar identities, HAVING and pagination instead of
   returning no rows unconditionally. Keep public empty membership lists invalid.
 - Preserve native masked aggregate cardinality on empty and populated input;

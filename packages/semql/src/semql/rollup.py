@@ -35,10 +35,14 @@ rewritten catalog uniformly. The applied rollup name is surfaced on
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from semql.model import (
     Cube,
+    Dialect,
     Dimension,
     Measure,
     Rollup,
@@ -46,6 +50,17 @@ from semql.model import (
 )
 from semql.refs import cube_of, field_of, is_qualified, local_name
 from semql.spec import BoolExpr, Filter, SemanticQuery
+
+if TYPE_CHECKING:
+    from semql.backend import DialectStrategy
+
+# Restrict proofs to representations whose full precision is understood here.
+# fromisoformat accepts additional fractional digits but silently truncates them;
+# a backend may instead round the unchanged bound into the next bucket.
+_BOUNDARY_LITERAL = re.compile(
+    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
+    r"(?:Z|[+-]\d{2}:\d{2})?)?"
+)
 
 
 def _referenced_cubes(query: SemanticQuery) -> set[str]:
@@ -120,9 +135,107 @@ def _walk_where(
         _walk_where(child, callback)
 
 
+def _bucket_boundary(value: object, cube: Cube, rollup: Rollup, time_field: TimeDimension) -> bool:
+    """Prove alignment without inventing a binding clock or loading zone data."""
+    if not isinstance(value, str) or _BOUNDARY_LITERAL.fullmatch(value) is None:
+        return False
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    if time_field.type == "date":
+        if instant.utcoffset() not in (None, timedelta(0)):
+            return False
+    elif (
+        cube.dialect not in (Dialect.POSTGRES, Dialect.DUCKDB)
+        or cube.timezone is not None
+        or instant.tzinfo is not None
+    ):
+        # On these type-inferred native comparisons, a naive bound and an
+        # unconverted column share the column/session wall clock used by trunc.
+        # An explicit owning zone or offset breaks that premise: the model
+        # does not declare whether the physical timestamp carries a zone.
+        # Other codecs likewise have no shared binding/bucketing-clock proof.
+        return False
+    grain = rollup.granularity
+    if instant.microsecond:
+        return False
+    if grain == "second":
+        return True
+    if instant.second:
+        return False
+    if grain == "minute":
+        return True
+    if instant.minute:
+        return False
+    if grain == "hour":
+        return True
+    if instant.hour:
+        return False
+    if grain == "day":
+        return True
+    if grain == "week":
+        return instant.weekday() == (6 if cube.week_start == "sunday" else 0)
+    if instant.day != 1:
+        return False
+    if grain == "month":
+        return True
+    if grain == "quarter":
+        return instant.month in (1, 4, 7, 10)
+    return grain == "year" and instant.month == 1
+
+
+def _whole_time_buckets(
+    query: SemanticQuery,
+    cube: Cube,
+    rollup: Rollup,
+    dialects: dict[Dialect, DialectStrategy] | None,
+) -> bool:
+    """Every time predicate must be constant over each stored bucket."""
+    if rollup.time_dimension is None:
+        return True
+    time_field = next(td for td in cube.time_dimensions if td.name == rollup.time_dimension)
+    has_time_predicate = query.time_dimension is not None or rollup.time_dimension in _filter_dims(
+        query
+    )
+    if not has_time_predicate:
+        return True
+    # Overrides have no calendar-alignment contract. They may truncate at
+    # different boundaries even when their granularity strings are identical.
+    if dialects is not None and cube.dialect in dialects:
+        return False
+    if query.time_dimension is not None and not all(
+        _bucket_boundary(endpoint, cube, rollup, time_field)
+        for endpoint in query.time_dimension.range
+    ):
+        return False
+
+    def constant(node: BoolExpr | Filter) -> bool:
+        if isinstance(node, BoolExpr):
+            # Boolean combinations of bucket-constant leaves are constant too.
+            return all(constant(child) for child in node.children)
+        if local_name(node.dimension) != rollup.time_dimension:
+            return True
+        if node.op in ("is_null", "not_null"):
+            return True
+        # >= boundary and < boundary select whole half-open buckets. Equality,
+        # > and <= on timestamps do not: a bucket includes its start and interior.
+        return (
+            node.op in ("gte", "lt")
+            and len(node.values) == 1
+            and _bucket_boundary(node.values[0], cube, rollup, time_field)
+        )
+
+    return all(constant(filt) for filt in query.filters) and (
+        query.where is None or constant(query.where)
+    )
+
+
 def _matches(
     query: SemanticQuery,
     rollup: Rollup,
+    cube: Cube,
+    dialects: dict[Dialect, DialectStrategy] | None,
 ) -> bool:
     """True iff the rollup can answer the query at its stored grain.
 
@@ -147,6 +260,10 @@ def _matches(
     rollup_measures = set(rollup.measures)
     rollup_dims = set(rollup.dimensions)
 
+    # A stored aggregate has already collapsed row occurrences. This applies
+    # equally to public row listings and compiler-owned foreign/raw fragments.
+    if query.ungrouped or not _whole_time_buckets(query, cube, rollup, dialects):
+        return False
     if query.compare is not None:
         return False
     if query.segments:
@@ -218,6 +335,8 @@ def _matches(
 def pick_rollup(
     query: SemanticQuery,
     catalog: dict[str, Cube],
+    *,
+    dialects: dict[Dialect, DialectStrategy] | None = None,
 ) -> tuple[Cube, Rollup] | None:
     """Pick the smallest matching rollup for the query, or None.
 
@@ -236,7 +355,7 @@ def pick_rollup(
     if cube is None or not cube.rollups:
         return None
 
-    matching = [r for r in cube.rollups if _matches(query, r)]
+    matching = [r for r in cube.rollups if _matches(query, r, cube, dialects)]
     if not matching:
         return None
 

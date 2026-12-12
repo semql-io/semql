@@ -521,3 +521,25 @@ found no breaking changes. Scoped Large source review cleared both repairs.
 Four obsolete SQL-shape snapshots of incorrect per-entity symmetric output and
 their dedicated fixture were removed; independent native regrouping oracles
 remain.
+
+### Bag, state and rollup closure
+
+Cross-source equality rejects masked keys before execution without exporting
+protected identities. Staged key diagnostics respect viewer/policy visibility
+before resolution and preserve identical hidden/missing view-key classification
+even when both keys are invalid. Authorized kind and type diagnostics remain.
+
+Row-preserving fragments retain source occurrences rather than reading
+collapsed aggregate rollups. AVG component declarations avoid catalog names
+and aliases while retaining logical SUM/non-NULL COUNT input meaning.
+Time-rollup selection requires proven bucket coverage, common clocks and exact
+boundaries; otherwise the valid query reads its base table. Native PostgreSQL
+session-clock and submicrosecond counterexamples are covered without changing
+the original bounds.
+
+Final verification passed 620 compiler/caller tests and 300 native cases,
+with 105 inapplicable cells skipped. Ruff, mypy and Pyright passed for nine
+affected files; API comparison found no breaking changes. Scoped Large source
+review reported no remaining actionable findings after paired-invalid-key
+diagnostic closure. Native empty SUM expectations retain each backend's ordinary
+identity rather than imposing a new cross-backend default.
