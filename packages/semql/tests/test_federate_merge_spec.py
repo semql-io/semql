@@ -4,8 +4,7 @@ partition plans.
 
 These assert the gaps closed in F-M1:
 
-- the time-bucket grain rides on the time ``DimensionOutput``
-  (``None`` in distributive mode, the grain in raw_rows),
+- time ``DimensionOutput`` coordinates carry owning-backend buckets in both modes,
 - ``MeasureOutput.merge_agg`` faithfully records raw-rows aggregates
   (``avg`` / percentiles) and ``ratio`` carries its per-side aggs,
 - ``cross_partition_clauses`` are resolved to fragment coordinates
@@ -30,7 +29,7 @@ from semql import (
     SemanticQuery,
     TimeDimension,
 )
-from semql.errors import CompileError
+from semql.errors import CompileError, FederationError
 from semql.federate import DimensionOutput, FederatedPlan, MeasureOutput, compile_federated_query
 from semql.spec import BoolExpr, DecimalLiteral, Filter, TimeWindow
 
@@ -93,8 +92,8 @@ def _measure(spec_measures: list[MeasureOutput], name: str) -> MeasureOutput:
 # ---------------------------------------------------------------------------
 
 
-def test_raw_rows_time_output_carries_grain() -> None:
-    """Raw-rows buckets at the merge, so the grain must be on the spec."""
+def test_raw_rows_time_output_carries_source_bucket() -> None:
+    """Raw-row fragments bucket without collapsing their occurrence bags."""
     q = SemanticQuery(
         measures=["orders.revenue"],
         dimensions=["customers.region"],
@@ -106,7 +105,32 @@ def test_raw_rows_time_output_carries_grain() -> None:
     )
     plan = compile_federated_query(q, _catalog(), mode="raw_rows")
     time_out = _time_output(plan.merge_spec.dimensions, "created_at_day")
-    assert time_out.time_grain == "day"
+    assert time_out.time_grain is None
+
+
+def test_genuine_raw_rows_dense_fill_refuses_without_refusing_native_plans() -> None:
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at",
+            granularity="week",
+            range=("2026-01-01", "2026-01-08"),
+            fill_nulls_with=0,
+        ),
+    )
+    # A real second source is required; selecting raw_rows for a native query
+    # must retain its ordinary dense fill, metadata and analysis.
+    native = compile_federated_query(query, _catalog(), mode="raw_rows")
+    assert len(native.fragments) == 1
+    assert native.analysis.result is not None
+    assert native.analysis.result.time_policy is not None
+    assert native.analysis.result.time_policy.fill_value == 0
+    foreign = query.model_copy(
+        update={"filters": [Filter(dimension="customers.region", op="eq", values=["A"])]}
+    )
+    with pytest.raises(FederationError) as failure:
+        compile_federated_query(foreign, _catalog(), mode="raw_rows")
+    assert failure.value.reason == "dense_fill_in_raw_rows_federation"
 
 
 def test_distributive_time_output_has_no_grain() -> None:
@@ -159,7 +183,7 @@ def test_time_output_alias_equal_to_base_name_is_explicit(
         ]
         assert time_output.output_name == coordinate
         assert time_output.column_meta.name == coordinate
-        assert time_output.time_grain == ("day" if mode == "raw_rows" else None)
+        assert time_output.time_grain is None
         nodes = {node.node_id: node for node in artifact.analysis.nodes}
         assert nodes[artifact.analysis.outputs[1].node_id].catalog_ref == "orders.created_at"
         assert artifact.analysis.result is not None

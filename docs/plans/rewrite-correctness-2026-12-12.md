@@ -565,3 +565,39 @@ with 314 inapplicable backend cells skipped. Ruff, mypy and Pyright passed for
 13 affected files; API comparison found no breaking Python API changes.
 Scoped Large source review cleared the predicate, codec-collision and staged
 version-boundary findings after their repairs.
+
+### Temporal lowering and civil-result closure
+
+DATE-axis windows preserve exact microsecond bounds without narrowing native
+ClickHouse Date/Date32 ranges. Raw-row fragments compute their owning clock's
+buckets without changing row multiplicity. Calendar DATE coordinates remain
+zone-free; previous-period arithmetic normalizes instants before computing
+duration and bounds, with structured unrepresentable-interval refusals.
+
+Dense spines share the aggregate bucket policy, retain empty half-open ranges
+and cover shortened civil hours, including interior offset changes and
+transitions exactly at coarse interval boundaries. Ordinary intervals remain
+grain-sized; only changed-offset intervals refine. Native independent full-bag
+fixtures cover Los Angeles, Lord Howe and Pyongyang, including a six-month
+two-transition interval. BigQuery checks validate generated ASTs, not service
+execution. Four-argument custom spine strategies retain their contract;
+unsupported genuine multi-backend raw-row dense filling refuses before I/O.
+CompareSplit retains explicit versus previous-period provenance through
+compile_plan.
+
+Prepared engine codecs retain Date32 dates and unzoned DateTime64(0–6) civil
+coordinates across materialization, merge keys and lazy streams, including
+NULL/empty results and nested native wrappers. Unsupported precision,
+incompatible cells and timezone erasure refuse; explicitly zoned instant and
+cleanup behavior remain intact. Real JSON-restored native ClickHouse cases
+exercise synchronous and asynchronous run/stream paths.
+
+Final targeted verification passed 990 compiler/engine-caller tests and four
+snapshots, with two unsupported matrix cells skipped and one existing expected
+failure. Native PostgreSQL/ClickHouse/DuckDB selections passed 577 cases, with
+185 inapplicable backend cells skipped. Ruff, mypy and Pyright passed for the
+16 affected code/test files (the final bounded-row fixture correction also
+passed its own static checks). API comparison found no breaking Python API
+changes. Scoped Large source review reported no remaining P1/P2 findings.
+Full integrated proof and final whole-tree review remain required before
+publication.

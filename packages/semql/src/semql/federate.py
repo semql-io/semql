@@ -1294,7 +1294,6 @@ class _RawRowPartitionPlan:
     dim_columns: dict[str, str]
     bridge_columns: dict[str, str]
     time_col: str | None = None
-    time_grain: str | None = None
     time_dim_ref: str | None = None
     predicate_projections: dict[
         str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
@@ -1649,7 +1648,7 @@ def _finalize_partition_columns[Partition: (_PartitionPlan, _RawRowPartitionPlan
             aliases[f"{owner.name}.{resolved.name}"] = aliases[ref]
         dim_columns = {**p.dim_columns, **aliases}
         for ref, (projection, _field) in p.predicate_projections.items():
-            if isinstance(projection, TimeWindow):
+            if isinstance(p, _PartitionPlan) and isinstance(projection, TimeWindow):
                 dim_columns[projection.dimension] = aliases[ref]
         n_time = len(fragment.columns) - n_dims - len(p.sub_query.measures)
         if p.sub_query.time_dimension is not None and n_time:
@@ -1796,8 +1795,10 @@ def _build_partition_sub_query_raw_rows(
             dim_columns[ref] = field_of(ref)
 
     time_col: str | None = None
-    time_grain: str | None = None
     time_dim_ref: str | None = None
+    time_projections: dict[
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+    ] = {}
     sub_time_dim: TimeWindow | None = None
     if q.time_dimension is not None:
         td_cube = _resolve_field_to_cube(q.time_dimension.dimension, catalog)
@@ -1808,8 +1809,9 @@ def _build_partition_sub_query_raw_rows(
                 update={"granularity": None, "fill_nulls_with": None}
             )
             if not q.ungrouped and q.time_dimension.granularity is not None:
-                td_name = field_of(q.time_dimension.dimension)
-                td_field = next(t for t in td_cube.time_dimensions if t.name == td_name)
+                _, td_field = resolve_field(q.time_dimension.dimension, catalog)
+                assert isinstance(td_field, TimeDimension)
+                td_name = td_field.name
                 time_dimensions = synthetic_dims.setdefault(td_cube.name, [])
                 raw_name = _synthetic_dimension_name(
                     td_cube, _raw_time_col(td_name), time_dimensions
@@ -1822,9 +1824,14 @@ def _build_partition_sub_query_raw_rows(
                         required_roles=td_field.required_roles,
                     )
                 )
-                time_col, time_grain = raw_name, q.time_dimension.granularity
+                # Compute the owning backend's actual bucket per occurrence,
+                # without GROUP BY or DISTINCT. Merge only groups these already
+                # bucketed coordinates; it cannot reconstruct a source clock.
+                time_col = raw_name
                 time_dim_ref = q.time_dimension.dimension
-                sub_dimensions.append(f"{td_cube.name}.{raw_name}")
+                bucket_ref = f"{td_cube.name}.{raw_name}"
+                time_projections[bucket_ref] = (q.time_dimension, td_field)
+                sub_dimensions.append(bucket_ref)
 
     if synthetic_dims:
         for i, cube in enumerate(partition_cubes):
@@ -1890,8 +1897,8 @@ def _build_partition_sub_query_raw_rows(
         dim_columns=dim_columns,
         bridge_columns=bridge_columns,
         time_col=time_col,
-        time_grain=time_grain,
         time_dim_ref=time_dim_ref,
+        predicate_projections=time_projections,
     )
 
 
@@ -1905,8 +1912,8 @@ def _build_raw_rows_spec(
     *,
     cross_partition_clauses: _Cnf | None = None,
 ) -> MergeSpec:
-    """Raw-rows merge spec: fragments stream ungrouped rows, so the merge
-    applies the full aggregation (and time bucketing, and HAVING). The
+    """Raw-rows merge spec: fragments stream ungrouped rows with source
+    buckets, so the merge applies the full aggregation and HAVING. The
     measure ``merge_agg`` carries the raw aggregate (``sum`` / ``avg`` /
     a percentile / …); ``ratio`` records its per-side aggregates.
     Delegates assembly to :func:`_build_merge_spec`."""
@@ -1924,7 +1931,7 @@ def _build_raw_rows_spec(
         time_output = (
             _output_name(q, q.time_dimension.dimension),
             FragmentColumn(idx, plan.time_col),
-            plan.time_grain,
+            None,
         )
 
     measure_outputs: dict[str, MeasureOutput] = {}
@@ -2114,9 +2121,17 @@ def _compile_raw_rows(
         and not q.ungrouped
     ):
         time_name = _output_name(q, q.time_dimension.dimension)
+        _, time_field = resolve_field(q.time_dimension.dimension, catalog)
+        assert isinstance(time_field, TimeDimension)
         time_output = (
             time_name,
-            ColumnMeta(name=time_name, kind="time", display_name=time_name),
+            ColumnMeta(
+                name=time_name,
+                kind="time",
+                display_name=time_field.display_name or _humanize(time_field.name),
+                storage_type="time",
+                masked=field_is_masked(time_field, viewer),
+            ),
         )
     output_columns, output_column_meta = _merge_output_columns(
         q, catalog, partitions, fragments, time_output=time_output, viewer=viewer
@@ -2754,6 +2769,17 @@ def compile_federated_query(
         )
         _require_unmasked_key(
             bridge.right_cube, _dim_by_name(bridge.right_cube, bridge.right_dim), viewer
+        )
+    if (
+        len(backends_seen) > 1
+        and mode == "raw_rows"
+        and q.time_dimension is not None
+        and q.time_dimension.fill_nulls_with is not None
+    ):
+        raise FederationError(
+            "Dense time filling is not supported across raw-row backend fragments. "
+            "Use a single backend, a supported distributive query, or omit fill_nulls_with.",
+            reason="dense_fill_in_raw_rows_federation",
         )
     if len(backends_seen) > 1 and q.rank is not None:
         raise FederationError(

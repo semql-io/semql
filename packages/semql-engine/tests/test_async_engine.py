@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import re
 import time
 from collections.abc import Awaitable, Iterator, Mapping
@@ -51,13 +52,13 @@ def _run[T](coro: Awaitable[T]) -> T:
     return asyncio.run(coro)  # type: ignore[arg-type]
 
 
-def _temporal_plan() -> FederatedPlan:
+def _temporal_plan(*, calendar: bool = False) -> FederatedPlan:
     clocks = Cube(
         name="clocks",
         table="clocks",
         alias="c",
         dialect=Dialect.POSTGRES,
-        dimensions=[Dimension(name="at", sql="{c}.at", type="time")],
+        dimensions=[Dimension(name="at", sql="{c}.at", type="date" if calendar else "time")],
     )
     return compile_federated_query(
         SemanticQuery(dimensions=["clocks.at"]),
@@ -151,6 +152,85 @@ def test_async_temporal_fast_stream_matches_materialized_instants_without_read_a
     _run(drive())
 
 
+@pytest.mark.parametrize(
+    ("declared", "values", "expected"),
+    [
+        (
+            "DateTime64(0)",
+            ["2200-06-15 12:34:56", None],
+            [dt.datetime(2200, 6, 15, 12, 34, 56), None],
+        ),
+        (
+            "LowCardinality(Nullable(DateTime64(6)))",
+            ["2200-06-15 12:34:56.123456", None],
+            [dt.datetime(2200, 6, 15, 12, 34, 56, microsecond=123456), None],
+        ),
+        (
+            "Nullable(DateTime64(3))",
+            [dt.datetime(2200, 6, 15, microsecond=123000), None],
+            [dt.datetime(2200, 6, 15, microsecond=123000), None],
+        ),
+        (
+            "Nullable(Date32)",
+            ["1900-01-01", dt.date(2299, 12, 31), None],
+            [dt.date(1900, 1, 1), dt.date(2299, 12, 31), None],
+        ),
+        ("Nullable(DateTime64(6))", [], []),
+        ("Nullable(Date32)", [], []),
+    ],
+)
+def test_async_civil_temporal_json_plan_stream_matches_materialized_values_lazily(
+    declared: str, values: list[object], expected: list[object]
+) -> None:
+    plan = _temporal_plan(calendar="Date32" in declared)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    adapter = _TemporalAdapter(values, declared)
+    engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
+
+    async def drive() -> None:
+        assert [row[0] for row in (await engine.run(restored)).rows] == expected
+        stream = engine.iter_run(restored, chunk_rows=1)
+        try:
+            if expected:
+                first = await stream.__anext__()
+                assert [row[0] for row in first] == expected[:1]
+                assert adapter.iterators[-1].consumed == 1
+                assert [row[0] async for chunk in stream for row in chunk] == expected[1:]
+            else:
+                assert [row async for chunk in stream for row in chunk] == []
+        finally:
+            await stream.aclose()
+        assert all(rows.close_calls == 1 for rows in adapter.iterators)
+        assert engine.last_iter_run_used_fast_path
+
+    _run(drive())
+
+
+def test_async_civil_temporal_stream_refuses_later_loss_without_read_ahead() -> None:
+    adapter = _TemporalAdapter(
+        ["2200-06-15 12:34:56.123456", "2200-06-15 12:34:56.1234567", None],
+        "Nullable(DateTime64(6))",
+    )
+    engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
+
+    async def drive() -> None:
+        stream = engine.iter_run(_temporal_plan(), chunk_rows=1)
+        try:
+            assert await stream.__anext__() == [
+                (dt.datetime(2200, 6, 15, 12, 34, 56, microsecond=123456),)
+            ]
+            assert adapter.iterators[-1].consumed == 1
+            with pytest.raises(ExecutionContractError) as error:
+                await stream.__anext__()
+            assert error.value.reason == "physical_schema_incompatible"
+            assert adapter.iterators[-1].consumed == 2
+        finally:
+            await stream.aclose()
+        assert adapter.iterators[-1].close_calls == 1
+
+    _run(drive())
+
+
 @pytest.mark.parametrize("terminal", ["early-close", "decode-error"])
 def test_temporal_fast_stream_closes_rows_without_eagerly_reading_later_values(
     terminal: str,
@@ -223,10 +303,16 @@ def test_temporal_fast_stream_cancellation_preserves_row_iterator_ownership() ->
     _run(drive())
 
 
-def test_temporal_fast_stream_refuses_unsupported_precision_before_consuming_rows() -> None:
+@pytest.mark.parametrize(
+    "declared",
+    ["DateTime64(9, 'UTC')", "DateTime64(7)", "LowCardinality(Nullable(DateTime64(9)))"],
+)
+def test_temporal_fast_stream_refuses_unsupported_precision_before_consuming_rows(
+    declared: str,
+) -> None:
     adapter = _TemporalAdapter(
         ["2026-01-01 00:00:00.000000001"],
-        "DateTime64(9, 'UTC')",
+        declared,
     )
     engine = AsyncEngine(adapters={Dialect.POSTGRES: adapter})
 

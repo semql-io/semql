@@ -95,7 +95,16 @@ packages version in lockstep. Format loosely follows
   timestamp output or grouping key. Independently selected timestamps keep their
   aliases and grouping; foreign windows retain their source-local population.
 - Preserve sub-day and offset-equivalent DATE-window bounds without changing
-  ordinary DATE predicates. DATE buckets remain zone-free calendar coordinates.
+  ordinary DATE predicates. DATE buckets remain zone-free calendar coordinates,
+  including ClickHouse Date32 ranges and microsecond-precise window endpoints.
+- Preserve owning timezone/week-start buckets in raw-row federation without
+  collapsing source occurrences. Dense spines use the same bucket policy and
+  half-open interval, including empty ranges and shortened DST hours.
+  Unsupported multi-backend raw-row dense filling refuses before execution.
+- Normalize previous-period bounds as instants before arithmetic; refuse
+  unrepresentable intervals without disclosing or clipping endpoint values.
+- Materialize and stream unzoned ClickHouse DateTime64 civil coordinates and
+  Date32 dates losslessly; refuse unsupported precision or timezone erasure.
 - Preserve literal output aliases through federated ordering, HAVING and
   semantic evidence, including qualified-looking and explicit time labels.
   Resolve cohort view keys and metrics by their owning declarations without

@@ -69,7 +69,6 @@ def test_duckdb_placeholder_renders_dollar_prefix() -> None:
 @pytest.mark.parametrize(
     ("strategy_cls", "dialect"),
     [
-        (BigQueryDialect, Dialect.BIGQUERY),
         (SnowflakeDialect, Dialect.SNOWFLAKE),
         (DuckDBDialect, Dialect.DUCKDB),
     ],

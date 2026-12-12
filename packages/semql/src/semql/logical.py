@@ -34,11 +34,13 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC
 from typing import Literal, cast
 
 from semql._resolve import _ResolvedFields, walk_query_fields
 from semql.cnf import to_cnf
-from semql.errors import CompileError, JoinPathError
+from semql.errors import CompileError, ContractError, JoinPathError
+from semql.instant import parse_instant
 from semql.model import (
     Cube,
     Dialect,
@@ -218,9 +220,15 @@ class CompareSplit:
     plan: LogicalPlan
     current_range: tuple[str, str]
     prior_range: tuple[str, str]
+    # Existing host-constructed splits with authoritative ranges are explicit
+    # unless their producer retains previous-period provenance.
+    mode: Literal["previous_period", "explicit"] = "explicit"
 
     def __repr__(self) -> str:
-        return f"CompareSplit(current_range={self.current_range}, prior_range={self.prior_range})"
+        return (
+            f"CompareSplit(mode={self.mode!r}, current_range={self.current_range}, "
+            f"prior_range={self.prior_range})"
+        )
 
 
 @dataclass(frozen=True)
@@ -560,17 +568,24 @@ def to_logical_plan(
     # twice, binding each range to the inner select it builds.
     compare: CompareSplit | None = None
     if query.compare is not None and query.time_dimension is not None:
-        from datetime import datetime
-
         current_range = query.time_dimension.range
         if query.compare.mode == "previous_period":
-            cs = datetime.fromisoformat(current_range[0])
-            ce = datetime.fromisoformat(current_range[1])
-            duration = ce - cs
-            prior_range: tuple[str, str] = (
-                (cs - duration).isoformat(),
-                cs.isoformat(),
-            )
+            # Subtract instants, never offset-local wall clocks. This is also
+            # the authoritative interval for emission and physical routing.
+            try:
+                cs = parse_instant(current_range[0]).astimezone(UTC)
+                ce = parse_instant(current_range[1]).astimezone(UTC)
+                prior_start = cs - (ce - cs)
+            except (ValueError, OverflowError):
+                raise ContractError(
+                    "Previous-period comparison cannot represent its UTC intervals. "
+                    "Use representable bounds or an explicit comparison range.",
+                    reason="comparison_range_unrepresentable",
+                    operation="previous_period",
+                    stage="compile",
+                ) from None
+            current_range = (cs.isoformat(), ce.isoformat())
+            prior_range: tuple[str, str] = (prior_start.isoformat(), cs.isoformat())
         else:
             assert query.compare.range is not None
             prior_range = query.compare.range
@@ -578,6 +593,7 @@ def to_logical_plan(
             plan=inner,
             current_range=current_range,
             prior_range=prior_range,
+            mode=query.compare.mode,
         )
 
     symmetric = _detect_symmetric_agg(query, resolved, join_edges, cubes_in_from)

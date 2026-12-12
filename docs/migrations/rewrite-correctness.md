@@ -71,6 +71,29 @@ zone-free calendar coordinates rather than inheriting a database session's
 timezone. Dense spines use the same normalized interval as their predicates.
 Endpoints outside the supported UTC timestamp range produce a compile error.
 Ordinary DATE predicates and declared DATE output types are unchanged.
+ClickHouse DATE-axis window bounds retain exact microseconds and native
+Date/Date32 range; calendar truncation does not narrow Date32 through Date.
+
+Raw-row federation buckets timestamps on their owning source, retaining that
+source's timezone and week-start policy without collapsing duplicate rows.
+Dense spines use the same bucket expression and half-open interval as the
+aggregate, including empty intervals, partial buckets and shortened DST hours.
+Genuine multi-backend raw-row dense filling is unsupported and now refuses
+before execution instead of producing output that contradicts its analysis.
+Existing four-argument custom time-spine strategies remain supported.
+
+Previous-period arithmetic normalizes endpoints to common instants before
+computing duration and prior bounds. Equivalent instants with different offsets
+produce an empty interval. Unrepresentable prior intervals raise a structured
+compile error without exposing or clipping endpoints; explicit comparison ranges
+and existing calendar-bucket period matching remain unchanged.
+
+Unzoned ClickHouse DateTime64(0–6) values retain their naive civil coordinates
+through JSON-restored execution, merge keys and synchronous/asynchronous streams.
+Date32 remains a date. NULL/empty results retain their declared physical types.
+Precision above six digits, incompatible cells and timezone-erasing conversions
+refuse rather than truncate or guess. Explicitly zoned timestamps retain the
+instant-preserving behavior described above.
 
 ## Physical-source time windows
 

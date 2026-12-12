@@ -75,7 +75,16 @@ from semql._resolve import (
     resolve_field as _resolve_field_raw,
 )
 from semql.analysis import CatalogContext, SemanticAnalysis, build_analysis
-from semql.backend import ClickHouseDialect, DialectStrategy, dialect_for, grouping_coordinate
+from semql.backend import (
+    ClickHouseDialect,
+    DialectStrategy,
+    bind_spine_endpoint,
+    calendar_time_bucket,
+    date_window_coordinates,
+    dialect_for,
+    emit_time_spine,
+    grouping_coordinate,
+)
 from semql.bindings import BindingRequirement, final_binding_requirements
 from semql.capabilities import require_query_capabilities
 
@@ -2477,13 +2486,11 @@ class _CompileEnv:
     ) -> exp.Expression:
         value = self.parse(field.sql)
         if field.type == "date":
-            # DATE is a zone-free calendar coordinate. Disambiguate timestamp
-            # truncation so backend overloads cannot attach a session timezone.
-            value = exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP"))
+            return calendar_time_bucket(self.strategy, granularity, value, cube.week_start)
         return self.strategy.trunc(
             granularity,
             value,
-            cube.timezone if field.type != "date" else None,
+            cube.timezone,
             week_start=cube.week_start,
         )
 
@@ -2575,26 +2582,16 @@ class _CompileEnv:
             where_terms.append(self.parse(segment.sql))
 
         if self.time_dim is not None:
-            start_bound: exp.Expression = self.bind(time_range[0], "time")
-            end_bound: exp.Expression = self.bind(time_range[1], "time")
+            coordinate = self.parse(self.time_dim.sql)
             if self.time_dim.type == "date":
-                # An untyped string compared with DATE can be coerced to DATE,
-                # discarding a sub-day endpoint before comparison. Window bounds
-                # are timestamps even when the declared axis/output is DATE.
-                start_bound = exp.Cast(this=start_bound, to=exp.DataType.build("TIMESTAMP"))
-                end_bound = exp.Cast(this=end_bound, to=exp.DataType.build("TIMESTAMP"))
-            where_terms.append(
-                exp.GTE(
-                    this=self.parse(self.time_dim.sql),
-                    expression=start_bound,
+                coordinate, start_bound, end_bound = date_window_coordinates(
+                    self.strategy, coordinate, time_range, self.bind
                 )
-            )
-            where_terms.append(
-                exp.LT(
-                    this=self.parse(self.time_dim.sql),
-                    expression=end_bound,
-                )
-            )
+            else:
+                start_bound = self.bind(time_range[0], "time")
+                end_bound = self.bind(time_range[1], "time")
+            where_terms.append(exp.GTE(this=coordinate.copy(), expression=start_bound))
+            where_terms.append(exp.LT(this=coordinate, expression=end_bound))
 
         if where_terms:
             sel = sel.where(*where_terms, copy=False)
@@ -3889,9 +3886,24 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
             env.plan.time_window.granularity if env.plan.time_window is not None else None
         )
         assert granularity_val is not None
-        start_ph = env.bind(time_range_for_query[0], "time")
-        end_ph = env.bind(time_range_for_query[1], "time")
-        spine_inner = env.strategy.emit_time_spine(granularity_val, start_ph, end_ph, time_col_name)
+        assert env.time_cube is not None and env.time_dim is not None
+        calendar = env.time_dim.type == "date"
+        start_ph = bind_spine_endpoint(
+            env.strategy, time_range_for_query[0], env.bind, calendar=calendar
+        )
+        end_ph = bind_spine_endpoint(
+            env.strategy, time_range_for_query[1], env.bind, calendar=calendar
+        )
+        spine_inner = emit_time_spine(
+            env.strategy,
+            granularity_val,
+            start_ph,
+            end_ph,
+            time_col_name,
+            timezone=None if calendar else env.time_cube.timezone,
+            week_start=env.time_cube.week_start,
+            calendar=calendar,
+        )
 
         outer = exp.Select()
         outer = outer.with_("agg", select_node, copy=False)
@@ -4218,11 +4230,16 @@ def compile_plan(
     # we surface them as a fresh ``CompareWindow`` so the
     # emit path's compare-mode shape checks match.
     compare_window: CompareWindow | None = None
+    time_window = plan.time_window
     if plan.compare is not None:
         compare_window = CompareWindow(
-            mode="explicit",
+            mode=plan.compare.mode,
             range=plan.compare.prior_range,
         )
+        if time_window is not None:
+            time_window = time_window.model_copy(update={"range": plan.compare.current_range})
+        # Mode is analysis provenance only here. The supplied CompareSplit
+        # remains authoritative for both emitted periods; do not re-lower it.
 
     q = SemanticQuery(
         measures=measure_refs,
@@ -4235,7 +4252,7 @@ def compile_plan(
         left_joins=left_joins,
         aliases=dict(plan.aliases),
         ungrouped=ungrouped,
-        time_dimension=plan.time_window,
+        time_dimension=time_window,
         compare=compare_window,
         order=list(plan.order.keys),
         limit=plan.limit.limit,

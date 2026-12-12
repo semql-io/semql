@@ -392,7 +392,10 @@ def test_compare_mode_emits_current_prior_full_outer_join() -> None:
     )
     plan = to_logical_plan(q, catalog)
     assert plan.compare is not None
-    assert plan.compare.current_range == ("2026-01-01", "2026-04-01")
+    assert plan.compare.current_range == (
+        "2026-01-01T00:00:00+00:00",
+        "2026-04-01T00:00:00+00:00",
+    )
     # prior_range is shifted back by the duration of the current range.
     # ISO timestamps round-trip through ``datetime.fromisoformat`` —
     # accept whatever shape the builder produces.

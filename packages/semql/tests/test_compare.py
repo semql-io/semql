@@ -179,16 +179,15 @@ def test_compare_previous_period_derives_prior_range() -> None:
     assert any("2025-12-01" in v for v in values)
 
 
-def test_compare_binds_four_distinct_time_params() -> None:
-    """Two CTEs × two bounds = four time-param bindings. Filters bind
-    once per value; time-window bounds bind per CTE."""
+def test_compare_reuses_shared_instant_binding() -> None:
+    """The prior end is the same instant as the current start."""
     out = _cat().compile(_basic_compare_query())
     time_like = [
         v
         for v in out.params.values()
         if isinstance(v, str) and (v.startswith("2025") or v.startswith("2026"))
     ]
-    assert len(time_like) == 4
+    assert len(time_like) == 3
 
 
 def test_compare_explicit_mode_uses_supplied_range() -> None:

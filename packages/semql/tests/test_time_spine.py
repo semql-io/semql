@@ -1,3 +1,5 @@
+# SQLGlot re-exports the AST annotation types without explicit export markers.
+# pyright: reportPrivateImportUsage=false
 """Time spine + ``fill_nulls_with`` — daily/weekly/monthly questions return
 rows for every bucket in range, even when the underlying data has gaps.
 
@@ -17,12 +19,26 @@ per measure.
 
 from __future__ import annotations
 
+from typing import cast
+
 import duckdb
 import pytest
+from semql.backend import ClickHouseDialect, DialectStrategy, DuckDBDialect
 from semql.compile import compile_query
-from semql.errors import CompileError
-from semql.model import Cube, Dialect, Measure, TimeDimension
+from semql.errors import CompileError, ContractError
+from semql.federate import compile_federated_query
+from semql.model import (
+    Cube,
+    Dialect,
+    Dimension,
+    GranularityLiteral,
+    Join,
+    Measure,
+    TimeDimension,
+    WeekStartLiteral,
+)
 from semql.spec import InlineDerived, SemanticQuery, TimeWindow
+from sqlglot import exp, parse_one
 
 CONTEXT = {"schema": "test"}
 
@@ -274,6 +290,372 @@ def test_duckdb_dense_fill_preserves_complete_derived_projection_contract(
         assert "count" not in result_columns
     finally:
         con.close()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("structural", [False, True])
+def test_legacy_four_argument_spine_override_remains_authoritative(
+    empty: bool, structural: bool
+) -> None:
+    class LegacySpine(DuckDBDialect):
+        def emit_time_spine(
+            self,
+            granularity: str,
+            start: exp.Expression,
+            end: exp.Expression,
+            bucket_alias: str,
+        ) -> exp.Expression:
+            return super().emit_time_spine(granularity, start, end, bucket_alias)
+
+    inner = LegacySpine()
+
+    class StructuralSpine:
+        def __getattr__(self, name: str) -> object:
+            return getattr(inner, name)
+
+        def emit_time_spine(
+            self,
+            granularity: str,
+            start: exp.Expression,
+            end: exp.Expression,
+            bucket_alias: str,
+        ) -> exp.Expression:
+            return inner.emit_time_spine(granularity, start, end, bucket_alias)
+
+    strategy = cast(DialectStrategy, StructuralSpine()) if structural else inner
+    query = _q("orders", "created_at").model_copy(
+        update={
+            "time_dimension": TimeWindow(
+                dimension="orders.created_at",
+                granularity="month",
+                range=("2024-01-12", "2024-01-12" if empty else "2024-02-01"),
+                fill_nulls_with=0,
+            )
+        }
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE SCHEMA test")
+        connection.execute("CREATE TABLE test.orders (created_at TIMESTAMP, amount INTEGER)")
+        compiled = compile_query(
+            query,
+            {"orders": _duckdb_orders()},
+            context=CONTEXT,
+            dialects={Dialect.DUCKDB: strategy},
+        )
+        rows = connection.execute(compiled.sql, compiled.params).fetchall()
+        assert [(row[0].isoformat(), row[1]) for row in rows] == (
+            [] if empty else [("2024-01-01T00:00:00", 0)]
+        )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_bound_public_spine_delegates_resolve_their_actual_owner(empty: bool, custom: bool) -> None:
+    class CustomSpine(DuckDBDialect):
+        def emit_time_spine(
+            self,
+            granularity: str,
+            start: exp.Expression,
+            end: exp.Expression,
+            bucket_alias: str,
+        ) -> exp.Expression:
+            # A legacy custom policy chooses a fixed first-of-month bucket.
+            # It must remain authoritative instead of being bypassed by the
+            # builtin private policy implementation.
+            return exp.Select().select(
+                exp.alias_(
+                    exp.Cast(
+                        this=exp.Literal.string("2024-01-01"),
+                        to=exp.DataType.build("TIMESTAMP"),
+                    ),
+                    bucket_alias,
+                    copy=False,
+                )
+            )
+
+    inner = CustomSpine() if custom else DuckDBDialect()
+
+    class PublicDelegates:
+        dialect = inner.dialect
+        placeholder = inner.placeholder
+        trunc = inner.trunc
+        emit_percentile = inner.emit_percentile
+        emit_contains = inner.emit_contains
+        emit_source = inner.emit_source
+        emit_time_spine = inner.emit_time_spine
+        emit_null_safe_eq = inner.emit_null_safe_eq
+
+    cube = _duckdb_orders().model_copy(update={"week_start": "sunday"})
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at",
+            granularity="week",
+            range=("2024-01-12", "2024-01-12" if empty else "2024-01-13"),
+            fill_nulls_with=0,
+        ),
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE SCHEMA test")
+        connection.execute("CREATE TABLE test.orders (created_at TIMESTAMP, amount INTEGER)")
+        compiled = compile_query(
+            query,
+            {"orders": cube},
+            context=CONTEXT,
+            dialects={Dialect.DUCKDB: cast(DialectStrategy, PublicDelegates())},
+        )
+        observed = connection.execute(compiled.sql, compiled.params).fetchall()
+        expected_bucket = "2024-01-01T00:00:00" if custom else "2024-01-07T00:00:00"
+        assert [(row[0].isoformat(), row[1]) for row in observed] == (
+            [] if empty else [(expected_bucket, 0)]
+        )
+
+
+@pytest.mark.parametrize("calendar", [False, True])
+@pytest.mark.parametrize("grain", ["hour", "day", "week", "month"])
+@pytest.mark.parametrize("week_start", ["monday", "sunday"])
+def test_bigquery_native_raw_and_dense_share_native_bucket_policy_and_bound_unnest(
+    calendar: bool, grain: str, week_start: str
+) -> None:
+    if calendar and grain == "hour":
+        pytest.skip("DATE axes have no subday grain")
+    owner = Cube(
+        name="events",
+        table="dataset.events",
+        alias="e",
+        dialect=Dialect.BIGQUERY,
+        timezone="America/Los_Angeles",
+        week_start=cast(WeekStartLiteral, week_start),
+        measures=[Measure(name="amount", sql="{e}.amount", agg="sum")],
+        dimensions=[Dimension(name="id", sql="{e}.id", type="number")],
+        time_dimensions=[
+            TimeDimension(name="at", sql="{e}.occurred_at", type="date" if calendar else "time")
+        ],
+        joins=[Join(to="lookup", on="{e}.id = {l}.id", relationship="many_to_one")],
+    )
+    lookup = Cube(
+        name="lookup",
+        table="lookup",
+        alias="l",
+        dialect=Dialect.POSTGRES,
+        dimensions=[
+            Dimension(name="id", sql="{l}.id", type="number"),
+            Dimension(name="region", sql="{l}.region", type="string"),
+        ],
+    )
+    query = SemanticQuery(
+        measures=["events.amount"],
+        time_dimension=TimeWindow(
+            dimension="events.at",
+            granularity=cast(GranularityLiteral, grain),
+            range=("2026-01-01", "2026-01-03"),
+        ),
+    )
+    native = compile_query(query, {"events": owner})
+    assert query.time_dimension is not None
+    dense = compile_query(
+        query.model_copy(
+            update={
+                "time_dimension": query.time_dimension.model_copy(update={"fill_nulls_with": 0})
+            }
+        ),
+        {"events": owner},
+    )
+    raw = compile_federated_query(
+        query.model_copy(
+            update={
+                "dimensions": ["lookup.region"],
+                "aliases": {"bucket": "events.at"},
+            }
+        ),
+        {"events": owner, "lookup": lookup},
+        mode="raw_rows",
+    )
+    fragment = next(item for item in raw.fragments if item.dialect == Dialect.BIGQUERY)
+    expected_function = "DATETIME_TRUNC" if calendar else "TIMESTAMP_TRUNC"
+    for compiled in (native, dense, fragment):
+        # Native and raw projections pass the value before an unquoted native
+        # date part. No PostgreSQL-style literal-first date_trunc survives.
+        assert expected_function + "(" in compiled.sql
+        assert "date_trunc('" not in compiled.sql.lower()
+        if grain == "week":
+            assert f"WEEK({week_start.upper()})" in compiled.sql
+        if calendar:
+            assert "America/Los_Angeles" not in compiled.sql
+        else:
+            assert "'America/Los_Angeles'" in compiled.sql
+    tree = parse_one(dense.sql, dialect="bigquery")
+    unnest = tree.find(exp.Unnest)
+    assert unnest is not None
+    alias = unnest.args["alias"]
+    assert isinstance(alias, exp.TableAlias)
+    assert alias.args["columns"] == [exp.to_identifier("d")]
+    assert " AS d" in unnest.sql(dialect="bigquery")
+    assert ("GENERATE_DATE_ARRAY" if grain != "hour" else "GENERATE_TIMESTAMP_ARRAY") in dense.sql
+    raw_select = parse_one(fragment.sql, dialect="bigquery")
+    assert isinstance(raw_select, exp.Select)
+    assert raw_select.args.get("group") is None
+    assert raw_select.args.get("distinct") is None
+    assert native.columns == dense.columns == ["at_" + grain, "amount"]
+    assert native.column_meta[0].kind == dense.column_meta[0].kind == "time"
+    assert "bucket" in raw.columns
+    bucket_meta = raw.column_meta[raw.columns.index("bucket")]
+    assert bucket_meta.name == "bucket"
+    assert bucket_meta.kind == "time"
+    assert bucket_meta.storage_type == "time"
+
+
+@pytest.mark.parametrize("grain", ["second", "minute", "hour"])
+@pytest.mark.parametrize(
+    ("timezone", "window"),
+    [
+        (
+            "Australia/Lord_Howe",
+            ("2026-10-03T15:45:00+00:00", "2026-10-03T16:15:00+00:00"),
+        ),
+        (
+            "Australia/Lord_Howe",
+            ("2026-10-03T15:10:00+00:00", "2026-10-03T16:20:00+00:00"),
+        ),
+        (
+            "Asia/Pyongyang",
+            ("2018-05-04T14:00:00+00:00", "2018-05-04T16:00:00+00:00"),
+        ),
+    ],
+)
+def test_bigquery_subday_spine_buckets_in_window_instants_only_once(
+    grain: str, timezone: str, window: tuple[str, str]
+) -> None:
+    cube = Cube(
+        name="events",
+        table="dataset.events",
+        alias="e",
+        dialect=Dialect.BIGQUERY,
+        timezone=timezone,
+        measures=[Measure(name="amount", sql="{e}.amount", agg="sum")],
+        time_dimensions=[TimeDimension(name="at", sql="{e}.occurred_at")],
+    )
+    query = SemanticQuery(
+        measures=["events.amount"],
+        time_dimension=TimeWindow(
+            dimension="events.at",
+            granularity=cast(GranularityLiteral, grain),
+            range=window,
+            fill_nulls_with=0,
+        ),
+    )
+    compiled = compile_query(query, {"events": cube})
+    tree = parse_one(compiled.sql, dialect="bigquery")
+    spine = next(cte for cte in tree.find_all(exp.CTE) if cte.alias_or_name == "spine")
+    assert isinstance(spine.this, exp.Select)
+    selected = spine.this.expressions[0]
+    assert isinstance(selected, exp.Alias)
+    # The selected bucket consumes the actual instant column, never another
+    # native bucket. Lord Howe's 15:45Z key is 15:00Z, whereas re-truncating
+    # that coordinate would yield 14:30Z and lose the aggregate's join key.
+    bucket = selected.this
+    assert isinstance(bucket, exp.TimestampTrunc)
+    assert isinstance(bucket.this, exp.Column)
+    assert bucket.this.name == "instant"
+    coarse = next(node for node in spine.find_all(exp.Unnest) if node.find(exp.Case) is None)
+    array_sql = coarse.sql(dialect="bigquery")
+    assert "GENERATE_TIMESTAMP_ARRAY(CAST(@p0 AS TIMESTAMP)" in array_sql
+    assert "TRUNC" not in array_sql
+    spine_sql = spine.sql(dialect="bigquery")
+    assert spine_sql.count("TIMESTAMP_TRUNC(") == 1
+    assert "d >= CAST(@p0 AS TIMESTAMP)" in spine_sql
+    assert "d < CAST(@p1 AS TIMESTAMP)" in spine_sql
+    assert "CAST(@p0 AS TIMESTAMP) < CAST(@p1 AS TIMESTAMP)" in spine_sql
+    tail = next(
+        node for node in spine.find_all(exp.TimestampSub) if isinstance(node.this, exp.Cast)
+    )
+    assert isinstance(tail.this, exp.Cast)
+    assert tail.this.this == exp.Parameter(this=exp.Var(this="p1"))
+    assert tail.args["unit"].name == "MICROSECOND"
+    amount = tail.expression
+    assert isinstance(amount, exp.Literal)
+    assert int(amount.this) == 1
+    if grain != "second":
+        # Refine only transition-bearing coarse intervals, never the whole
+        # requested range. Native civil-offset differences drive that choice.
+        refinement = next(
+            node for node in spine.find_all(exp.Unnest) if node.find(exp.Case) is not None
+        )
+        choice = refinement.find(exp.Case)
+        assert choice is not None
+        condition = choice.args["ifs"][0].this
+        assert isinstance(condition, exp.NEQ)
+        assert condition.sql(dialect="bigquery").count("DATETIME_DIFF(") == 2
+        assert f"'{timezone}'" in condition.sql(dialect="bigquery")
+        # Include the actual upper offset: a transition exactly at hi can
+        # shorten the final local bucket inside this coarse interval.
+        assert {column.name for column in condition.find_all(exp.Column)} == {"lo", "hi"}
+        assert condition.find(exp.TimestampSub) is None
+        assert choice.args["ifs"][0].args["true"] == exp.Literal.number(1)
+        assert choice.args["default"] == exp.Literal.number({"minute": 60, "hour": 3600}[grain])
+        assert spine.find(exp.Lead) is not None
+        assert "d < intervals.hi" in spine_sql
+    assert "UNION ALL" in spine_sql
+    assert compiled.columns == ["at_" + grain, "amount"]
+    assert compiled.analysis.result is not None
+    assert compiled.analysis.result.time_policy is not None
+    assert compiled.analysis.result.time_policy.timezone == timezone
+
+
+def test_date_window_does_not_override_a_custom_clickhouse_time_codec() -> None:
+    class CustomTimeCodec(ClickHouseDialect):
+        def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
+            placeholder = super().placeholder(name, dim_type)
+            if dim_type == "time":
+                placeholder.set("kind", "DateTime64(6)")
+            return placeholder
+
+    cube = _ch_events().model_copy(
+        update={"time_dimensions": [TimeDimension(name="ts", sql="{e}.ts", type="date")]}
+    )
+    query = SemanticQuery(
+        measures=["events.count"],
+        time_dimension=TimeWindow(
+            dimension="events.ts",
+            range=("2026-01-01T00:00:00.000001", "2026-01-02T00:00:00.000001"),
+        ),
+    )
+    compiled = compile_query(
+        query,
+        {"events": cube},
+        context=CONTEXT,
+        dialects={Dialect.CLICKHOUSE: CustomTimeCodec()},
+    )
+    assert set(compiled.params.values()) == {
+        "2026-01-01 00:00:00.000001",
+        "2026-01-02 00:00:00.000001",
+    }
+    assert compiled.binding_requirements is not None
+    for binding in compiled.binding_requirements:
+        assert binding.logical_type == "time"
+        assert binding.driver_type is not None
+        assert exp.DataType.build(binding.driver_type, dialect="clickhouse") == exp.DataType.build(
+            "DateTime64(6)", dialect="clickhouse"
+        )
+
+
+def test_clickhouse_dense_calendar_backend_range_refuses_without_endpoint_disclosure() -> None:
+    cube = _ch_events().model_copy(
+        update={"time_dimensions": [TimeDimension(name="ts", sql="{e}.ts", type="date")]}
+    )
+    query = SemanticQuery(
+        measures=["events.count"],
+        time_dimension=TimeWindow(
+            dimension="events.ts",
+            granularity="day",
+            range=("3000-01-01", "3000-01-02"),
+            fill_nulls_with=0,
+        ),
+    )
+    with pytest.raises(ContractError) as failure:
+        compile_query(query, {"events": cube}, context=CONTEXT)
+    assert failure.value.reason == "time_spine_backend_range"
+    assert "3000" not in str(failure.value.to_payload())
 
 
 def test_fill_nulls_columns_match_unfilled_query() -> None:

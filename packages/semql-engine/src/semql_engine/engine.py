@@ -397,8 +397,7 @@ def _validate_merge_keys(
             for position in positions
             if result.column_types is not None
             and (declared := result.column_types[position]) is not None
-            and (codec := _zoned_datetime_type(declared, result.columns[position], index))
-            is not None
+            and (codec := _temporal_type(declared, result.columns[position], index)) is not None
         }
         null_sentinel = object()
         seen: set[tuple[object, ...]] = set()
@@ -409,7 +408,7 @@ def _validate_merge_keys(
             try:
                 normalized = tuple(
                     _duckdb_key_value(
-                        _decode_zoned_datetime(
+                        _decode_temporal_value(
                             value, datetime_codecs[position], result.columns[position], index
                         )
                         if position in datetime_codecs
@@ -1161,23 +1160,32 @@ def _infer_column_types(
     return types
 
 
-_ZONED_DATETIME = re.compile(
+_CLICKHOUSE_DATETIME = re.compile(
     r"(?:DateTime\(\s*'(?P<zone>[^']+)'\s*\)"
-    r"|DateTime64\(\s*(?P<precision>[0-9]+)\s*,\s*'(?P<zone64>[^']+)'\s*\))",
+    r"|DateTime64\(\s*(?P<precision>[0-9]+)\s*(?:,\s*'(?P<zone64>[^']+)'\s*)?\))",
     re.IGNORECASE,
 )
 
 
-def _zoned_datetime_type(
+@dataclass(frozen=True)
+class _TemporalCodec:
+    kind: Literal["date", "datetime"]
+    precision: int = 0
+    zone: ZoneInfo | None = None
+
+
+def _temporal_type(
     declared: str,
     column: str,
     fragment_index: int | None,
-) -> tuple[ZoneInfo, int] | None:
-    """Recognize ClickHouse's timezone-bearing temporal physical types."""
+) -> _TemporalCodec | None:
+    """Recognize ClickHouse's declared date, civil-clock and zoned codecs."""
     raw = declared.strip()
     while wrapper := re.fullmatch(r"(?:Nullable|LowCardinality)\((.*)\)", raw, re.IGNORECASE):
         raw = wrapper[1].strip()
-    match = _ZONED_DATETIME.fullmatch(raw)
+    if raw.casefold() == "date32":
+        return _TemporalCodec("date")
+    match = _CLICKHOUSE_DATETIME.fullmatch(raw)
     if match is None:
         return None
     precision = int(match["precision"] or "0")
@@ -1186,10 +1194,11 @@ def _zoned_datetime_type(
             column,
             fragment_index,
             reason="physical_schema_unsupported",
-            message="Declared timestamp precision exceeds DuckDB's lossless zoned timestamp limit.",
+            message="Declared timestamp precision exceeds DuckDB's lossless timestamp limit.",
         )
+    zone_name = match["zone"] or match["zone64"]
     try:
-        zone = ZoneInfo(match["zone"] or match["zone64"])
+        zone = ZoneInfo(zone_name) if zone_name is not None else None
     except (ZoneInfoNotFoundError, ValueError):
         _incompatible_legacy_schema(
             column,
@@ -1197,19 +1206,36 @@ def _zoned_datetime_type(
             reason="physical_schema_unsupported",
             message="Adapter declared an unsupported timestamp timezone.",
         )
-    return zone, precision
+    return _TemporalCodec("datetime", precision, zone)
 
 
-def _decode_zoned_datetime(
+def _decode_temporal_value(
     value: object,
-    codec: tuple[ZoneInfo, int],
+    codec: _TemporalCodec,
     column: str,
     fragment_index: int | None,
 ) -> object:
-    """Decode timezone-less HTTP wall clocks; never reinterpret aware SDK values."""
+    """Decode declared HTTP cells without dropping precision or timezone meaning."""
     if value is None:
         return None
-    zone, precision = codec
+    if codec.kind == "date":
+        if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+            return value
+        if isinstance(value, str):
+            try:
+                return dt.date.fromisoformat(value)
+            except ValueError:
+                _incompatible_legacy_schema(
+                    column,
+                    fragment_index,
+                    message="Adapter date is not a valid ISO date.",
+                )
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            message="Adapter must provide date values or ISO date strings.",
+        )
+    zone, precision = codec.zone, codec.precision
     if isinstance(value, str):
         fraction = re.search(r"[.,]([0-9]+)", value)
         if fraction is not None and any(digit != "0" for digit in fraction[1][precision:]):
@@ -1240,6 +1266,14 @@ def _decode_zoned_datetime(
             fragment_index,
             message="Adapter timestamp exceeds its declared precision.",
         )
+    if zone is None:
+        if timestamp.tzinfo is not None:
+            _incompatible_legacy_schema(
+                column,
+                fragment_index,
+                message="An unzoned timestamp requires a timezone-free adapter value.",
+            )
+        return timestamp
     if timestamp.tzinfo is not None and timestamp.utcoffset() is not None:
         return timestamp
     aware = timestamp.replace(tzinfo=zone)
@@ -1260,15 +1294,15 @@ def _decode_zoned_datetime(
     return aware
 
 
-_ZonedDatetimeColumn = tuple[int, str, tuple[ZoneInfo, int]]
+_TemporalColumn = tuple[int, str, _TemporalCodec]
 
 
-def _zoned_datetime_columns(
+def _temporal_columns(
     columns: Sequence[str],
     column_types: Sequence[str | None] | None,
     fragment_index: int | None,
-) -> list[_ZonedDatetimeColumn]:
-    """Prepare declared zones once per result, without consuming any rows."""
+) -> list[_TemporalColumn]:
+    """Prepare declared temporal codecs once per result, without consuming rows."""
     _validate_physical_schema(columns, column_types, fragment_index)
     if column_types is None:
         return []
@@ -1276,19 +1310,19 @@ def _zoned_datetime_columns(
         (position, column, codec)
         for position, (column, declared) in enumerate(zip(columns, column_types, strict=True))
         if declared is not None
-        and (codec := _zoned_datetime_type(declared, column, fragment_index)) is not None
+        and (codec := _temporal_type(declared, column, fragment_index)) is not None
     ]
 
 
-def _decode_zoned_row(
+def _decode_temporal_row(
     row: Sequence[Any],
-    datetime_columns: Sequence[_ZonedDatetimeColumn],
+    datetime_columns: Sequence[_TemporalColumn],
     fragment_index: int | None,
 ) -> tuple[Any, ...]:
     """Share lossless decoding between materialization and bounded streaming."""
     converted: list[Any] | None = None
     for position, column, codec in datetime_columns:
-        value = _decode_zoned_datetime(row[position], codec, column, fragment_index)
+        value = _decode_temporal_value(row[position], codec, column, fragment_index)
         if value is not row[position]:
             if converted is None:
                 converted = list(row)
@@ -1301,8 +1335,11 @@ def _duckdb_declared_type(
     column: str,
     fragment_index: int | None,
 ) -> str:
-    if _zoned_datetime_type(value, column, fragment_index) is not None:
-        return "TIMESTAMPTZ"
+    codec = _temporal_type(value, column, fragment_index)
+    if codec is not None:
+        if codec.kind == "date":
+            return "DATE"
+        return "TIMESTAMPTZ" if codec.zone is not None else "TIMESTAMP"
     raw = " ".join(value.strip().upper().split())
     while True:
         for wrapper in ("NULLABLE", "LOWCARDINALITY"):
@@ -1464,12 +1501,12 @@ def _load_fragment_into(
     con.execute(f"CREATE TABLE frag_{index} ({type_decls})")
     if not rows:
         return
-    datetime_columns = _zoned_datetime_columns(columns, column_types, fragment_index)
-    # Callers pass an engine-owned materialized list. Reuse aware SDK values
+    datetime_columns = _temporal_columns(columns, column_types, fragment_index)
+    # Callers pass an engine-owned materialized list. Reuse native SDK values
     # and allocate replacement tuples only for values that actually need decoding.
     if datetime_columns:
         for row_index, row in enumerate(rows):
-            rows[row_index] = _decode_zoned_row(row, datetime_columns, fragment_index)
+            rows[row_index] = _decode_temporal_row(row, datetime_columns, fragment_index)
     placeholders = ", ".join("?" for _ in columns)
     con.executemany(
         f"INSERT INTO frag_{index} ({col_idents}) VALUES ({placeholders})",
@@ -1657,7 +1694,7 @@ class AsyncEngine:
                 try:
                     row_iter = iter(adapter_result.rows)
                     self._validate_result(0, fragment, adapter_result)
-                    datetime_columns = _zoned_datetime_columns(
+                    datetime_columns = _temporal_columns(
                         adapter_result.columns, adapter_result.column_types, 0
                     )
                     if plan.merge_spec.merge_key_requirements:
@@ -1678,7 +1715,7 @@ class AsyncEngine:
                             try:
                                 row = next(row_iter)
                                 chunk.append(
-                                    _decode_zoned_row(row, datetime_columns, 0)
+                                    _decode_temporal_row(row, datetime_columns, 0)
                                     if datetime_columns
                                     else tuple(row)
                                 )

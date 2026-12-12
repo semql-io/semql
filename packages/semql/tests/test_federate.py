@@ -791,8 +791,7 @@ def test_raw_rows_supports_filtered_count_star() -> None:
 
 
 def test_raw_rows_supports_time_dimension() -> None:
-    """Raw-row mode projects the raw timestamp at the fragment and
-    buckets via ``date_trunc(grain, col)`` at merge."""
+    """Raw-row mode projects an owning-backend bucket per source occurrence."""
     catalog = _federated_catalog()
     q = SemanticQuery(
         measures=["orders.distinct_customers"],
@@ -804,14 +803,13 @@ def test_raw_rows_supports_time_dimension() -> None:
         ),
     )
     plan = compile_federated_query(q, catalog, mode="raw_rows")
-    # The merge buckets the raw timestamp — the spec carries the grain on
-    # the time dimension output (the engine renders date_trunc('day', ...)).
+    # The merge passes through the actual source bucket without reinterpreting
+    # its clock in the merge connection's timezone.
     time_out = next(d for d in plan.merge_spec.dimensions if d.output_name == "created_at_day")
-    assert time_out.time_grain == "day"
+    assert time_out.time_grain is None
     # Output column name reflects the bucketed grain.
     assert "created_at_day" in plan.columns
-    # The owning fragment retains the ordinary TimeWindow bounds, independently
-    # of the raw timestamp projected for merge-side bucketing.
+    # The owning fragment retains ordinary bounds independently of its bucket.
     primary = plan.fragments[0]
     assert "2026-01-01" in str(primary.params.values()) or "2026-01-01" in primary.sql
 

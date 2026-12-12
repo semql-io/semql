@@ -22,6 +22,7 @@ from decimal import Decimal
 from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any, Literal, LiteralString, cast
+from zoneinfo import ZoneInfo
 
 import duckdb
 import psycopg
@@ -66,7 +67,7 @@ from semql.compile import CompiledQuery, CompileError, compile_plan
 from semql.dialect import dialect_for
 from semql.errors import PlaceholderError
 from semql.logical import Predicate, apply_partition_to_plan, to_logical_plan
-from semql.model import DimTypeLiteral
+from semql.model import DimTypeLiteral, GranularityLiteral
 from semql.parse import parse_sql_statement
 from semql.spec import DecimalLiteral, FilterOp, PartitionRank, RankOrder
 from semql.unparse import query_to_sql
@@ -11979,6 +11980,8 @@ def date_window_sources(
         ("2026-01-01T00:00:00", "2026-01-01T12:00:00"),
         ("2026-01-01T12:00:00", "2026-01-03T00:00:00"),
         ("2026-01-01T00:00:00", "2026-01-02T00:00:00"),
+        ("2026-01-01T00:00:00", "2026-01-02T00:00:00.000001"),
+        ("2026-01-01T00:00:00.000001", "2026-01-03T00:00:00"),
         ("2026-01-01", "2026-01-02"),
         ("2026-01-01T00:00:00+00:00", "2026-01-01T05:00:00+05:00"),
         ("2026-01-01T05:00:00+05:00", "2026-01-01T17:00:00+05:00"),
@@ -11988,6 +11991,8 @@ def date_window_sources(
         "subday-upper",
         "subday-lower",
         "exclusive-end",
+        "microsecond-upper",
+        "microsecond-lower",
         "date-only",
         "offset-equal",
         "offset-positive",
@@ -12237,9 +12242,715 @@ def test_date_axis_window_dense_fill_uses_the_same_effective_utc_interval(
     assert compiled.columns == ["day_day", "amount", "n"]
 
 
+@pytest.mark.parametrize(
+    ("physical_type", "stamp", "window", "expected"),
+    [
+        ("Date", "1970-01-01", ("1969-12-31T23:59:59.999999", "1970-01-01T00:00:00.000001"), 17),
+        ("Date", "2149-06-06", ("2149-06-06", "2149-06-07"), 17),
+        ("Date", "2149-06-06", ("2149-06-06T00:00:00.000001", "2149-06-07"), 0),
+        ("Date32", "1900-01-01", ("1899-12-31T23:59:59.999999", "1900-01-01T00:00:00.000001"), 17),
+        ("Date32", "2299-12-31", ("2299-12-31", "2300-01-01"), 17),
+    ],
+)
+def test_clickhouse_date_window_preserves_native_range_and_microseconds(
+    backend: _Backend,
+    physical_type: str,
+    stamp: str,
+    window: tuple[str, str],
+    expected: int,
+) -> None:
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("ClickHouse native DATE representation witness")
+    table = backend.prefix + "date_precision_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (d {physical_type}, amount Int32) ENGINE=Memory")
+    backend.setup(f"INSERT INTO {table} VALUES ('{stamp}',17)")
+    cube = Cube(
+        name="calendar",
+        table=table,
+        alias="c",
+        dialect=backend.dialect,
+        time_dimensions=[TimeDimension(name="at", sql="{c}.d", type="date")],
+        dimensions=[Dimension(name="stamp", sql="{c}.d", type="date")],
+        measures=[Measure(name="amount", sql="{c}.amount", agg="sum")],
+    )
+    query = SemanticQuery(
+        measures=["calendar.amount"],
+        time_dimension=TimeWindow(dimension="calendar.at", range=window),
+    )
+    # The complete scalar bag includes ClickHouse's ordinary empty SUM identity.
+    assert Counter(
+        tuple(row.values()) for row in backend.rows(compile_query(query, {"calendar": cube}))
+    ) == Counter([(expected,)])
+    if physical_type == "Date" and expected:
+        listed = query.model_copy(
+            update={
+                "dimensions": ["calendar.stamp"],
+                "measures": [],
+                "ungrouped": True,
+                "limit": 10,
+            }
+        )
+        compiled = compile_query(listed, {"calendar": cube})
+        result = backend.rows(compiled)
+        assert result == [{"stamp": stamp}]
+        assert compiled.column_meta[0].storage_type == "date"
+
+
+@pytest.mark.parametrize("fill", [None, 0])
+@pytest.mark.parametrize("week_start", ["monday", "sunday"])
+@pytest.mark.parametrize(
+    ("grain", "stamp", "monday_bucket", "sunday_bucket"),
+    [
+        ("day", "1900-01-01", "1900-01-01", "1900-01-01"),
+        ("week", "1900-01-01", "1900-01-01", "1899-12-31"),
+        ("month", "1900-01-01", "1900-01-01", "1900-01-01"),
+        ("quarter", "1900-01-01", "1900-01-01", "1900-01-01"),
+        ("year", "1900-01-01", "1900-01-01", "1900-01-01"),
+        ("day", "2200-06-15", "2200-06-15", "2200-06-15"),
+        ("week", "2200-06-15", "2200-06-09", "2200-06-15"),
+        ("month", "2200-06-15", "2200-06-01", "2200-06-01"),
+        ("quarter", "2200-06-15", "2200-04-01", "2200-04-01"),
+        ("year", "2200-06-15", "2200-01-01", "2200-01-01"),
+        ("day", "2299-12-31", "2299-12-31", "2299-12-31"),
+        ("week", "2299-12-31", "2299-12-25", "2299-12-31"),
+        ("month", "2299-12-31", "2299-12-01", "2299-12-01"),
+        ("quarter", "2299-12-31", "2299-10-01", "2299-10-01"),
+        ("year", "2299-12-31", "2299-01-01", "2299-01-01"),
+    ],
+)
+def test_clickhouse_date32_calendar_truncation_preserves_range_before_and_after_fill(
+    backend: _Backend,
+    fill: int | None,
+    week_start: Literal["monday", "sunday"],
+    grain: str,
+    stamp: str,
+    monday_bucket: str,
+    sunday_bucket: str,
+) -> None:
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("ClickHouse Date32 native calendar range witness")
+    table = backend.prefix + "calendar32_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (occurred_on Date32, amount Int32) ENGINE=Memory")
+    backend.setup(f"INSERT INTO {table} VALUES ('{stamp}',7),('{stamp}',10)")
+    cube = Cube(
+        name="calendar",
+        table=table,
+        alias="c",
+        dialect=backend.dialect,
+        week_start=week_start,
+        timezone="America/Los_Angeles",
+        time_dimensions=[TimeDimension(name="at", sql="{c}.occurred_on", type="date")],
+        measures=[
+            Measure(name="amount", sql="{c}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+    )
+    query = SemanticQuery(
+        measures=["calendar.amount", "calendar.n"],
+        time_dimension=TimeWindow(
+            dimension="calendar.at",
+            granularity=cast(GranularityLiteral, grain),
+            range=(stamp + "T00:00:00", stamp + "T12:00:00"),
+            fill_nulls_with=fill,
+        ),
+    )
+    compiled = compile_query(query, {"calendar": cube})
+    bucket = monday_bucket if week_start == "monday" else sunday_bucket
+    assert Counter(
+        (dt.datetime.fromisoformat(row["at_" + grain]), row["amount"], row["n"])
+        for row in backend.rows(compiled)
+    ) == Counter([(dt.datetime.fromisoformat(bucket), 17, 2)])
+    assert compiled.column_meta[0].kind == "time"
+    assert compiled.column_meta[0].storage_type == "time"
+
+
+@pytest.mark.parametrize(
+    ("grain", "window", "facts", "expected"),
+    [
+        (
+            "hour",
+            ("2026-03-08T09:00:00+00:00", "2026-03-08T11:00:00+00:00"),
+            [
+                ("2026-03-08T09:30:00+00:00", 7),
+                ("2026-03-08T10:30:00+00:00", 11),
+                ("2026-03-08T10:30:00+00:00", 13),
+            ],
+            [("2026-03-08T01:00:00", 7, 1), ("2026-03-08T03:00:00", 24, 2)],
+        ),
+        (
+            "hour",
+            ("2026-11-01T08:45:00+00:00", "2026-11-01T09:00:00+00:00"),
+            [("2026-11-01T08:45:00+00:00", 17), ("2026-11-01T09:15:00+00:00", 19)],
+            [("2026-11-01T01:00:00", 17, 1)],
+        ),
+        (
+            "hour",
+            ("2026-11-01T08:00:00+00:00", "2026-11-01T10:00:00+00:00"),
+            [("2026-11-01T08:45:00+00:00", 17), ("2026-11-01T09:15:00+00:00", 19)],
+            [("2026-11-01T01:00:00", 36, 2)],
+        ),
+        (
+            "hour",
+            ("2026-11-01T08:45:00+00:00", "2026-11-01T10:15:00+00:00"),
+            [
+                ("2026-11-01T08:45:00+00:00", 17),
+                ("2026-11-01T09:15:00+00:00", 19),
+                ("2026-11-01T10:05:00+00:00", 23),
+            ],
+            [("2026-11-01T01:00:00", 36, 2), ("2026-11-01T02:00:00", 23, 1)],
+        ),
+        (
+            "hour",
+            ("2026-03-08T09:59:00+00:00", "2026-03-08T10:00:30+00:00"),
+            [("2026-03-08T10:00:15+00:00", 29)],
+            [("2026-03-08T01:00:00", 0, 0), ("2026-03-08T03:00:00", 29, 1)],
+        ),
+        (
+            "minute",
+            ("2026-03-08T09:59:00+00:00", "2026-03-08T10:01:00+00:00"),
+            [("2026-03-08T09:59:30+00:00", 7), ("2026-03-08T10:00:15+00:00", 11)],
+            [("2026-03-08T01:59:00", 7, 1), ("2026-03-08T03:00:00", 11, 1)],
+        ),
+        (
+            "second",
+            ("2026-03-08T09:59:59+00:00", "2026-03-08T10:00:01+00:00"),
+            [("2026-03-08T09:59:59.5+00:00", 7), ("2026-03-08T10:00:00.5+00:00", 11)],
+            [("2026-03-08T01:59:59", 7, 1), ("2026-03-08T03:00:00", 11, 1)],
+        ),
+        (
+            "minute",
+            ("2026-11-01T08:59:00+00:00", "2026-11-01T09:01:00+00:00"),
+            [("2026-11-01T08:59:30+00:00", 7), ("2026-11-01T09:00:15+00:00", 11)],
+            [("2026-11-01T01:59:00", 7, 1), ("2026-11-01T01:00:00", 11, 1)],
+        ),
+        (
+            "second",
+            ("2026-11-01T08:59:59+00:00", "2026-11-01T09:00:01+00:00"),
+            [("2026-11-01T08:59:59.5+00:00", 7), ("2026-11-01T09:00:00.5+00:00", 11)],
+            [("2026-11-01T01:59:59", 7, 1), ("2026-11-01T01:00:00", 11, 1)],
+        ),
+        (
+            "hour",
+            ("2026-11-01T08:45:00+00:00", "2026-11-01T08:45:00+00:00"),
+            [("2026-11-01T08:45:00+00:00", 17)],
+            [],
+        ),
+    ],
+)
+def test_named_zone_subday_dense_spine_steps_instants_through_dst(
+    backend: _Backend,
+    grain: str,
+    window: tuple[str, str],
+    facts: list[tuple[str, int]],
+    expected: list[tuple[str, int, int]],
+) -> None:
+    if backend.dialect == Dialect.CLICKHOUSE:
+        pytest.skip("PostgreSQL/DuckDB local-coordinate DST spine witness")
+    table = backend.prefix + "dst_spine_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (occurred_at TIMESTAMPTZ, amount INTEGER)")
+    values = ",".join(f"('{stamp}',{amount})" for stamp, amount in facts)
+    backend.setup(f"INSERT INTO {table} VALUES {values}")
+    cube = Cube(
+        name="events",
+        table=table,
+        alias="e",
+        dialect=backend.dialect,
+        timezone="America/Los_Angeles",
+        time_dimensions=[TimeDimension(name="at", sql="{e}.occurred_at")],
+        measures=[
+            Measure(name="amount", sql="{e}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+    )
+    query = SemanticQuery(
+        measures=["events.amount", "events.n"],
+        time_dimension=TimeWindow(
+            dimension="events.at",
+            granularity=cast(GranularityLiteral, grain),
+            range=window,
+            fill_nulls_with=0,
+        ),
+    )
+    compiled = compile_query(query, {"events": cube})
+    observed = Counter(
+        (row["at_" + grain], row["amount"], row["n"]) for row in backend.rows(compiled)
+    )
+    assert observed == Counter(
+        (dt.datetime.fromisoformat(bucket), amount, count) for bucket, amount, count in expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("window", "facts", "expected"),
+    [
+        (
+            ("2026-10-03T15:45:00+00:00", "2026-10-03T16:15:00+00:00"),
+            [("2026-10-03T15:45:00+00:00", 7), ("2026-10-03T16:05:00+00:00", 11)],
+            [("2026-10-04T02:00:00", 7, 1), ("2026-10-04T03:00:00", 11, 1)],
+        ),
+        (
+            ("2026-10-03T15:45:00+00:00", "2026-10-03T16:00:00+00:00"),
+            [("2026-10-03T15:45:00+00:00", 7), ("2026-10-03T16:05:00+00:00", 11)],
+            [("2026-10-04T02:00:00", 7, 1)],
+        ),
+        (
+            ("2026-10-03T15:45:00+00:00", "2026-10-03T15:45:00+00:00"),
+            [("2026-10-03T15:45:00+00:00", 7)],
+            [],
+        ),
+        (
+            ("2026-10-03T15:30:00+00:00", "2026-10-03T15:45:00+00:00"),
+            [("2026-10-03T15:45:00+00:00", 7)],
+            [("2026-10-04T02:00:00", 0, 0)],
+        ),
+        (
+            ("2026-04-04T14:45:00+00:00", "2026-04-04T15:15:00+00:00"),
+            [("2026-04-04T14:45:00+00:00", 7), ("2026-04-04T15:05:00+00:00", 11)],
+            [("2026-04-05T01:00:00", 18, 2)],
+        ),
+    ],
+)
+def test_lord_howe_dense_spine_excludes_out_of_window_anchors_and_keeps_partial_hours(
+    backend: _Backend,
+    window: tuple[str, str],
+    facts: list[tuple[str, int]],
+    expected: list[tuple[str, int, int]],
+) -> None:
+    if backend.dialect == Dialect.CLICKHOUSE:
+        pytest.skip("PostgreSQL/DuckDB civil-coordinate non-hour DST spine witness")
+    table = backend.prefix + "lord_howe_spine_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (occurred_at TIMESTAMPTZ, amount INTEGER)")
+    values = ",".join(f"('{stamp}',{amount})" for stamp, amount in facts)
+    backend.setup(f"INSERT INTO {table} VALUES {values}")
+    cube = Cube(
+        name="events",
+        table=table,
+        alias="e",
+        dialect=backend.dialect,
+        timezone="Australia/Lord_Howe",
+        time_dimensions=[TimeDimension(name="at", sql="{e}.occurred_at")],
+        measures=[
+            Measure(name="amount", sql="{e}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+    )
+    query = SemanticQuery(
+        measures=["events.amount", "events.n"],
+        time_dimension=TimeWindow(
+            dimension="events.at",
+            granularity="hour",
+            range=window,
+            fill_nulls_with=0,
+        ),
+    )
+    compiled = compile_query(query, {"events": cube})
+    assert Counter(
+        (row["at_hour"], row["amount"], row["n"]) for row in backend.rows(compiled)
+    ) == Counter(
+        (dt.datetime.fromisoformat(bucket), amount, count) for bucket, amount, count in expected
+    )
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("2026-10-03T15:10:00+00:00", "2026-10-03T16:20:00+00:00"),
+        ("2026-04-04T14:00:00+00:00", "2026-10-03T16:15:00+00:00"),
+    ],
+)
+def test_lord_howe_dense_spine_covers_interior_short_hours_across_offset_changes(
+    backend: _Backend, window: tuple[str, str]
+) -> None:
+    if backend.dialect == Dialect.CLICKHOUSE:
+        pytest.skip("PostgreSQL/DuckDB civil-coordinate interior DST witness")
+    table = backend.prefix + "interior_offset_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (occurred_at TIMESTAMPTZ, amount INTEGER)")
+    backend.setup(f"INSERT INTO {table} VALUES ('2026-10-03T15:45:00+00:00',7)")
+    cube = Cube(
+        name="events",
+        table=table,
+        alias="e",
+        dialect=backend.dialect,
+        timezone="Australia/Lord_Howe",
+        time_dimensions=[TimeDimension(name="at", sql="{e}.occurred_at")],
+        measures=[
+            Measure(name="amount", sql="{e}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+    )
+    query = SemanticQuery(
+        measures=["events.amount", "events.n"],
+        time_dimension=TimeWindow(
+            dimension="events.at", granularity="hour", range=window, fill_nulls_with=0
+        ),
+    )
+    compiled = compile_query(query, {"events": cube})
+    # Independent finite calendar oracle for Lord Howe's two half-hour
+    # seasonal changes: enumerate half-hour instants, not SQL's adaptive
+    # offset-interval refinement. Check every empty bucket and full bag.
+    cursor = dt.datetime.fromisoformat(window[0])
+    end = dt.datetime.fromisoformat(window[1])
+    owner_clock = ZoneInfo("Australia/Lord_Howe")
+    labels: set[dt.datetime] = set()
+    while cursor < end:
+        labels.add(
+            cursor.astimezone(owner_clock).replace(tzinfo=None, minute=0, second=0, microsecond=0)
+        )
+        cursor += dt.timedelta(minutes=30)
+    labels.add(
+        (end - dt.timedelta(microseconds=1))
+        .astimezone(owner_clock)
+        .replace(tzinfo=None, minute=0, second=0, microsecond=0)
+    )
+    nonempty = dt.datetime(2026, 10, 4, 2)
+    expected = Counter(
+        (label, 7 if label == nonempty else 0, 1 if label == nonempty else 0) for label in labels
+    )
+    assert (
+        Counter((row["at_hour"], row["amount"], row["n"]) for row in backend.rows(compiled))
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("window", "expected"),
+    [
+        (
+            ("2018-05-04T14:00:00+00:00", "2018-05-04T16:00:00+00:00"),
+            [
+                (dt.datetime(2018, 5, 4, 22), 0, 0),
+                (dt.datetime(2018, 5, 4, 23), 7, 1),
+                (dt.datetime(2018, 5, 5), 0, 0),
+            ],
+        ),
+        (
+            ("2018-05-04T14:00:00+00:00", "2018-05-04T15:00:00+00:00"),
+            [(dt.datetime(2018, 5, 4, 22), 0, 0), (dt.datetime(2018, 5, 4, 23), 7, 1)],
+        ),
+        (("2018-05-04T15:00:00+00:00", "2018-05-04T15:00:00+00:00"), []),
+    ],
+)
+def test_pyongyang_dense_spine_observes_transition_at_coarse_upper_boundary(
+    backend: _Backend, window: tuple[str, str], expected: list[tuple[dt.datetime, int, int]]
+) -> None:
+    if backend.dialect == Dialect.CLICKHOUSE:
+        pytest.skip("PostgreSQL/DuckDB civil-coordinate upper-boundary transition witness")
+    table = backend.prefix + "boundary_offset_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (occurred_at TIMESTAMPTZ, amount INTEGER)")
+    backend.setup(f"INSERT INTO {table} VALUES ('2018-05-04T14:45:00+00:00',7)")
+    cube = Cube(
+        name="events",
+        table=table,
+        alias="e",
+        dialect=backend.dialect,
+        timezone="Asia/Pyongyang",
+        time_dimensions=[TimeDimension(name="at", sql="{e}.occurred_at")],
+        measures=[
+            Measure(name="amount", sql="{e}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+    )
+    query = SemanticQuery(
+        measures=["events.amount", "events.n"],
+        time_dimension=TimeWindow(
+            dimension="events.at", granularity="hour", range=window, fill_nulls_with=0
+        ),
+    )
+    compiled = compile_query(query, {"events": cube})
+    assert Counter(
+        (row["at_hour"], row["amount"], row["n"]) for row in backend.rows(compiled)
+    ) == Counter(expected)
+
+
+@pytest.mark.parametrize("precision", [0, 3, 6])
+@pytest.mark.parametrize("empty", [False, True])
+def test_native_clickhouse_civil_temporal_json_plan_crosses_materialization_and_streams(
+    backend: _Backend, precision: int, empty: bool
+) -> None:
+    from semql.federate import FederatedPlan
+
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("Native ClickHouse DateTime64/Date32 to DuckDB boundary witness")
+    table = backend.prefix + "civil_codecs_" + uuid.uuid4().hex
+    backend.setup(
+        f"CREATE TABLE {table} "
+        f"(occurred_at Nullable(DateTime64({precision})), occurred_on Nullable(Date32)) "
+        "ENGINE=Memory"
+    )
+    fraction = "123456"[:precision]
+    stamp = "2200-06-15 12:34:56" + ("." + fraction if fraction else "")
+    if not empty:
+        backend.setup(f"INSERT INTO {table} VALUES ('{stamp}','2299-12-31'),(NULL,NULL)")
+    cube = Cube(
+        name="clocks",
+        table=table,
+        alias="c",
+        dialect=Dialect.CLICKHOUSE,
+        dimensions=[
+            Dimension(name="at", sql="{c}.occurred_at", type="time"),
+            Dimension(name="day", sql="{c}.occurred_on", type="date"),
+        ],
+    )
+    plan = compile_federated_query(
+        SemanticQuery(dimensions=["clocks.at", "clocks.day"]), {"clocks": cube}
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    expected: Counter[tuple[object, ...]] = Counter()
+    if not empty:
+        expected.update(
+            [
+                (
+                    dt.datetime(
+                        2200,
+                        6,
+                        15,
+                        12,
+                        34,
+                        56,
+                        microsecond=int(fraction.ljust(6, "0")),
+                    ),
+                    dt.date(2299, 12, 31),
+                ),
+                (None, None),
+            ]
+        )
+    engine = Engine(
+        adapters={Dialect.CLICKHOUSE: backend.adapter}, merge_engine=DuckDBMergeEngine()
+    )
+    assert Counter(engine.run(restored).rows) == expected
+    stream = engine.iter_rows(restored)
+    try:
+        assert (
+            Counter(tuple(row[column] for column in restored.columns) for row in stream) == expected
+        )
+    finally:
+        stream.close()
+
+    async def drive() -> None:
+        async_engine = AsyncEngine(adapters={Dialect.CLICKHOUSE: to_async_adapter(backend.adapter)})
+        assert Counter((await async_engine.run(restored)).rows) == expected
+        chunks = async_engine.iter_run(restored, chunk_rows=1)
+        try:
+            assert Counter([row async for chunk in chunks for row in chunk]) == expected
+        finally:
+            await chunks.aclose()
+
+    asyncio.run(drive())
+    assert restored.column_meta[0].storage_type == "time"
+    assert restored.column_meta[1].storage_type == "date"
+
+
+@pytest.mark.parametrize("grain", ["day", "week", "month"])
+def test_clickhouse_dense_date_high_boundary_does_not_wrap_datetime_or_date(
+    backend: _Backend, grain: str
+) -> None:
+    if backend.dialect != Dialect.CLICKHOUSE:
+        pytest.skip("ClickHouse high DATE range witness")
+    table = backend.prefix + "dense_high_date_" + uuid.uuid4().hex
+    backend.setup(f"CREATE TABLE {table} (d Date, amount Int32) ENGINE=Memory")
+    backend.setup(f"INSERT INTO {table} VALUES ('2149-06-06',17)")
+    cube = Cube(
+        name="calendar",
+        table=table,
+        alias="c",
+        dialect=backend.dialect,
+        week_start="monday",
+        time_dimensions=[TimeDimension(name="at", sql="{c}.d", type="date")],
+        measures=[Measure(name="amount", sql="{c}.amount", agg="sum")],
+    )
+    query = SemanticQuery(
+        measures=["calendar.amount"],
+        time_dimension=TimeWindow(
+            dimension="calendar.at",
+            granularity=cast(GranularityLiteral, grain),
+            range=("2149-06-06", "2149-06-07"),
+            fill_nulls_with=0,
+        ),
+    )
+    compiled = compile_query(query, {"calendar": cube})
+    bucket = {"day": "2149-06-06", "week": "2149-06-02", "month": "2149-06-01"}[grain]
+    rows = backend.rows(compiled)
+    assert Counter(
+        (dt.datetime.fromisoformat(row["at_" + grain]), row["amount"]) for row in rows
+    ) == Counter([(dt.datetime.fromisoformat(bucket), 17)])
+
+
+@pytest.mark.parametrize("week_start", ["monday", "sunday"])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.parametrize("grain", ["week", "month"])
+def test_date_dense_spine_matches_owning_calendar_and_empty_half_open_interval(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+    week_start: str,
+    empty: bool,
+    populated: bool,
+    grain: str,
+) -> None:
+    native, _, _ = date_window_sources
+    cube = native["date_window_facts"].model_copy(update={"week_start": week_start})
+    # January 1-3 facts total 10+15+20+90+70=205; the hidden 500 is excluded.
+    # The range begins/ends inside a week/month, not at a bucket boundary.
+    window = ("2026-01-01T00:00:00", "2026-01-04T12:00:00")
+    if empty:
+        window = ("2026-01-02T12:00:00", "2026-01-02T12:00:00")
+    query = SemanticQuery(
+        measures=["date_window_facts.amount", "date_window_facts.n"],
+        filters=[Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])],
+        time_dimension=TimeWindow(
+            dimension="date_window_facts.day",
+            granularity=cast(GranularityLiteral, grain),
+            range=window,
+            fill_nulls_with=0,
+        ),
+    )
+    if not populated:
+        query = query.model_copy(
+            update={
+                "filters": [
+                    *query.filters,
+                    Filter(dimension="date_window_facts.id", op="eq", values=[-1]),
+                ]
+            }
+        )
+    compiled = compile_query(
+        query,
+        {cube.name: cube},
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+    )
+    expected: list[tuple[dt.datetime, int, int]]
+    if empty:
+        expected = []
+    elif grain == "month":
+        expected = [(dt.datetime(2026, 1, 1), 205, 5)]
+    elif week_start == "monday":
+        expected = [(dt.datetime(2025, 12, 29), 205, 5)]
+    else:
+        expected = [
+            (dt.datetime(2025, 12, 28), 205, 5),
+            (dt.datetime(2026, 1, 4), 0, 0),
+        ]
+    if not populated:
+        expected = [(bucket, 0, 0) for bucket, _, _ in expected]
+    actual: Counter[tuple[object, ...]] = Counter()
+    for row in backend.rows(compiled):
+        value = row["day_" + grain]
+        bucket = dt.datetime.fromisoformat(value) if isinstance(value, str) else value
+        assert isinstance(bucket, dt.datetime) and bucket.tzinfo is None
+        actual[(bucket, row["amount"], row["n"])] += 1
+    assert actual == Counter(expected)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("week_start", ["monday", "sunday"])
+@pytest.mark.parametrize("grain", ["day", "week"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_raw_bucket_clock_keeps_duplicate_bags_selected_instants_and_null_lookup(
+    backend: _Backend,
+    multiplying_lookup: Cube,
+    mode: str,
+    week_start: str,
+    grain: str,
+    empty: bool,
+) -> None:
+    from semql.federate import FederatedPlan, FederationMode
+
+    clock_sql = (
+        "CASE WHEN {l}.id = 3 THEN NULL ELSE " + _utc_time_expression(backend.dialect, "l") + " END"
+    )
+    lookup = multiplying_lookup.model_copy(
+        update={
+            "timezone": "America/Los_Angeles",
+            "week_start": week_start,
+            "dimensions": [
+                *multiplying_lookup.dimensions,
+                Dimension(name="stamp", sql=clock_sql, type="time"),
+            ],
+            "time_dimensions": [
+                TimeDimension(name="at", sql=clock_sql, display_name="Owning Clock")
+            ],
+        }
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE bag_facts (id INTEGER, amount DOUBLE)")
+        if not empty:
+            connection.execute("INSERT INTO bag_facts VALUES (1,10),(2,40),(3,70),(99,90)")
+        query = SemanticQuery(
+            dimensions=["bag_lookup.stamp"],
+            aliases={"instant": "bag_lookup.stamp", "bucket": "bag_lookup.at"},
+            measures=["bag_facts.amount", "bag_facts.n", "bag_facts.mean"],
+            time_dimension=TimeWindow(
+                dimension="bag_lookup.at",
+                granularity=cast(GranularityLiteral, grain),
+                range=("2026-01-01", "2026-01-03"),
+            ),
+        )
+        plan = compile_federated_query(
+            query,
+            {"bag_facts": _bag_facts_cube(), "bag_lookup": lookup},
+            mode=cast(FederationMode, mode),
+        )
+        engine = Engine(
+            adapters={Dialect.DUCKDB: DuckDBAdapter(connection), backend.dialect: backend.adapter},
+            merge_engine=DuckDBMergeEngine(),
+        )
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        result = engine.run(restored)
+        expected: Counter[tuple[object, ...]] = Counter()
+        if not empty:
+            bucket_day = (
+                "2026-01-01"
+                if grain == "day"
+                else "2025-12-29"
+                if week_start == "monday"
+                else "2025-12-28"
+            )
+            expected = Counter(
+                [
+                    (dt.datetime(2026, 1, 1, 23, 30, tzinfo=dt.UTC), bucket_day, 20, 2, 10),
+                    (dt.datetime(2026, 1, 2, 0, 30, tzinfo=dt.UTC), bucket_day, 80, 2, 40),
+                    (None, None, 160, 2, 80),
+                ]
+            )
+        observed: Counter[tuple[object, ...]] = Counter()
+        for instant, bucket, amount, count, mean in result.rows:
+            if instant is not None:
+                assert isinstance(instant, dt.datetime) and instant.tzinfo is not None
+                instant = instant.astimezone(dt.UTC)
+            if bucket is not None:
+                assert isinstance(bucket, (dt.date, dt.datetime))
+                if isinstance(bucket, dt.datetime) and bucket.tzinfo is not None:
+                    from zoneinfo import ZoneInfo
+
+                    bucket = bucket.astimezone(ZoneInfo("America/Los_Angeles"))
+                bucket = (
+                    bucket.date().isoformat()
+                    if isinstance(bucket, dt.datetime)
+                    else bucket.isoformat()
+                )
+            observed[(instant, bucket, amount, count, mean)] += 1
+        assert observed == expected
+        assert result.columns == ["instant", "bucket", "amount", "n", "mean"]
+        assert result.column_meta[1].display_name == "Owning Clock"
+        assert result.analysis.result is not None
+        assert result.analysis.result.time_policy is not None
+        assert result.analysis.result.time_policy.timezone == "America/Los_Angeles"
+        assert result.analysis.result.time_policy.week_start == (
+            week_start if grain == "week" else None
+        )
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        ("2026-01-02", "2026-01-03T00:00:00+00:00"),
+        ("2026-01-02T05:00:00+05:00", "2026-01-02T19:00:00-05:00"),
+    ],
+)
 def test_date_axis_window_compare_normalizes_each_actual_effective_period(
     backend: _Backend,
     date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+    current: tuple[str, str],
 ) -> None:
     native, _local, _engine = date_window_sources
     compiled = compile_query(
@@ -12249,7 +12960,7 @@ def test_date_axis_window_compare_normalizes_each_actual_effective_period(
             time_dimension=TimeWindow(
                 dimension="date_window_facts.day",
                 granularity="day",
-                range=("2026-01-01T19:00:00-05:00", "2026-01-02T19:00:00-05:00"),
+                range=current,
             ),
             compare=CompareWindow(mode="previous_period"),
         ),
@@ -12278,6 +12989,32 @@ def test_date_axis_window_compare_normalizes_each_actual_effective_period(
             (dt.datetime(2026, 1, 1), None, 95, -95, None),
         ]
     )
+
+
+def test_previous_period_equal_instants_in_different_offsets_is_empty(
+    backend: _Backend,
+    date_window_sources: tuple[dict[str, Cube], dict[str, Cube], Engine],
+) -> None:
+    native, _, _ = date_window_sources
+    query = SemanticQuery(
+        measures=["date_window_facts.amount"],
+        filters=[Filter(dimension="date_window_facts.tenant", op="eq", values=["visible"])],
+        time_dimension=TimeWindow(
+            dimension="date_window_facts.day",
+            granularity="week",
+            range=("2026-01-02T00:00:00+00:00", "2026-01-02T05:00:00+05:00"),
+        ),
+        compare=CompareWindow(mode="previous_period"),
+    )
+    for compiled in (
+        compile_query(query, native, viewer=AuthContext(viewer_id="reader", roles=["reader"])),
+        compile_plan(
+            to_logical_plan(query, native),
+            native,
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        ),
+    ):
+        assert backend.rows(compiled) == []
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])

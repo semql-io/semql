@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections import Counter
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any, Literal
@@ -28,13 +29,13 @@ from semql_engine import AdapterResult, DuckDBMergeEngine, Engine
 from semql_engine.merge import render_merge_sql
 
 
-def _clock_plan() -> Any:
+def _clock_plan(*, calendar: bool = False) -> Any:
     cube = Cube(
         name="clocks",
         table="clocks",
         alias="c",
         dialect=Dialect.DUCKDB,
-        dimensions=[Dimension(name="at", sql="{c}.at", type="time")],
+        dimensions=[Dimension(name="at", sql="{c}.at", type="date" if calendar else "time")],
     )
     return compile_federated_query(
         SemanticQuery(dimensions=["clocks.at"]),
@@ -147,6 +148,122 @@ def test_zoned_temporal_values_without_a_lossless_instant_refuse(
     assert error.value.reason == reason
 
 
+@pytest.mark.parametrize("precision", range(7))
+@pytest.mark.parametrize("sdk", [False, True])
+def test_unzoned_datetime64_materializes_exact_naive_coordinates(precision: int, sdk: bool) -> None:
+    fraction = "123456"[:precision]
+    expected = dt.datetime(2200, 6, 15, 12, 34, 56, microsecond=int(fraction.ljust(6, "0")))
+    value = expected if sdk else "2200-06-15 12:34:56" + ("." + fraction if fraction else "")
+    result = DuckDBMergeEngine().merge(
+        [
+            AdapterResult(
+                columns=["at"],
+                rows=[(value,), (None,)],
+                column_types=[f"DateTime64({precision})"],
+            )
+        ],
+        _clock_plan().merge_spec,
+    )
+    assert Counter(result.rows) == Counter([(expected,), (None,)])
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        "DateTime64(0)",
+        "DateTime64(6)",
+        "Nullable(DateTime64(6))",
+        "LowCardinality(Nullable(DateTime64(6)))",
+        "Date32",
+        "Nullable(LowCardinality(Date32))",
+    ],
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_declared_civil_temporal_schema_survives_empty_and_null_results(
+    declared: str, empty: bool
+) -> None:
+    result = DuckDBMergeEngine().merge(
+        [AdapterResult(columns=["at"], rows=[] if empty else [(None,)], column_types=[declared])],
+        _clock_plan(calendar="Date32" in declared).merge_spec,
+    )
+    assert list(result.rows) == ([] if empty else [(None,)])
+
+
+@pytest.mark.parametrize("sdk", [False, True])
+def test_date32_materializes_as_dates_without_calendar_range_narrowing(sdk: bool) -> None:
+    expected = [dt.date(1900, 1, 1), dt.date(2299, 12, 31)]
+    values = expected if sdk else [value.isoformat() for value in expected]
+    result = DuckDBMergeEngine().merge(
+        [
+            AdapterResult(
+                columns=["at"],
+                rows=[(value,) for value in values] + [(None,)],
+                column_types=["LowCardinality(Nullable(Date32))"],
+            )
+        ],
+        _clock_plan(calendar=True).merge_spec,
+    )
+    assert Counter(result.rows) == Counter([(value,) for value in expected] + [(None,)])
+
+
+@pytest.mark.parametrize(
+    ("declared", "value"),
+    [
+        ("DateTime64(0)", "2026-01-01 00:00:00.1"),
+        ("DateTime64(3)", "2026-01-01 00:00:00.1234567"),
+        ("DateTime64(6)", "2026-01-01 00:00:00.1234567"),
+        ("DateTime64(0)", dt.datetime(2026, 1, 1, microsecond=1)),
+        ("DateTime64(6)", "2026-01-01T00:00:00+00:00"),
+        ("DateTime64(6)", dt.datetime(2026, 1, 1, tzinfo=dt.UTC)),
+        ("DateTime64(6)", "private-invalid-timestamp"),
+        ("Date32", "private-invalid-date"),
+        ("Date32", "2026-01-01T00:00:00"),
+        ("Date32", dt.datetime(2026, 1, 1, 12)),
+    ],
+)
+def test_civil_temporal_cells_refuse_precision_loss_or_timezone_erasure(
+    declared: str, value: object
+) -> None:
+    with pytest.raises(ContractError) as error:
+        DuckDBMergeEngine().merge(
+            [AdapterResult(columns=["at"], rows=[(value,)], column_types=[declared])],
+            _clock_plan(calendar="Date32" in declared).merge_spec,
+        )
+    assert error.value.reason == "physical_schema_incompatible"
+    assert "private-invalid" not in str(error.value)
+    assert "private-invalid" not in json.dumps(error.value.to_public_payload())
+
+
+@pytest.mark.parametrize(
+    "declared",
+    ["DateTime64(7)", "Nullable(DateTime64(9))", "LowCardinality(Nullable(DateTime64(8)))"],
+)
+@pytest.mark.parametrize("rows", [[], [(None,)], [("2026-01-01 00:00:00.000000001",)]])
+def test_unzoned_datetime64_unsupported_precision_refuses_even_without_values(
+    declared: str, rows: list[tuple[object, ...]]
+) -> None:
+    with pytest.raises(ContractError) as error:
+        DuckDBMergeEngine().merge(
+            [AdapterResult(columns=["at"], rows=rows, column_types=[declared])],
+            _clock_plan().merge_spec,
+        )
+    assert error.value.reason == "physical_schema_unsupported"
+
+
+def test_unzoned_datetime64_accepts_only_lossless_extra_zero_fraction_digits() -> None:
+    result = DuckDBMergeEngine().merge(
+        [
+            AdapterResult(
+                columns=["at"],
+                rows=[("2200-06-15 12:34:56.1230000",)],
+                column_types=["LowCardinality(Nullable(DateTime64(3)))"],
+            )
+        ],
+        _clock_plan().merge_spec,
+    )
+    assert list(result.rows) == [(dt.datetime(2200, 6, 15, 12, 34, 56, microsecond=123000),)]
+
+
 def _plan() -> Any:
     cube = Cube(
         name="orders",
@@ -213,6 +330,62 @@ class _Merge:
     def merge(self, fragment_results: list[AdapterResult], spec: Any) -> AdapterResult:
         self.calls += 1
         return AdapterResult(columns=self.columns, rows=[])
+
+
+@pytest.mark.parametrize(
+    ("declared", "values", "expected"),
+    [
+        (
+            "Nullable(DateTime64(6))",
+            [("2200-06-15 12:34:56.123456",), (None,)],
+            [(dt.datetime(2200, 6, 15, 12, 34, 56, microsecond=123456),), (None,)],
+        ),
+        (
+            "Nullable(Date32)",
+            [("2299-12-31",), (None,)],
+            [(dt.date(2299, 12, 31),), (None,)],
+        ),
+    ],
+)
+def test_civil_temporal_json_plans_match_sync_materialization_and_streaming(
+    declared: str, values: list[tuple[object, ...]], expected: list[tuple[object, ...]]
+) -> None:
+    plan = _clock_plan(calendar="Date32" in declared)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    adapter = _Rows(["at"], values)
+    adapter.column_types = [declared]
+    engine = Engine(adapters={Dialect.DUCKDB: adapter}, merge_engine=DuckDBMergeEngine())
+    assert Counter(engine.run(restored).rows) == Counter(expected)
+    stream = engine.iter_rows(restored)
+    try:
+        assert Counter((row["at"],) for row in stream) == Counter(expected)
+    finally:
+        stream.close()
+
+
+@pytest.mark.parametrize(
+    ("declared", "sdk"),
+    [
+        ("DateTime64(6)", dt.datetime(2200, 6, 15, microsecond=123456)),
+        ("Nullable(Date32)", dt.date(2299, 12, 31)),
+    ],
+)
+def test_civil_temporal_merge_keys_compare_http_and_sdk_values_losslessly(
+    declared: str, sdk: dt.date
+) -> None:
+    plan = _clock_plan(calendar="Date32" in declared)
+    plan = replace(
+        plan,
+        merge_spec=replace(
+            plan.merge_spec,
+            merge_key_requirements=(MergeKeyRequirement(0, ("at",)),),
+        ),
+    )
+    adapter = _Rows(["at"], [(sdk.isoformat(),), (sdk,)])
+    adapter.column_types = [declared]
+    with pytest.raises(ContractError) as error:
+        Engine(adapters={Dialect.DUCKDB: adapter}).run(plan)
+    assert error.value.reason == "merge_key_uniqueness_violation"
 
 
 def test_zoned_merge_keys_detect_equal_instants_across_http_and_sdk_codecs() -> None:
