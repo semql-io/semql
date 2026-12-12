@@ -2572,7 +2572,7 @@ def _validate_federated_aliases(q: SemanticQuery, resolved: _ResolvedFields) -> 
         for cube, field in [*resolved.dim_fields, *resolved.measure_fields]
     }
     if q.time_dimension is not None and not q.ungrouped and resolved.time_dim is not None:
-        time_name = resolved.time_dim.name
+        time_name = resolved.time_output_name or resolved.time_dim.name
         if q.time_dimension.granularity is not None:
             time_name += f"_{q.time_dimension.granularity}"
         base_names.add(time_name)

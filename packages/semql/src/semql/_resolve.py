@@ -245,6 +245,8 @@ class _ResolvedFields:
     # emitted as output columns, yet still feed the fan-out guard — a
     # cross-cube operand that fans out must be refused like any measure.
     derived_operand_fields: list[tuple[Cube, Measure]]
+    # A view-local label names the output, never the owning time declaration.
+    time_output_name: str | None = None
 
 
 def walk_where_leaves(expr: BoolExpr | Filter) -> list[Filter]:
@@ -278,9 +280,9 @@ def _make_view_resolver(
     """Build the per-call view-aware resolver.
 
     Rewrites `view.local_name` references to the underlying
-    `cube.field` BUT re-aliases the returned field so the SELECT
-    output column uses the view's local name (not the underlying
-    field name)."""
+    `cube.field` and re-aliases selectable measures/dimensions to the
+    view-local output name. Time declarations retain canonical identity;
+    the time-window resolver carries their output label separately."""
 
     def _resolve(
         qualified: str,
@@ -296,6 +298,10 @@ def _make_view_resolver(
                         f"Known fields on this view: {sorted(view.fields)}."
                     )
                 cube, fld = resolve_field(view.fields[local], catalog)
+                # Time fields also define routing and population identity.
+                # Their view label is output metadata, not a declaration.
+                if isinstance(fld, TimeDimension):
+                    return cube, fld
                 return cube, fld.model_copy(update={"name": local})
         return resolve_field(qualified, catalog)
 
@@ -402,10 +408,16 @@ def walk_query_fields(
 
     time_cube: Cube | None = None
     time_dim: TimeDimension | None = None
+    time_output_name: str | None = None
     if q.time_dimension is not None:
         tref = q.time_dimension.dimension
+        output_name: str | None = None
         try:
             tcube, tfld = resolve_with_views(tref)
+            output_name = tfld.name
+            owner, local = split(tref)
+            if views_map and owner in views_map:
+                output_name = local
         except Exception as exc:
             diagnostics.append(_diagnostic_from_resolve_exc(tref, exc))
             tcube, tfld = None, None
@@ -436,6 +448,7 @@ def walk_query_fields(
                 )
             else:
                 time_cube, time_dim = tcube, tfld
+                time_output_name = output_name
 
     touched: list[Cube] = []
     for c, _ in [*measure_fields, *dim_fields]:
@@ -611,6 +624,7 @@ def walk_query_fields(
         segment_resolutions=segment_resolutions,
         touched=touched,
         derived_operand_fields=derived_operand_fields,
+        time_output_name=time_output_name,
     )
     return resolved, diagnostics
 

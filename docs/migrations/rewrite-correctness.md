@@ -36,6 +36,26 @@ TimeWindows filter rows without adding a bucket column, matching native SQL
 and semantic analysis; internal fragments of grouped queries still preserve
 their requested time buckets.
 
+## Physical-source time windows
+
+Source pruning applies only when the window resolves to that cube's declared
+routing time dimension. A different time dimension or another cube's window
+still filters its own rows without pruning unrelated sources. Comparisons retain
+sources for both effective periods, including when one or both periods are empty.
+
+View time names retain their projected output names, ordering and ranking across
+direct compilation and logical-plan round-trips, while semantic analysis records
+the underlying canonical time axis. Unused catalog expressions can reference
+other visible cubes without introducing joins or unused parameter bindings.
+Physical table templates remain context-only; cube aliases cannot redirect them.
+
+Native ordering resolves accepted output aliases to the columns actually
+returned, including when multiple alias names target the same selected field.
+Comparison names must be unique across dimensions, time and generated measure
+facets; conflicting aliases now fail compilation. Canonical dimension names and
+unambiguous synonyms remain valid comparison order references. SQL ordering and
+semantic analysis use the same resolved comparison output coordinate.
+
 ## Predicate and authorization contracts
 
 Automatic semi-join planning now requires the same predicate-equivalence and

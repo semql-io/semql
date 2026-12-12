@@ -46,6 +46,7 @@ from semql import (
     SemanticQuery,
     TimeDimension,
     TimeWindow,
+    View,
     compare_analysis,
     compile_federated_query,
     compile_query,
@@ -61,7 +62,8 @@ from semql.cohort import (
 )
 from semql.compile import CompiledQuery, CompileError, compile_plan
 from semql.dialect import dialect_for
-from semql.logical import Predicate, to_logical_plan
+from semql.errors import PlaceholderError
+from semql.logical import Predicate, apply_partition_to_plan, to_logical_plan
 from semql.model import DimTypeLiteral
 from semql.parse import parse_sql_statement
 from semql.spec import DecimalLiteral, FilterOp, PartitionRank, RankOrder
@@ -4665,6 +4667,1121 @@ def test_fully_pruned_foreign_sources_preserve_schema_and_unmatched_rows(
     assert Counter({int(row["id"]): int(row["n"]) for row in rows}) == Counter([1, 1, 2, 3, 4, 5])
     assert sum(int(row["amount"]) for row in rows) == 150
     assert all(row["tier"] is None for row in rows)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("outside_sources", [False, True])
+@pytest.mark.parametrize("foreign_alias", ["r", "c"])
+@pytest.mark.parametrize("declaration", ["segment", "filter", "computed", "hidden-segment"])
+def test_physical_discovery_recognizes_inactive_foreign_catalog_only_for_parsing(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    outside_sources: bool,
+    foreign_alias: str,
+    declaration: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = physical_residual_sources
+    catalog = dict(original)
+    customers = catalog["customers"]
+    unused_sql = "{c}.active >= {rates}.required_priority + COALESCE({ctx.unused}, 0)"
+    changes: dict[str, Any]
+    if declaration in ("segment", "hidden-segment"):
+        changes = {"segments": [Segment(name="unused", sql=unused_sql)]}
+    elif declaration == "filter":
+        changes = {
+            "measures": [
+                *customers.measures,
+                Measure(name="unused", sql="{c}.id", agg="sum", filter=unused_sql),
+            ]
+        }
+    else:
+        changes = {
+            "dimensions": [
+                *customers.dimensions,
+                Dimension(name="unused", sql=unused_sql, type="bool"),
+            ]
+        }
+    catalog["customers"] = customers.model_copy(update=changes)
+    # Deliberately no backing table/foreign input column exists. Visibility
+    # permits discovery only, never a new emitted dependency or authorization.
+    catalog["rates"] = Cube(
+        name="rates",
+        alias=foreign_alias,
+        dialect=Dialect.DUCKDB,
+        table="rates_must_not_be_scanned",
+        required_roles=["admin"] if declaration == "hidden-segment" else [],
+        dimensions=[
+            Dimension(name="required_priority", sql="{rates}.required_priority", type="number")
+        ],
+    )
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    query = SemanticQuery(
+        dimensions=["residual_facts.id", "customers.region"],
+        measures=["residual_facts.amount", "residual_facts.n"],
+        time_dimension=(
+            TimeWindow(
+                dimension="customers.created_at",
+                granularity="day",
+                range=("2028-01-01", "2028-02-01"),
+            )
+            if outside_sources
+            else None
+        ),
+    )
+    if outside_sources:
+        catalog["customers"] = catalog["customers"].model_copy(
+            update={
+                "physical_sources": [
+                    source.model_copy(update={"range_end": "2027-01-01"})
+                    if source.name == "current"
+                    else source
+                    for source in customers.physical_sources
+                ]
+            }
+        )
+    viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
+    if declaration == "hidden-segment":
+        with pytest.raises(PlaceholderError):
+            compile_federated_query(
+                query,
+                catalog,
+                viewer=viewer,
+                scope_fns={"owned": owned},
+                mode=cast(FederationMode, mode),
+            )
+        return
+    native = compile_query(
+        SemanticQuery(
+            dimensions=["customers.id", "customers.region"],
+            time_dimension=query.time_dimension,
+        ),
+        catalog,
+        viewer=viewer,
+        scope_fns={"owned": owned},
+    )
+    assert Counter(tuple(row.values()) for row in backend.rows(native)) == Counter(
+        [] if outside_sources else [(10, "Shared"), (11, "Shared")]
+    )
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=viewer,
+        scope_fns={"owned": owned},
+        mode=cast(FederationMode, mode),
+    )
+    foreign = next(fragment for fragment in plan.fragments if fragment.dialect == backend.dialect)
+    assert foreign.physical_sources_hit == (() if outside_sources else ("archive", "current"))
+    assert "required_priority" not in foreign.sql
+    assert "rates_must_not_be_scanned" not in foreign.sql
+    scanned = backend.adapter.execute(foreign.sql, foreign.params)
+    key = scanned.columns.index("id")
+    assert Counter(int(row[key]) for row in scanned.rows) == Counter(
+        [] if outside_sources else [10, 11]
+    )
+    result = engine.run(plan)
+    rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+    columns = ["id", "region", *(["created_at_day"] if outside_sources else []), "amount", "n"]
+    assert result.columns == columns
+    expected = (
+        [
+            (1, None, None, 10, 2),
+            (2, None, None, 20, 1),
+            (3, None, None, 30, 1),
+            (4, None, None, 40, 1),
+            (5, None, None, 50, 1),
+        ]
+        if outside_sources
+        else [
+            (1, "Shared", 10, 2),
+            (2, "Shared", 20, 1),
+            (3, None, 30, 1),
+            (4, None, 40, 1),
+            (5, None, 50, 1),
+        ]
+    )
+    assert Counter(tuple(row[column] for column in columns) for row in rows) == Counter(expected)
+    assert sum(row["amount"] for row in rows) == 150
+    # Oracle reads the original mapped columns and explicitly owns its
+    # authorization/window placement; it does not reuse compiler fragments.
+    arms = [
+        f"SELECT {prefix}_id AS id, {prefix}_region AS region "
+        f"FROM {backend.prefix}residual_{name} "
+        f"WHERE {prefix}_tenant = 'acme' AND {prefix}_owner = 'reader' "
+        f"AND {prefix}_active = 1"
+        + (
+            f" AND {prefix}_created_at >= '2028-01-01' AND {prefix}_created_at < '2028-02-01'"
+            if outside_sources
+            else ""
+        )
+        for name, prefix in (("archive", "a"), ("current", "b"))
+    ]
+    oracle = backend.adapter.execute(
+        "SELECT f.id, c.region, SUM(f.amount), COUNT(*) "
+        f"FROM {backend.prefix}residual_facts f LEFT JOIN ("
+        + " UNION ALL ".join(arms)
+        + ") c ON f.customer_id = c.id GROUP BY f.id, c.region",
+        {},
+    )
+    assert Counter((row[0], row[1], row[-2], row[-1]) for row in expected) == Counter(oracle.rows)
+
+
+@pytest.mark.parametrize("mode", ["native", "distributive", "raw_rows"])
+@pytest.mark.parametrize("axis", ["other-cube", "other-axis", "routing"])
+def test_physical_windows_prune_only_their_own_routing_axis(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    mode: str,
+    axis: str,
+) -> None:
+    from semql.federate import FederationMode
+
+    original, engine = physical_residual_sources
+    catalog = dict(original)
+    facts = catalog["residual_facts"]
+    catalog["residual_facts"] = facts.model_copy(
+        update={
+            "time_dimensions": [
+                TimeDimension(
+                    name="placed_at",
+                    sql="CASE WHEN {f}.id IN (1, 2) THEN CAST('2026-01-15' AS TIMESTAMP) "
+                    "ELSE CAST('2026-02-01' AS TIMESTAMP) END",
+                )
+            ]
+        }
+    )
+    customers = catalog["customers"]
+    catalog["customers"] = customers.model_copy(
+        update={
+            "time_dimensions": [
+                *customers.time_dimensions,
+                TimeDimension(name="renewed_at", sql="{c}.created_at + INTERVAL '1 year'"),
+            ]
+        }
+    )
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    time_ref, window = {
+        "other-cube": ("residual_facts.placed_at", ("2026-01-01", "2026-02-01")),
+        "other-axis": ("customers.renewed_at", ("2026-12-01", "2027-01-01")),
+        "routing": ("customers.created_at", ("2026-01-01", "2026-02-01")),
+    }[axis]
+    query = SemanticQuery(
+        dimensions=["residual_facts.id", "customers.region"],
+        measures=["residual_facts.amount", "residual_facts.n"],
+        filters=[Filter(dimension="customers.region", op="eq", values=["Shared"])],
+        time_dimension=TimeWindow(dimension=time_ref, granularity="day", range=window),
+    )
+    viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
+    view_rows: list[dict[str, Any]] | None = None
+    if mode == "native":
+        catalog["residual_facts"] = catalog["residual_facts"].model_copy(
+            update={"table": f"{backend.prefix}residual_facts", "dialect": backend.dialect}
+        )
+        compiled = compile_query(
+            query, catalog, group_by_alias=False, viewer=viewer, scope_fns={"owned": owned}
+        )
+        hits = compiled.physical_sources_hit
+        rows = backend.rows(compiled)
+        columns = compiled.columns
+        assert query.time_dimension is not None
+        view_query = query.model_copy(
+            update={
+                "time_dimension": query.time_dimension.model_copy(
+                    update={"dimension": "calendar.selected"}
+                )
+            }
+        )
+        views = {"calendar": View(name="calendar", fields={"selected": time_ref})}
+        through_view = compile_query(
+            view_query,
+            catalog,
+            views=views,
+            group_by_alias=False,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+        )
+        assert through_view.physical_sources_hit == hits
+        assert through_view.columns == ["id", "region", "selected_day", "amount", "n"]
+        view_rows = backend.rows(through_view)
+        view_plan = to_logical_plan(view_query, catalog, views=views)
+        roundtrip = compile_plan(
+            view_plan, catalog, group_by_alias=False, viewer=viewer, scope_fns={"owned": owned}
+        )
+        assert roundtrip.columns == through_view.columns
+        assert roundtrip.physical_sources_hit == through_view.physical_sources_hit
+        assert Counter(tuple(row.values()) for row in backend.rows(roundtrip)) == Counter(
+            tuple(row.values()) for row in view_rows
+        )
+        for artifact in (through_view, roundtrip):
+            assert {
+                node.catalog_ref for node in artifact.analysis.nodes if node.kind == "time"
+            } == {time_ref}
+            assert {
+                binding.reference
+                for binding in artifact.analysis.binding_dependencies
+                if binding.kind == "time_range"
+            } == {time_ref}
+    else:
+        plan = compile_federated_query(
+            query,
+            catalog,
+            mode=cast(FederationMode, mode),
+            viewer=viewer,
+            scope_fns={"owned": owned},
+        )
+        foreign = next(
+            fragment for fragment in plan.fragments if fragment.dialect == backend.dialect
+        )
+        hits = foreign.physical_sources_hit
+        result = engine.run(plan)
+        rows = [dict(zip(result.columns, row, strict=True)) for row in result.rows]
+        columns = result.columns
+    assert hits == (("current",) if axis == "routing" else ("archive", "current"))
+    bucket = time_ref.split(".")[1] + "_day"
+    assert columns == ["id", "region", bucket, "amount", "n"]
+    expected = {
+        "other-cube": [(1, "Shared", "2026-01-15", 10, 2), (2, "Shared", "2026-01-15", 20, 1)],
+        "other-axis": [(2, "Shared", "2026-12-31", 20, 1)],
+        "routing": [(1, "Shared", "2026-01-01", 10, 2)],
+    }[axis]
+    assert Counter(
+        (int(row["id"]), row["region"], str(row[bucket])[:10], int(row["amount"]), int(row["n"]))
+        for row in rows
+    ) == Counter(expected)
+    assert sum(int(row["amount"]) for row in rows) == sum(row[-2] for row in expected)
+    if view_rows is not None:
+        assert Counter(
+            (
+                int(row["id"]),
+                row["region"],
+                str(row["selected_day"])[:10],
+                int(row["amount"]),
+                int(row["n"]),
+            )
+            for row in view_rows
+        ) == Counter(expected)
+    # Independent complete bag from physical columns, with original scopes.
+    time_predicate = {
+        "other-cube": "f.id IN (1, 2)",
+        "other-axis": "c.created_at >= '2025-12-01' AND c.created_at < '2026-01-01'",
+        "routing": "c.created_at >= '2026-01-01' AND c.created_at < '2026-02-01'",
+    }[axis]
+    arms = [
+        f"SELECT {prefix}_id AS id, {prefix}_region AS region, "
+        f"{prefix}_created_at AS created_at FROM {backend.prefix}residual_{name} "
+        f"WHERE {prefix}_tenant = 'acme' AND {prefix}_owner = 'reader' AND {prefix}_active = 1"
+        for name, prefix in (("archive", "a"), ("current", "b"))
+    ]
+    oracle = backend.adapter.execute(
+        "SELECT f.id, c.region, SUM(f.amount), COUNT(*) "
+        f"FROM {backend.prefix}residual_facts f LEFT JOIN ("
+        + " UNION ALL ".join(arms)
+        + f") c ON f.customer_id = c.id WHERE c.region = 'Shared' AND ({time_predicate}) "
+        "GROUP BY f.id, c.region",
+        {},
+    )
+    assert Counter((row[0], row[1], row[-2], row[-1]) for row in expected) == Counter(oracle.rows)
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize(
+    ("case", "expected_sources", "current_total", "prior_total"),
+    [
+        ("explicit", ("archive", "current"), 10, 11),
+        ("previous_period", ("archive", "current"), 10, 11),
+        ("current-empty", ("archive",), None, 11),
+        ("prior-empty", ("current",), 10, None),
+        ("both-empty", (), None, None),
+    ],
+)
+def test_native_partition_comparison_preserves_each_period_and_canonical_view_identity(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    through_view: bool,
+    case: str,
+    expected_sources: tuple[str, ...],
+    current_total: int | None,
+    prior_total: int | None,
+) -> None:
+    original, _engine = physical_residual_sources
+    customers = original["customers"]
+    customers = customers.model_copy(
+        update={
+            "measures": [
+                Measure(name="total", sql="{c}.id", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+            ],
+            "physical_sources": [
+                source.model_copy(
+                    update={
+                        "range_start": "2025-01-01" if source.name == "archive" else "2026-01-01",
+                        "range_end": "2026-01-01" if source.name == "archive" else "2027-01-01",
+                    }
+                )
+                for source in customers.physical_sources
+            ],
+        }
+    )
+    catalog = {"customers": customers}
+    views = {"calendar": View(name="calendar", fields={"selected": "customers.created_at"})}
+    current = (
+        ("2028-01-01", "2028-02-01")
+        if case in ("current-empty", "both-empty")
+        else ("2026-01-01", "2026-02-01")
+    )
+    prior = (
+        ("2029-01-01", "2029-02-01")
+        if case in ("prior-empty", "both-empty")
+        else ("2025-12-01", "2026-01-01")
+    )
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["customers.total", "customers.n"],
+        time_dimension=TimeWindow(
+            dimension="calendar.selected" if through_view else "customers.created_at",
+            range=current,
+        ),
+        compare=(
+            CompareWindow(mode="previous_period")
+            if case == "previous_period"
+            else CompareWindow(mode="explicit", range=prior)
+        ),
+    )
+    viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    logical = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(logical, customers)
+    scan = routed.scans[0].cube.partitioned_scan
+    assert scan is not None
+    assert tuple(source.name for source in scan.sources) == expected_sources
+    assert scan.is_empty == (not expected_sources)
+    artifacts = [
+        compile_query(
+            query,
+            catalog,
+            views=views,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            group_by_alias=False,
+        ),
+        compile_plan(
+            logical, catalog, viewer=viewer, scope_fns={"owned": owned}, group_by_alias=False
+        ),
+        compile_plan(
+            routed, catalog, viewer=viewer, scope_fns={"owned": owned}, group_by_alias=False
+        ),
+    ]
+    arms = [
+        f"SELECT {prefix}_id AS id, {prefix}_created_at AS created_at "
+        f"FROM {backend.prefix}residual_{name} "
+        f"WHERE {prefix}_tenant = 'acme' AND {prefix}_owner = 'reader' "
+        f"AND {prefix}_active = 1"
+        for name, prefix in (("archive", "a"), ("current", "b"))
+    ]
+    source_sql = "(" + " UNION ALL ".join(arms) + ") c"
+    for bounds, expected in ((current, current_total), (prior, prior_total)):
+        oracle = backend.adapter.execute(
+            f"SELECT id FROM {source_sql} "
+            f"WHERE created_at >= '{bounds[0]}' AND created_at < '{bounds[1]}'",
+            {},
+        )
+        assert Counter(int(row[0]) for row in oracle.rows) == Counter(
+            [] if expected is None else [expected]
+        )
+        assert sum(int(row[0]) for row in oracle.rows) == (expected or 0)
+    expected_rows: list[tuple[object, ...]] = []
+    if current_total is not None or prior_total is not None:
+        expected_rows = [
+            (
+                "Shared",
+                current_total,
+                prior_total,
+                (current_total or 0) - (prior_total or 0),
+                round(((current_total or 0) - prior_total) * 100 / prior_total, 6)
+                if current_total is not None and prior_total
+                else None,
+                1 if current_total is not None else None,
+                1 if prior_total is not None else None,
+                (1 if current_total is not None else 0) - (1 if prior_total is not None else 0),
+                0.0 if current_total is not None and prior_total is not None else None,
+            )
+        ]
+    for artifact in artifacts:
+        assert artifact.physical_sources_hit == expected_sources
+        assert artifact.columns == [
+            "region",
+            "total_current",
+            "total_prior",
+            "total_delta",
+            "total_pct_change",
+            "n_current",
+            "n_prior",
+            "n_delta",
+            "n_pct_change",
+        ]
+        assert {node.catalog_ref for node in artifact.analysis.nodes if node.kind == "time"} == {
+            "customers.created_at"
+        }
+        assert {
+            binding.reference
+            for binding in artifact.analysis.binding_dependencies
+            if binding.kind in ("time_range", "time_window")
+        } == {"customers.created_at"}
+        actual = backend.rows(artifact)
+        normalized = [
+            tuple(
+                round(float(row[column]), 6)
+                if column.endswith("_pct_change") and row[column] is not None
+                else row[column]
+                for column in artifact.columns
+            )
+            for row in actual
+        ]
+        assert Counter(normalized) == Counter(expected_rows)
+
+
+@pytest.mark.parametrize("selection", ["order-time", "rank-time-score", "rank-time-partition"])
+@pytest.mark.parametrize("measure_alias", ["income", "customers.created_at"])
+def test_native_view_time_order_and_rank_survive_partition_plan_roundtrip(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    selection: str,
+    measure_alias: str,
+) -> None:
+    original, _engine = physical_residual_sources
+    customers = original["customers"].model_copy(
+        update={
+            "measures": [
+                Measure(name="revenue", sql="{c}.id", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+            ]
+        }
+    )
+    catalog = {"customers": customers}
+    views = {"calendar": View(name="calendar", fields={"selected": "customers.created_at"})}
+    rank = None
+    if selection == "rank-time-score":
+        rank = PartitionRank(
+            order_by=[RankOrder(field="calendar.selected", direction="desc")], count=1
+        )
+    elif selection == "rank-time-partition":
+        rank = PartitionRank(
+            partition_by=["calendar.selected"],
+            order_by=[RankOrder(field=measure_alias, direction="desc")],
+            count=1,
+        )
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["customers.revenue", "customers.n"],
+        aliases={measure_alias: "customers.revenue"},
+        time_dimension=TimeWindow(
+            dimension="calendar.selected",
+            granularity="day",
+            range=("2025-12-01", "2026-02-01"),
+        ),
+        order=[("calendar.selected", "desc"), ("customers.revenue", "asc")],
+        rank=rank,
+    )
+    viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
+    context = CatalogContext(namespace="native-view-time-order", semantic_revision="r1")
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    logical = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(logical, customers)
+    artifacts = [
+        compile_query(
+            query,
+            catalog,
+            views=views,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            catalog_context=context,
+            group_by_alias=False,
+        ),
+        compile_plan(
+            logical,
+            catalog,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            catalog_context=context,
+            group_by_alias=False,
+        ),
+        compile_plan(
+            routed,
+            catalog,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            catalog_context=context,
+            group_by_alias=False,
+        ),
+    ]
+    arms = [
+        f"SELECT {prefix}_id AS id, {prefix}_created_at AS created_at "
+        f"FROM {backend.prefix}residual_{name} WHERE {prefix}_tenant = 'acme' "
+        f"AND {prefix}_owner = 'reader' AND {prefix}_active = 1"
+        for name, prefix in (("archive", "a"), ("current", "b"))
+    ]
+    oracle = backend.adapter.execute(
+        "SELECT id FROM ("
+        + " UNION ALL ".join(arms)
+        + ") c WHERE created_at >= '2025-12-01' AND created_at < '2026-02-01'",
+        {},
+    )
+    assert Counter(int(row[0]) for row in oracle.rows) == Counter([10, 11])
+    assert sum(int(row[0]) for row in oracle.rows) == 21
+    expected = [("Shared", "2026-01-01", 10, 1)]
+    if selection != "rank-time-score":
+        expected.append(("Shared", "2025-12-31", 11, 1))
+    for artifact in artifacts:
+        assert artifact.physical_sources_hit == ("archive", "current")
+        assert artifact.columns == ["region", "selected_day", measure_alias, "n"]
+        actual = backend.rows(artifact)
+        normalized = [
+            (row["region"], str(row["selected_day"])[:10], int(row[measure_alias]), int(row["n"]))
+            for row in actual
+        ]
+        assert normalized == expected
+        assert sum(row[2] for row in normalized) == sum(row[2] for row in expected)
+        assert sum(row[3] for row in normalized) == sum(row[3] for row in expected)
+        assert (
+            compare_analysis(
+                artifacts[0].analysis,
+                artifact.analysis,
+                scope="result",
+                bound_context_equal=True,
+            ).outcome.value
+            == "equivalent"
+        )
+
+
+@pytest.mark.parametrize("alias_key", ["gross", "customers.created_at", "calendar.selected"])
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("duplicate_target", [False, True])
+def test_native_explicit_measure_alias_orders_before_time_names_and_limit(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    alias_key: str,
+    ranked: bool,
+    duplicate_target: bool,
+) -> None:
+    original, _engine = physical_residual_sources
+    customers = original["customers"].model_copy(
+        update={
+            "measures": [
+                Measure(name="revenue", sql="{c}.id", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+            ]
+        }
+    )
+    catalog = {"customers": customers}
+    views = {"calendar": View(name="calendar", fields={"selected": "customers.created_at"})}
+    viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
+    context = CatalogContext(namespace="native-explicit-alias-order", semantic_revision="r1")
+    aliases = {alias_key: "customers.revenue"}
+    if duplicate_target:
+        aliases["total"] = "customers.revenue"
+    output_alias = "total" if duplicate_target else alias_key
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["customers.revenue", "customers.n"],
+        aliases=aliases,
+        time_dimension=TimeWindow(
+            dimension="calendar.selected",
+            granularity="day",
+            range=("2025-12-01", "2026-02-01"),
+        ),
+        order=[(alias_key, "desc")],
+        rank=(
+            PartitionRank(
+                partition_by=["selected_day"],
+                order_by=[RankOrder(field=alias_key, direction="desc")],
+                count=1,
+            )
+            if ranked
+            else None
+        ),
+    )
+
+    def artifacts_for(request: SemanticQuery) -> list[CompiledQuery]:
+        logical = to_logical_plan(request, catalog, views=views)
+        routed = apply_partition_to_plan(logical, customers)
+        return [
+            compile_query(
+                request,
+                catalog,
+                views=views,
+                viewer=viewer,
+                scope_fns={"owned": owned},
+                catalog_context=context,
+                group_by_alias=False,
+            ),
+            compile_plan(
+                logical,
+                catalog,
+                viewer=viewer,
+                scope_fns={"owned": owned},
+                catalog_context=context,
+                group_by_alias=False,
+            ),
+            compile_plan(
+                routed,
+                catalog,
+                viewer=viewer,
+                scope_fns={"owned": owned},
+                catalog_context=context,
+                group_by_alias=False,
+            ),
+        ]
+
+    arms = [
+        f"SELECT {prefix}_id AS id FROM {backend.prefix}residual_{name} "
+        f"WHERE {prefix}_tenant = 'acme' AND {prefix}_owner = 'reader' "
+        f"AND {prefix}_active = 1 AND {prefix}_created_at >= '2025-12-01' "
+        f"AND {prefix}_created_at < '2026-02-01'"
+        for name, prefix in (("archive", "a"), ("current", "b"))
+    ]
+    oracle = backend.adapter.execute(
+        "SELECT id FROM (" + " UNION ALL ".join(arms) + ") c ORDER BY id DESC", {}
+    )
+    assert [int(row[0]) for row in oracle.rows] == [11, 10]
+    assert sum(int(row[0]) for row in oracle.rows) == 21
+    expected = [("Shared", "2025-12-31", 11, 1), ("Shared", "2026-01-01", 10, 1)]
+    for limit in (None, 1):
+        artifacts = artifacts_for(query.model_copy(update={"limit": limit}))
+        wanted = expected if limit is None else expected[:1]
+        for artifact in artifacts:
+            assert artifact.physical_sources_hit == ("archive", "current")
+            assert artifact.columns == ["region", "selected_day", output_alias, "n"]
+            assert [output.sql_alias for output in artifact.analysis.outputs] == artifact.columns
+            assert {
+                binding.reference
+                for binding in artifact.analysis.binding_dependencies
+                if binding.kind == "time_range"
+            } == {"customers.created_at"}
+            actual = backend.rows(artifact)
+            normalized = [
+                (
+                    row["region"],
+                    str(row["selected_day"])[:10],
+                    int(row[output_alias]),
+                    int(row["n"]),
+                )
+                for row in actual
+            ]
+            assert normalized == wanted
+            assert sum(row[2] for row in normalized) == sum(row[2] for row in wanted)
+            assert sum(row[3] for row in normalized) == sum(row[3] for row in wanted)
+            assert (
+                compare_analysis(
+                    artifacts[0].analysis,
+                    artifact.analysis,
+                    scope="result",
+                    bound_context_equal=True,
+                ).outcome.value
+                == "equivalent"
+            )
+    if ranked:
+        invalid = query.model_copy(
+            update={
+                "rank": PartitionRank(
+                    partition_by=[alias_key],
+                    order_by=[RankOrder(field="customers.revenue", direction="desc")],
+                    count=1,
+                )
+            }
+        )
+        logical = to_logical_plan(invalid, catalog, views=views)
+        routed = apply_partition_to_plan(logical, customers)
+        with pytest.raises(CompileError, match="must be a selected grouping key"):
+            compile_query(invalid, catalog, views=views, viewer=viewer, scope_fns={"owned": owned})
+        for plan in (logical, routed):
+            with pytest.raises(CompileError, match="must be a selected grouping key"):
+                compile_plan(plan, catalog, viewer=viewer, scope_fns={"owned": owned})
+
+
+@pytest.mark.parametrize("dimension_target", ["customers.region", "customers.key"])
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize(
+    "order_ref",
+    [
+        "area",
+        "region",
+        "customers.region",
+        "key",
+        "customers.key",
+        "total_current",
+        "compare.gross.current",
+    ],
+)
+def test_native_compare_dimension_aliases_share_actual_measure_output_coordinates(
+    backend: _Backend,
+    physical_residual_sources: tuple[dict[str, Cube], Engine],
+    dimension_target: str,
+    through_view: bool,
+    order_ref: str,
+) -> None:
+    original, _engine = physical_residual_sources
+    customers = original["customers"].model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(update={"aliases": ["key"]})
+                if dimension.name == "region"
+                else dimension
+                for dimension in original["customers"].dimensions
+            ],
+            "measures": [
+                Measure(name="revenue", sql="{c}.id", agg="sum"),
+                Measure(name="n", sql="*", agg="count"),
+            ],
+        }
+    )
+    catalog = {"customers": customers}
+    views = {"calendar": View(name="calendar", fields={"selected": "customers.created_at"})}
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["customers.revenue", "customers.n"],
+        aliases={
+            "gross": "customers.revenue",
+            "total": "customers.revenue",
+            "total_current": dimension_target,
+            "area": dimension_target,
+        },
+        time_dimension=TimeWindow(
+            dimension="calendar.selected" if through_view else "customers.created_at",
+            range=("2026-01-01", "2026-02-01"),
+        ),
+        compare=CompareWindow(mode="explicit", range=("2025-12-01", "2026-01-01")),
+        order=[(order_ref, "asc")],
+    )
+    viewer = AuthContext(viewer_id="reader", tenant="acme", roles=["reader"])
+    context = CatalogContext(namespace="native-compare-coordinates", semantic_revision="r1")
+
+    def owned(_cube: Cube, _viewer: AuthContext) -> ScopePredicate:
+        return ScopePredicate(sql="{c}.owner = {ctx.viewer_id}", ctx_keys=["ctx.viewer_id"])
+
+    logical = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(logical, customers)
+    artifacts = [
+        compile_query(
+            query,
+            catalog,
+            views=views,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            catalog_context=context,
+            group_by_alias=False,
+        ),
+        compile_plan(
+            logical,
+            catalog,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            catalog_context=context,
+            group_by_alias=False,
+        ),
+        compile_plan(
+            routed,
+            catalog,
+            viewer=viewer,
+            scope_fns={"owned": owned},
+            catalog_context=context,
+            group_by_alias=False,
+        ),
+    ]
+    arms = [
+        f"SELECT {prefix}_id AS id, {prefix}_region AS region, "
+        f"{prefix}_created_at AS created_at FROM {backend.prefix}residual_{name} "
+        f"WHERE {prefix}_tenant = 'acme' AND {prefix}_owner = 'reader' AND {prefix}_active = 1"
+        for name, prefix in (("archive", "a"), ("current", "b"))
+    ]
+    for bounds, expected_id in (
+        (("2026-01-01", "2026-02-01"), 10),
+        (("2025-12-01", "2026-01-01"), 11),
+    ):
+        oracle = backend.adapter.execute(
+            "SELECT id, region FROM ("
+            + " UNION ALL ".join(arms)
+            + f") c WHERE created_at >= '{bounds[0]}' AND created_at < '{bounds[1]}'",
+            {},
+        )
+        assert Counter((int(row[0]), row[1]) for row in oracle.rows) == Counter(
+            [(expected_id, "Shared")]
+        )
+    expected = [("Shared", 10, 11, -1, round(-100 / 11, 6), 1, 1, 0, 0)]
+    for artifact in artifacts:
+        assert artifact.physical_sources_hit == ("archive", "current")
+        assert artifact.columns == [
+            "area",
+            "total_current",
+            "total_prior",
+            "total_delta",
+            "total_pct_change",
+            "n_current",
+            "n_prior",
+            "n_delta",
+            "n_pct_change",
+        ]
+        assert [out.sql_alias for out in artifact.analysis.outputs] == artifact.columns
+        assert [meta.name for meta in artifact.column_meta] == artifact.columns
+        assert artifact.column_meta[0].kind == "dimension"
+        dimension_node = next(
+            node
+            for node in artifact.analysis.nodes
+            if node.node_id == artifact.analysis.outputs[0].node_id
+        )
+        assert dimension_node.catalog_ref == "customers.region"
+        actual = backend.rows(artifact)
+        normalized = [
+            tuple(
+                round(float(row[column]), 6)
+                if column.endswith("_pct_change") and row[column] is not None
+                else row[column]
+                for column in artifact.columns
+            )
+            for row in actual
+        ]
+        assert normalized == expected
+        assert sum(int(row["total_current"]) for row in actual) == 10
+        assert sum(int(row["total_prior"]) for row in actual) == 11
+        assert sum(int(row["n_current"]) for row in actual) == 1
+        assert sum(int(row["n_prior"]) for row in actual) == 1
+        assert Counter(normalized) == Counter(expected)
+        analysis_result = artifact.analysis.result
+        original_result = artifacts[0].analysis.result
+        assert analysis_result is not None and original_result is not None
+        assert analysis_result.order == original_result.order
+        order_node_id, direction = analysis_result.order[0]
+        order_node = next(node for node in artifact.analysis.nodes if node.node_id == order_node_id)
+        assert direction == "asc"
+        if order_ref.startswith("compare."):
+            assert order_node.kind == "comparison"
+            assert order_node.period_role == "current"
+        else:
+            assert order_node.catalog_ref == "customers.region"
+        assert (
+            compare_analysis(
+                artifacts[0].analysis,
+                artifact.analysis,
+                scope="result",
+                bound_context_equal=True,
+            ).outcome.value
+            == "equivalent"
+        )
+
+    # Collision validation must use completed facets, not the unexpanded
+    # Project. Aliasing two names to revenue remains valid and emits total.
+    for facet in ("current", "prior", "delta", "pct_change"):
+        collision = query.model_copy(
+            update={
+                "aliases": {
+                    "gross": "customers.revenue",
+                    "total": "customers.revenue",
+                    f"total_{facet}": dimension_target,
+                }
+            }
+        )
+        logical = to_logical_plan(collision, catalog, views=views)
+        routed = apply_partition_to_plan(logical, customers)
+        message = rf"Comparison output column 'total_{facet}' is duplicated.*Choose distinct"
+        with pytest.raises(CompileError, match=message):
+            compile_query(
+                collision, catalog, views=views, viewer=viewer, scope_fns={"owned": owned}
+            )
+        for plan in (logical, routed):
+            with pytest.raises(CompileError, match=message):
+                compile_plan(plan, catalog, viewer=viewer, scope_fns={"owned": owned})
+
+
+@pytest.mark.parametrize(
+    ("dimension_synonym", "measure_alias"),
+    [(False, None), (True, None), (False, "orders.revenue"), (False, "orders.n")],
+)
+def test_native_compare_order_analysis_binds_the_emitted_coordinate(
+    backend: _Backend, dimension_synonym: bool, measure_alias: str | None
+) -> None:
+    from semql.model import TimePartition, TimePartitionedSource
+
+    sources: list[TimePartitionedSource] = []
+    tables: list[str] = []
+    token = uuid.uuid4().hex
+    for name, values in (
+        ("archive", "('A',10,'2023-01-15 12:00:00'),('B',5,'2023-01-20 12:00:00')"),
+        (
+            "live",
+            "('A',70,'2025-01-15 12:00:00'),"
+            "('B',20,'2025-01-15 12:00:00'),('B',20,'2025-01-15 12:00:00'),"
+            "('A',1000,'2025-02-01 12:00:00')",
+        ),
+    ):
+        table = f"{backend.prefix}compare_order_{token}_{name}"
+        if backend.dialect == Dialect.CLICKHOUSE:
+            declaration = "(region String, amt Int32, ts DateTime) ENGINE=Memory"
+        else:
+            declaration = "(region VARCHAR, amt INTEGER, ts TIMESTAMP)"
+        backend.setup(f"CREATE TABLE {table} {declaration}")
+        backend.setup(f"INSERT INTO {table} VALUES {values}")
+        tables.append(table)
+        sources.append(
+            TimePartitionedSource(
+                name=name,
+                table=table,
+                range_start=None if name == "archive" else "2024-01-01",
+                range_end="2024-01-01" if name == "archive" else None,
+                column_renames={"revenue": "amt", "placed_at": "ts"},
+            )
+        )
+    cube = Cube(
+        name="orders",
+        alias="o",
+        dialect=backend.dialect,
+        time_partition=TimePartition(time_dimension="placed_at"),
+        physical_sources=sources,
+        dimensions=[
+            Dimension(
+                name="region",
+                sql="{o}.region",
+                type="string",
+                aliases=["revenue_current"],
+            )
+        ],
+        measures=[
+            Measure(name="revenue", sql="{o}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        time_dimensions=[TimeDimension(name="placed_at", sql="{o}.placed_at")],
+    )
+    catalog = {"orders": cube}
+    aliases = (
+        {"total": "orders.revenue", "counted": "orders.n"}
+        if dimension_synonym
+        else {
+            "total_current": "orders.n",
+            "counted": "orders.n",
+            "total": "orders.revenue",
+        }
+    )
+    order_ref = "revenue_current" if dimension_synonym else "total_current"
+    coordinate = "region" if dimension_synonym else "total_current"
+    if measure_alias is not None:
+        aliases = {measure_alias: "orders.revenue", "counted": "orders.n"}
+        order_ref = "compare.revenue.current"
+        coordinate = f"{measure_alias}_current"
+    revenue_output = measure_alias or "total"
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue", "orders.n"],
+        aliases=aliases,
+        time_dimension=TimeWindow(dimension="orders.placed_at", range=("2025-01-01", "2025-02-01")),
+        compare=CompareWindow(mode="explicit", range=("2023-01-01", "2023-02-01")),
+    )
+    oracle = backend.adapter.execute(
+        "SELECT region, "
+        "SUM(CASE WHEN ts >= '2025-01-01' AND ts < '2025-02-01' THEN amt ELSE 0 END),"
+        "SUM(CASE WHEN ts >= '2023-01-01' AND ts < '2023-02-01' THEN amt ELSE 0 END),"
+        "SUM(CASE WHEN ts >= '2025-01-01' AND ts < '2025-02-01' THEN 1 ELSE 0 END),"
+        "SUM(CASE WHEN ts >= '2023-01-01' AND ts < '2023-02-01' THEN 1 ELSE 0 END) FROM "
+        f"(SELECT * FROM {tables[0]} UNION ALL SELECT * FROM {tables[1]}) o GROUP BY region",
+        {},
+    )
+    assert Counter(tuple(row) for row in oracle.rows) == Counter(
+        [("A", 70, 10, 1, 1), ("B", 40, 5, 2, 1)]
+    )
+    columns = [
+        "region",
+        f"{revenue_output}_current",
+        f"{revenue_output}_prior",
+        f"{revenue_output}_delta",
+        f"{revenue_output}_pct_change",
+        "counted_current",
+        "counted_prior",
+        "counted_delta",
+        "counted_pct_change",
+    ]
+    for direction in ("asc", "desc"):
+        expected = [
+            ("A", 70, 10, 60, 600, 1, 1, 0, 0),
+            ("B", 40, 5, 35, 700, 2, 1, 1, 100),
+        ]
+        expected.sort(
+            key=lambda row: row[0] if dimension_synonym else row[1],
+            reverse=direction == "desc",
+        )
+        if measure_alias is None:
+            wrong = sorted(
+                expected,
+                key=lambda row: row[1] if dimension_synonym else row[5],
+                reverse=direction == "desc",
+            )
+            assert wrong[0][0] != expected[0][0]
+        for limit in (None, 1):
+            request = query.model_copy(update={"order": [(order_ref, direction)], "limit": limit})
+            logical = to_logical_plan(request, catalog)
+            routed = apply_partition_to_plan(logical, cube)
+            artifacts = [
+                compile_query(request, catalog, group_by_alias=False),
+                compile_plan(logical, catalog, group_by_alias=False),
+                compile_plan(routed, catalog, group_by_alias=False),
+            ]
+            wanted = expected if limit is None else expected[:1]
+            for artifact in artifacts:
+                assert artifact.physical_sources_hit == ("archive", "live")
+                assert artifact.columns == columns
+                assert [meta.name for meta in artifact.column_meta] == columns
+                assert [out.sql_alias for out in artifact.analysis.outputs] == columns
+                result = artifact.analysis.result
+                assert result is not None
+                output = next(
+                    out for out in artifact.analysis.outputs if out.sql_alias == coordinate
+                )
+                assert result.order == ((output.node_id, direction),)
+                node = next(
+                    item for item in artifact.analysis.nodes if item.node_id == output.node_id
+                )
+                if dimension_synonym:
+                    assert node.kind == "dimension"
+                    assert node.catalog_ref == "orders.region"
+                else:
+                    assert node.kind == "comparison"
+                    assert node.period_role == "current"
+                    operand = next(
+                        item
+                        for item in artifact.analysis.nodes
+                        if item.node_id == node.operand_ids[0]
+                    )
+                    assert operand.catalog_ref == "orders.revenue"
+                actual = backend.rows(artifact)
+                normalized = [
+                    tuple(
+                        round(float(row[column]), 6)
+                        if column.endswith("_pct_change") and row[column] is not None
+                        else row[column]
+                        for column in columns
+                    )
+                    for row in actual
+                ]
+                assert normalized == wanted
+                assert Counter(normalized) == Counter(wanted)
+                for index in (1, 2, 5, 6):
+                    assert sum(int(row[columns[index]]) for row in actual) == sum(
+                        int(row[index]) for row in wanted
+                    )
 
 
 @pytest.mark.parametrize("backend", [Dialect.POSTGRES], indirect=True)

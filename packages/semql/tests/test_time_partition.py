@@ -9,25 +9,39 @@ plus the model-level validation guards.
 
 from __future__ import annotations
 
+from collections import Counter
+
 import duckdb
 import pytest
 from pydantic import ValidationError
 from semql import (
     AuthContext,
     Catalog,
+    CatalogContext,
+    CompareWindow,
     Cube,
     Dialect,
     Dimension,
+    Filter,
     Join,
     Measure,
+    MetricContract,
+    ProofStatus,
     Segment,
     SemanticQuery,
     TimeDimension,
     TimePartition,
     TimePartitionedSource,
     TimeWindow,
+    View,
+    compare_analysis,
+    compile_query,
 )
+from semql.compile import CompiledQuery, compile_plan, explain_plan
 from semql.errors import CompileError, ContractError, PlaceholderError
+from semql.logical import apply_partition_to_plan, to_logical_plan
+from semql.spec import PartitionRank, RankOrder
+from semql.validate import check_semantics
 
 
 def _partitioned_orders_cube(
@@ -232,6 +246,1207 @@ def test_route_no_sources_when_range_outside_all() -> None:
     )
     compiled = _catalog_for(cube).compile(q)
     assert compiled.physical_sources_hit == ()
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize(
+    ("axis", "expected_ids", "expected_sources"),
+    [
+        ("orders.placed_at", [2], ("live",)),
+        ("orders.delivered_at", [1], ("archive", "live")),
+        (
+            "customers.registered_at",
+            [1, 2],
+            ("archive", "live", "customers_live"),
+        ),
+    ],
+)
+def test_partition_pruning_uses_only_the_resolved_routing_axis(
+    through_view: bool,
+    axis: str,
+    expected_ids: list[int],
+    expected_sources: tuple[str, ...],
+) -> None:
+    orders = _execution_orders(
+        dimensions=[
+            Dimension(name="id", sql='{orders}."OrderID"', type="number"),
+            Dimension(name="customer_id", sql="{o}.customer_id", type="number"),
+        ],
+        measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")],
+        renames={"id": '"SourceID"', "revenue": "amt"},
+    ).model_copy(
+        update={
+            "time_dimensions": [
+                TimeDimension(name="placed_at", sql="{orders}.placed_at"),
+                TimeDimension(name="delivered_at", sql="{o}.delivered_at"),
+            ],
+            "joins": [
+                Join(
+                    to="customers",
+                    on="{o}.customer_id = {c}.id",
+                    relationship="many_to_one",
+                )
+            ],
+        }
+    )
+    customers = Cube(
+        name="customers",
+        alias="c",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{c}.id", type="number")],
+        time_dimensions=[TimeDimension(name="registered_at", sql="{c}.registered_at")],
+        time_partition=TimePartition(time_dimension="registered_at"),
+        physical_sources=[
+            TimePartitionedSource(
+                name="customers_archive", table="customers_archive", range_end="2024-01-01"
+            ),
+            TimePartitionedSource(
+                name="customers_live", table="customers_live", range_start="2024-01-01"
+            ),
+        ],
+    )
+    views = {"calendar": View(name="calendar", fields={"selected": axis})} if through_view else {}
+    catalog = Catalog([orders, customers], views=list(views.values()))
+    query = SemanticQuery(
+        dimensions=["orders.id"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="calendar.selected" if through_view else axis,
+            granularity="day",
+            range=("2025-01-01", "2026-01-01"),
+        ),
+    )
+    compiled = compile_query(query, catalog.as_dict(), group_by_alias=False, views=views)
+    logical = to_logical_plan(query, catalog.as_dict(), views=views)
+    routed = logical
+    for scan in logical.scans:
+        routed = apply_partition_to_plan(routed, scan.cube)
+    artifacts = [
+        compiled,
+        compile_query(
+            query.model_copy(
+                update={
+                    "filters": [
+                        Filter(
+                            dimension="calendar.selected" if through_view else axis,
+                            op="gte",
+                            values=["2025-01-01"],
+                        )
+                    ]
+                }
+            ),
+            catalog.as_dict(),
+            group_by_alias=False,
+            views=views,
+        ),
+        compile_plan(logical, catalog.as_dict(), group_by_alias=False),
+        compile_plan(routed, catalog.as_dict(), group_by_alias=False),
+    ]
+    assert logical.time_window is not None
+    assert logical.time_window.dimension == axis
+    time_column = next(col for col in logical.project.columns if col.kind == "time")
+    assert f"{time_column.cube.name}.{time_column.field_name}" == axis
+    assert time_column.field is not None and time_column.field.name == axis.split(".")[1]
+    assert (
+        tuple(
+            source.name
+            for scan in routed.scans
+            if scan.cube.partitioned_scan is not None
+            for source in scan.cube.partitioned_scan.sources
+        )
+        == expected_sources
+    )
+    for artifact in artifacts:
+        assert artifact.physical_sources_hit == expected_sources
+        assert artifact.columns == compiled.columns
+        assert {node.catalog_ref for node in artifact.analysis.nodes if node.kind == "time"} == {
+            axis
+        }
+        assert {
+            binding.reference
+            for binding in artifact.analysis.binding_dependencies
+            if binding.kind == "time_range"
+        } == {axis}
+        report = check_semantics(
+            artifact.analysis,
+            {
+                "orders.revenue": MetricContract(
+                    reference="orders.revenue",
+                    revision="r1",
+                    required_time_axis=True,
+                    permitted_time_axes=(axis,),
+                )
+            },
+        )
+        assert (
+            next(item.status for item in report.obligations if item.code == "time_axis")
+            == ProofStatus.PROVED
+        )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            'CREATE TABLE orders_archive("SourceID" INTEGER, customer_id INTEGER, '
+            "amt INTEGER, placed_at TIMESTAMP, delivered_at TIMESTAMP);"
+            "INSERT INTO orders_archive VALUES (1, 10, 5, '2023-01-01', '2025-01-15'),"
+            "(1, 10, 5, '2023-01-01', '2025-01-15');"
+            'CREATE TABLE orders_live("SourceID" INTEGER, customer_id INTEGER, '
+            "amt INTEGER, placed_at TIMESTAMP, delivered_at TIMESTAMP);"
+            "INSERT INTO orders_live VALUES (2, 10, 20, '2025-01-15', '2023-01-01');"
+            "CREATE TABLE customers_archive(id INTEGER, registered_at TIMESTAMP);"
+            "INSERT INTO customers_archive VALUES (11, '2023-01-01');"
+            "CREATE TABLE customers_live(id INTEGER, registered_at TIMESTAMP);"
+            "INSERT INTO customers_live VALUES (10, '2025-01-15')"
+        )
+        expected_amounts = {1: 10, 2: 20}
+        expected = Counter(
+            (member, "2025-01-15", expected_amounts[member]) for member in expected_ids
+        )
+        for artifact in artifacts:
+            actual = connection.execute(artifact.sql, artifact.params).fetchall()
+            assert (
+                Counter((int(row[0]), str(row[1])[:10], int(row[2])) for row in actual) == expected
+            )
+            assert sum(row[2] for row in actual) == sum(
+                expected_amounts[member] for member in expected_ids
+            )
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+def test_partition_window_plan_preserves_empty_routing_and_public_time_name(
+    through_view: bool,
+) -> None:
+    cube = _execution_orders(
+        dimensions=[], measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")]
+    )
+    catalog = {"orders": cube}
+    views = {"calendar": View(name="calendar", fields={"selected": "orders.placed_at"})}
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="calendar.selected" if through_view else "orders.placed_at",
+            granularity="day",
+            range=("2010-01-01", "2011-01-01"),
+        ),
+    )
+    plan = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(plan, cube)
+    source = routed.scans[0].cube.partitioned_scan
+    assert source is not None and source.is_empty and source.sources == ()
+    artifacts = [
+        compile_query(query, catalog, views=views),
+        compile_plan(plan, catalog),
+        compile_plan(routed, catalog),
+    ]
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(amount INTEGER, placed_at TIMESTAMP);"
+            "CREATE TABLE orders_live(amount INTEGER, placed_at TIMESTAMP);"
+            "INSERT INTO orders_archive VALUES (5, '2023-01-15');"
+            "INSERT INTO orders_live VALUES (20, '2025-01-15')"
+        )
+        for artifact in artifacts:
+            assert artifact.physical_sources_hit == ()
+            assert artifact.columns == [
+                "selected_day" if through_view else "placed_at_day",
+                "revenue",
+            ]
+            assert connection.execute(artifact.sql, artifact.params).fetchall() == []
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize(
+    ("case", "expected_sources", "current_total", "prior_total"),
+    [
+        ("explicit", ("archive", "live"), 70, 17),
+        ("previous_period", ("archive", "live"), 70, 17),
+        ("current-empty", ("archive",), None, 17),
+        ("prior-empty", ("live",), 70, None),
+        ("both-empty", (), None, None),
+    ],
+)
+def test_partitioned_comparison_preserves_both_periods_and_plan_routing(
+    through_view: bool,
+    case: str,
+    expected_sources: tuple[str, ...],
+    current_total: int | None,
+    prior_total: int | None,
+) -> None:
+    cube = _execution_orders(
+        dimensions=[Dimension(name="region", sql="{o}.region", type="string")],
+        measures=[
+            Measure(name="revenue", sql="{orders}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    )
+    cube = cube.model_copy(
+        update={
+            "physical_sources": [
+                source.model_copy(
+                    update={
+                        "range_start": "2025-01-01" if source.name == "archive" else "2026-01-01",
+                        "range_end": "2026-01-01" if source.name == "archive" else "2027-01-01",
+                    }
+                )
+                for source in cube.physical_sources
+            ],
+            "security_sql": "{orders}.owner = {ctx.viewer_id}",
+        }
+    )
+    catalog = {"orders": cube}
+    views = {"calendar": View(name="calendar", fields={"selected": "orders.placed_at"})}
+    current = (
+        ("2028-01-01", "2028-02-01")
+        if case in ("current-empty", "both-empty")
+        else ("2026-01-01", "2026-02-01")
+    )
+    prior = (
+        ("2029-01-01", "2029-02-01")
+        if case in ("prior-empty", "both-empty")
+        else ("2025-12-01", "2026-01-01")
+    )
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue", "orders.n"],
+        time_dimension=TimeWindow(
+            dimension="calendar.selected" if through_view else "orders.placed_at",
+            range=current,
+        ),
+        compare=(
+            CompareWindow(mode="previous_period")
+            if case == "previous_period"
+            else CompareWindow(mode="explicit", range=prior)
+        ),
+    )
+    viewer = AuthContext(viewer_id="alice")
+    logical = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(logical, cube)
+    scan = routed.scans[0].cube.partitioned_scan
+    assert scan is not None
+    assert tuple(source.name for source in scan.sources) == expected_sources
+    assert scan.is_empty == (not expected_sources)
+    artifacts = [
+        compile_query(query, catalog, views=views, viewer=viewer),
+        compile_plan(logical, catalog, viewer=viewer),
+        compile_plan(routed, catalog, viewer=viewer),
+    ]
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "CREATE TABLE orders_live(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "INSERT INTO orders_archive VALUES "
+            "('Shared',5,'2025-12-01','alice'),('Shared',5,'2025-12-01','alice'),"
+            "('Shared',7,'2025-12-31','alice'),('Shared',900,'2025-11-30','alice'),"
+            "('Shared',10000,'2025-12-15','blocked');"
+            "INSERT INTO orders_live VALUES "
+            "('Shared',20,'2026-01-01','alice'),('Shared',20,'2026-01-01','alice'),"
+            "('Shared',30,'2026-01-31','alice'),('Shared',1000,'2026-02-01','alice'),"
+            "('Shared',10000,'2026-01-15','blocked')"
+        )
+        # Independent period bags use raw mapped columns and their own bounds,
+        # not compiled CTEs or source-selection metadata.
+        full_source = "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live)"
+        current_bag = connection.execute(
+            f"SELECT amt FROM {full_source} WHERE owner = 'alice' AND ts >= ? AND ts < ?",
+            current,
+        ).fetchall()
+        prior_bag = connection.execute(
+            f"SELECT amt FROM {full_source} WHERE owner = 'alice' AND ts >= ? AND ts < ?",
+            prior,
+        ).fetchall()
+        assert Counter(row[0] for row in current_bag) == Counter(
+            [] if current_total is None else [20, 20, 30]
+        )
+        assert Counter(row[0] for row in prior_bag) == Counter(
+            [] if prior_total is None else [5, 5, 7]
+        )
+        expected: list[tuple[object, ...]] = []
+        if current_total is not None or prior_total is not None:
+            expected = [
+                (
+                    "Shared",
+                    current_total,
+                    prior_total,
+                    (current_total or 0) - (prior_total or 0),
+                    round(((current_total or 0) - prior_total) * 100 / prior_total, 6)
+                    if current_total is not None and prior_total
+                    else None,
+                    3 if current_total is not None else None,
+                    3 if prior_total is not None else None,
+                    (3 if current_total is not None else 0) - (3 if prior_total is not None else 0),
+                    0.0 if current_total is not None and prior_total is not None else None,
+                )
+            ]
+        for artifact in artifacts:
+            assert artifact.physical_sources_hit == expected_sources
+            assert {
+                binding.reference
+                for binding in artifact.analysis.binding_dependencies
+                if binding.kind in ("time_range", "time_window")
+            } == {"orders.placed_at"}
+            actual = connection.execute(artifact.sql, artifact.params).fetchall()
+            normalized = [
+                tuple(round(value, 6) if isinstance(value, float) else value for value in row)
+                for row in actual
+            ]
+            assert Counter(normalized) == Counter(expected)
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize("aliased_measure", [False, True])
+@pytest.mark.parametrize("selection", ["order-time", "rank-time-score", "rank-time-partition"])
+def test_partitioned_view_time_order_and_rank_survive_plan_roundtrip(
+    through_view: bool, aliased_measure: bool, selection: str
+) -> None:
+    cube = _execution_orders(
+        dimensions=[Dimension(name="region", sql="{o}.region", type="string")],
+        measures=[
+            Measure(name="revenue", sql="{o}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    ).model_copy(update={"security_sql": "{orders}.owner = {ctx.viewer_id}"})
+    catalog = {"orders": cube}
+    views = {"calendar": View(name="calendar", fields={"selected": "orders.placed_at"})}
+    time_ref = "calendar.selected" if through_view else "orders.placed_at"
+    score_ref = "income" if aliased_measure else "orders.revenue"
+    rank = None
+    if selection == "rank-time-score":
+        rank = PartitionRank(
+            partition_by=["orders.region"],
+            order_by=[RankOrder(field=time_ref, direction="desc")],
+            count=1,
+        )
+    elif selection == "rank-time-partition":
+        rank = PartitionRank(
+            partition_by=[time_ref],
+            order_by=[RankOrder(field=score_ref, direction="desc")],
+            count=1,
+        )
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue", "orders.n"],
+        time_dimension=TimeWindow(
+            dimension=time_ref, granularity="day", range=("2023-01-01", "2026-01-01")
+        ),
+        aliases={"income": "orders.revenue"} if aliased_measure else {},
+        order=[(time_ref, "desc"), (score_ref, "asc")],
+        rank=rank,
+    )
+    viewer = AuthContext(viewer_id="alice")
+    context = CatalogContext(namespace="partition-time-order", semantic_revision="r1")
+    logical = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(logical, cube)
+    artifacts = [
+        compile_query(query, catalog, views=views, viewer=viewer, catalog_context=context),
+        compile_plan(logical, catalog, viewer=viewer, catalog_context=context),
+        compile_plan(routed, catalog, viewer=viewer, catalog_context=context),
+    ]
+    expected = {
+        "order-time": [
+            ("A", "2025-01-15", 20, 1),
+            ("B", "2025-01-15", 40, 2),
+            ("B", "2023-01-15", 7, 1),
+            ("A", "2023-01-15", 10, 2),
+        ],
+        "rank-time-score": [("A", "2025-01-15", 20, 1), ("B", "2025-01-15", 40, 2)],
+        "rank-time-partition": [("B", "2025-01-15", 40, 2), ("A", "2023-01-15", 10, 2)],
+    }[selection]
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "CREATE TABLE orders_live(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "INSERT INTO orders_archive VALUES "
+            "('A',5,'2023-01-15','alice'),('A',5,'2023-01-15','alice'),"
+            "('B',7,'2023-01-15','alice'),('A',200,'2022-12-31','alice'),"
+            "('A',10000,'2023-01-15','blocked');"
+            "INSERT INTO orders_live VALUES "
+            "('A',20,'2025-01-15','alice'),"
+            "('B',20,'2025-01-15','alice'),('B',20,'2025-01-15','alice'),"
+            "('A',1000,'2026-01-01','alice'),('B',10000,'2025-01-15','blocked')"
+        )
+        oracle = connection.execute(
+            "SELECT region, CAST(ts AS DATE), SUM(amt), COUNT(*) FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) "
+            "WHERE owner = 'alice' AND ts >= '2023-01-01' AND ts < '2026-01-01' "
+            "GROUP BY region, CAST(ts AS DATE)"
+        ).fetchall()
+        assert Counter(
+            (row[0], str(row[1]), int(row[2]), int(row[3])) for row in oracle
+        ) == Counter(
+            [
+                ("A", "2023-01-15", 10, 2),
+                ("B", "2023-01-15", 7, 1),
+                ("A", "2025-01-15", 20, 1),
+                ("B", "2025-01-15", 40, 2),
+            ]
+        )
+        for artifact in artifacts:
+            assert artifact.columns == [
+                "region",
+                "selected_day" if through_view else "placed_at_day",
+                "income" if aliased_measure else "revenue",
+                "n",
+            ]
+            assert artifact.physical_sources_hit == ("archive", "live")
+            actual = connection.execute(artifact.sql, artifact.params).fetchall()
+            normalized = [(row[0], str(row[1])[:10], int(row[2]), int(row[3])) for row in actual]
+            assert normalized == expected
+            assert sum(row[2] for row in normalized) == sum(row[2] for row in expected)
+            assert sum(row[3] for row in normalized) == sum(row[3] for row in expected)
+            assert (
+                compare_analysis(
+                    artifacts[0].analysis,
+                    artifact.analysis,
+                    scope="result",
+                    bound_context_equal=True,
+                ).outcome.value
+                == "equivalent"
+            )
+
+
+@pytest.mark.parametrize("selection", ["order-time", "rank-time-score", "rank-time-partition"])
+def test_view_time_coordinates_cannot_capture_a_measure_output_alias(selection: str) -> None:
+    cube = _execution_orders(
+        dimensions=[Dimension(name="region", sql="{o}.region", type="string")],
+        measures=[
+            Measure(name="revenue", sql="{o}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    ).model_copy(update={"security_sql": "{orders}.owner = {ctx.viewer_id}"})
+    catalog = {"orders": cube}
+    views = {"calendar": View(name="calendar", fields={"selected": "orders.placed_at"})}
+    rank = None
+    if selection == "rank-time-score":
+        rank = PartitionRank(
+            partition_by=["orders.region"],
+            order_by=[RankOrder(field="calendar.selected", direction="desc")],
+            count=1,
+        )
+    elif selection == "rank-time-partition":
+        rank = PartitionRank(
+            partition_by=["calendar.selected"],
+            # This deliberately names the measure alias, not the time axis.
+            order_by=[RankOrder(field="orders.placed_at", direction="desc")],
+            count=1,
+        )
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue", "orders.n"],
+        aliases={"orders.placed_at": "orders.revenue"},
+        time_dimension=TimeWindow(
+            dimension="calendar.selected",
+            granularity="day",
+            range=("2023-01-01", "2026-01-01"),
+        ),
+        order=[("calendar.selected", "desc"), ("orders.region", "asc")],
+        rank=rank,
+    )
+    viewer = AuthContext(viewer_id="alice")
+    context = CatalogContext(namespace="time-coordinate-collision", semantic_revision="r1")
+    logical = to_logical_plan(query, catalog, views=views)
+    routed = apply_partition_to_plan(logical, cube)
+    artifacts = [
+        compile_query(query, catalog, views=views, viewer=viewer, catalog_context=context),
+        compile_plan(logical, catalog, viewer=viewer, catalog_context=context),
+        compile_plan(routed, catalog, viewer=viewer, catalog_context=context),
+    ]
+    expected = {
+        "order-time": [
+            ("A", "2025-01-15", 20, 1),
+            ("B", "2025-01-15", 40, 2),
+            ("A", "2023-01-15", 100, 2),
+            ("B", "2023-01-15", 70, 1),
+        ],
+        "rank-time-score": [("A", "2025-01-15", 20, 1), ("B", "2025-01-15", 40, 2)],
+        "rank-time-partition": [("B", "2025-01-15", 40, 2), ("A", "2023-01-15", 100, 2)],
+    }[selection]
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "CREATE TABLE orders_live(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "INSERT INTO orders_archive VALUES "
+            "('A',50,'2023-01-15','alice'),('A',50,'2023-01-15','alice'),"
+            "('B',70,'2023-01-15','alice'),('A',200,'2022-12-31','alice'),"
+            "('A',10000,'2023-01-15','blocked');"
+            "INSERT INTO orders_live VALUES "
+            "('A',20,'2025-01-15','alice'),"
+            "('B',20,'2025-01-15','alice'),('B',20,'2025-01-15','alice'),"
+            "('A',1000,'2026-01-01','alice'),('B',10000,'2025-01-15','blocked')"
+        )
+        # Old groups are richer than new ones: ranking by the captured
+        # measure instead of chronology selects the opposite period.
+        oracle = connection.execute(
+            "SELECT region, CAST(ts AS DATE), SUM(amt), COUNT(*) FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) "
+            "WHERE owner = 'alice' AND ts >= '2023-01-01' AND ts < '2026-01-01' "
+            "GROUP BY region, CAST(ts AS DATE)"
+        ).fetchall()
+        assert Counter(
+            (row[0], str(row[1]), int(row[2]), int(row[3])) for row in oracle
+        ) == Counter(
+            [
+                ("A", "2023-01-15", 100, 2),
+                ("B", "2023-01-15", 70, 1),
+                ("A", "2025-01-15", 20, 1),
+                ("B", "2025-01-15", 40, 2),
+            ]
+        )
+        for artifact in artifacts:
+            assert artifact.physical_sources_hit == ("archive", "live")
+            assert artifact.columns == ["region", "selected_day", "orders.placed_at", "n"]
+            actual = connection.execute(artifact.sql, artifact.params).fetchall()
+            normalized = [(row[0], str(row[1])[:10], int(row[2]), int(row[3])) for row in actual]
+            assert normalized == expected
+            assert sum(row[2] for row in normalized) == sum(row[2] for row in expected)
+            assert sum(row[3] for row in normalized) == sum(row[3] for row in expected)
+            assert (
+                compare_analysis(
+                    artifacts[0].analysis,
+                    artifact.analysis,
+                    scope="result",
+                    bound_context_equal=True,
+                ).outcome.value
+                == "equivalent"
+            )
+
+
+@pytest.mark.parametrize("alias_key", ["gross", "orders.placed_at", "calendar.selected"])
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("duplicate_target", [False, True])
+def test_explicit_measure_alias_wins_final_order_over_time_references(
+    alias_key: str, ranked: bool, duplicate_target: bool
+) -> None:
+    cube = _execution_orders(
+        dimensions=[Dimension(name="region", sql="{o}.region", type="string")],
+        measures=[
+            Measure(name="revenue", sql="{o}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    ).model_copy(update={"security_sql": "{orders}.owner = {ctx.viewer_id}"})
+    catalog = {"orders": cube}
+    views = {"calendar": View(name="calendar", fields={"selected": "orders.placed_at"})}
+    viewer = AuthContext(viewer_id="alice")
+    context = CatalogContext(namespace="explicit-alias-order", semantic_revision="r1")
+    aliases = {alias_key: "orders.revenue"}
+    if duplicate_target:
+        aliases["total"] = "orders.revenue"
+    output_alias = "total" if duplicate_target else alias_key
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue", "orders.n"],
+        aliases=aliases,
+        time_dimension=TimeWindow(
+            dimension="calendar.selected",
+            granularity="day",
+            range=("2023-01-01", "2026-01-01"),
+        ),
+        order=[(alias_key, "desc")],
+        rank=(
+            PartitionRank(
+                partition_by=["selected_day"],
+                order_by=[RankOrder(field=alias_key, direction="desc")],
+                count=1,
+            )
+            if ranked
+            else None
+        ),
+    )
+
+    def artifacts_for(request: SemanticQuery) -> list[CompiledQuery]:
+        logical = to_logical_plan(request, catalog, views=views)
+        routed = apply_partition_to_plan(logical, cube)
+        return [
+            compile_query(request, catalog, views=views, viewer=viewer, catalog_context=context),
+            compile_plan(logical, catalog, viewer=viewer, catalog_context=context),
+            compile_plan(routed, catalog, viewer=viewer, catalog_context=context),
+        ]
+
+    expected = (
+        [("A", "2023-01-15", 100, 2), ("B", "2025-01-15", 40, 2)]
+        if ranked
+        else [
+            ("A", "2023-01-15", 100, 2),
+            ("B", "2023-01-15", 70, 1),
+            ("B", "2025-01-15", 40, 2),
+            ("A", "2025-01-15", 20, 1),
+        ]
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "CREATE TABLE orders_live(region VARCHAR, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "INSERT INTO orders_archive VALUES "
+            "('A',50,'2023-01-15','alice'),('A',50,'2023-01-15','alice'),"
+            "('B',70,'2023-01-15','alice'),('A',200,'2022-12-31','alice'),"
+            "('A',10000,'2023-01-15','blocked');"
+            "INSERT INTO orders_live VALUES "
+            "('A',20,'2025-01-15','alice'),"
+            "('B',20,'2025-01-15','alice'),('B',20,'2025-01-15','alice'),"
+            "('A',1000,'2026-01-01','alice'),('B',10000,'2025-01-15','blocked')"
+        )
+        oracle = connection.execute(
+            "SELECT region, CAST(ts AS DATE), SUM(amt), COUNT(*) FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) "
+            "WHERE owner = 'alice' AND ts >= '2023-01-01' AND ts < '2026-01-01' "
+            "GROUP BY region, CAST(ts AS DATE) ORDER BY SUM(amt) DESC"
+        ).fetchall()
+        assert [(row[0], str(row[1]), int(row[2]), int(row[3])) for row in oracle] == [
+            ("A", "2023-01-15", 100, 2),
+            ("B", "2023-01-15", 70, 1),
+            ("B", "2025-01-15", 40, 2),
+            ("A", "2025-01-15", 20, 1),
+        ]
+        for limit in (None, 1):
+            artifacts = artifacts_for(query.model_copy(update={"limit": limit}))
+            wanted = expected if limit is None else expected[:1]
+            for artifact in artifacts:
+                assert artifact.columns == ["region", "selected_day", output_alias, "n"]
+                assert [
+                    output.sql_alias for output in artifact.analysis.outputs
+                ] == artifact.columns
+                assert artifact.physical_sources_hit == ("archive", "live")
+                assert {
+                    binding.reference
+                    for binding in artifact.analysis.binding_dependencies
+                    if binding.kind == "time_range"
+                } == {"orders.placed_at"}
+                actual = connection.execute(artifact.sql, artifact.params).fetchall()
+                normalized = [
+                    (row[0], str(row[1])[:10], int(row[2]), int(row[3])) for row in actual
+                ]
+                assert normalized == wanted
+                assert sum(row[2] for row in normalized) == sum(row[2] for row in wanted)
+                assert sum(row[3] for row in normalized) == sum(row[3] for row in wanted)
+                assert (
+                    compare_analysis(
+                        artifacts[0].analysis,
+                        artifact.analysis,
+                        scope="result",
+                        bound_context_equal=True,
+                    ).outcome.value
+                    == "equivalent"
+                )
+    if ranked:
+        # An explicit measure alias must not become a time grouping key,
+        # including when its spelling is the original view-window reference.
+        invalid = query.model_copy(
+            update={
+                "rank": PartitionRank(
+                    partition_by=[alias_key],
+                    order_by=[RankOrder(field="orders.revenue", direction="desc")],
+                    count=1,
+                )
+            }
+        )
+        logical = to_logical_plan(invalid, catalog, views=views)
+        routed = apply_partition_to_plan(logical, cube)
+        with pytest.raises(CompileError, match="must be a selected grouping key"):
+            compile_query(invalid, catalog, views=views, viewer=viewer)
+        for plan in (logical, routed):
+            with pytest.raises(CompileError, match="must be a selected grouping key"):
+                compile_plan(plan, catalog, viewer=viewer)
+
+
+@pytest.mark.parametrize("first_target", ["orders.code", "orders.key"])
+@pytest.mark.parametrize("ranked", [False, True])
+def test_duplicate_dimension_aliases_bind_actual_project_and_semantic_coordinates(
+    first_target: str, ranked: bool
+) -> None:
+    cube = _execution_orders(
+        dimensions=[Dimension(name="code", sql="{o}.code", type="number", aliases=["key"])],
+        measures=[
+            Measure(name="revenue", sql="{o}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    ).model_copy(update={"security_sql": "{orders}.owner = {ctx.viewer_id}"})
+    catalog = {"orders": cube}
+    viewer = AuthContext(viewer_id="alice")
+    context = CatalogContext(namespace="dimension-alias-coordinates", semantic_revision="r1")
+    query = SemanticQuery(
+        dimensions=["orders.code"],
+        measures=["orders.revenue", "orders.n"],
+        aliases={"gross": first_target, "total": "orders.code"},
+        time_dimension=TimeWindow(
+            dimension="orders.placed_at",
+            granularity="day",
+            range=("2023-01-01", "2026-01-01"),
+        ),
+        order=[("gross", "desc")],
+        rank=(
+            PartitionRank(
+                partition_by=["placed_at_day"],
+                order_by=[RankOrder(field="gross", direction="desc")],
+                count=1,
+            )
+            if ranked
+            else None
+        ),
+    )
+    expected = [(9, "2023-01-15", 100, 2), (1, "2025-01-15", 20, 1)]
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(code INTEGER, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "CREATE TABLE orders_live(code INTEGER, amt INTEGER, ts TIMESTAMP, owner VARCHAR);"
+            "INSERT INTO orders_archive VALUES "
+            "(9,50,'2023-01-15','alice'),(9,50,'2023-01-15','alice'),"
+            "(9,10000,'2023-01-15','blocked');"
+            "INSERT INTO orders_live VALUES (1,20,'2025-01-15','alice'),"
+            "(10,1000,'2026-01-01','alice')"
+        )
+        oracle = connection.execute(
+            "SELECT code, CAST(ts AS DATE), SUM(amt), COUNT(*) FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) "
+            "WHERE owner = 'alice' AND ts >= '2023-01-01' AND ts < '2026-01-01' "
+            "GROUP BY code, CAST(ts AS DATE) ORDER BY code DESC"
+        ).fetchall()
+        assert [(row[0], str(row[1]), row[2], row[3]) for row in oracle] == expected
+        for limit in (None, 1):
+            request = query.model_copy(update={"limit": limit})
+            logical = to_logical_plan(request, catalog)
+            routed = apply_partition_to_plan(logical, cube)
+            native_plan = explain_plan(request, catalog, viewer=viewer)
+            artifacts = [
+                compile_query(request, catalog, viewer=viewer, catalog_context=context),
+                compile_plan(logical, catalog, viewer=viewer, catalog_context=context),
+                compile_plan(routed, catalog, viewer=viewer, catalog_context=context),
+                compile_plan(native_plan, catalog, viewer=viewer, catalog_context=context),
+            ]
+            wanted = expected if limit is None else expected[:1]
+            for artifact in artifacts:
+                assert [col.alias for col in native_plan.project.columns] == artifact.columns
+                assert [out.sql_alias for out in artifact.analysis.outputs] == artifact.columns
+                assert artifact.columns == ["total", "placed_at_day", "revenue", "n"]
+                assert artifact.physical_sources_hit == ("archive", "live")
+                actual = connection.execute(artifact.sql, artifact.params).fetchall()
+                normalized = [(row[0], str(row[1])[:10], row[2], row[3]) for row in actual]
+                assert normalized == wanted
+                assert sum(row[2] for row in normalized) == sum(row[2] for row in wanted)
+                assert sum(row[3] for row in normalized) == sum(row[3] for row in wanted)
+                assert (
+                    compare_analysis(
+                        artifacts[0].analysis,
+                        artifact.analysis,
+                        scope="result",
+                        bound_context_equal=True,
+                    ).outcome.value
+                    == "equivalent"
+                )
+
+
+@pytest.mark.parametrize(
+    ("dimension_target", "order_ref"),
+    [
+        (target, ref)
+        for target in (None, "orders.region", "orders.key")
+        for ref in [
+            "compare.revenue.current",
+            "compare.gross.current",
+            "compare.total.current",
+            "total_current",
+            "region",
+            "orders.region",
+            "key",
+            "orders.key",
+            *(["area", "place"] if target is not None else []),
+        ]
+    ],
+)
+def test_duplicate_measure_aliases_preserve_compare_internal_coordinates(
+    dimension_target: str | None, order_ref: str
+) -> None:
+    cube = _execution_orders(
+        dimensions=[Dimension(name="region", sql="{o}.region", type="string", aliases=["key"])],
+        measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    )
+    catalog = {"orders": cube}
+    aliases = {"gross": "orders.revenue", "total": "orders.revenue"}
+    if dimension_target is not None:
+        aliases.update({"area": dimension_target, "place": "orders.key"})
+    dimension_output = "place" if dimension_target is not None else "region"
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue"],
+        aliases=aliases,
+        time_dimension=TimeWindow(dimension="orders.placed_at", range=("2025-01-01", "2025-02-01")),
+        compare=CompareWindow(mode="explicit", range=("2023-01-01", "2023-02-01")),
+        having=[Filter(dimension="compare.gross.current", op="gte", values=[0])],
+        order=[(order_ref, "desc")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(region VARCHAR, amt INTEGER, ts TIMESTAMP);"
+            "CREATE TABLE orders_live(region VARCHAR, amt INTEGER, ts TIMESTAMP);"
+            "INSERT INTO orders_archive VALUES ('A',10,'2023-01-15'),('A',90,'2023-02-01'),"
+            "('B',5,'2023-01-20');"
+            "INSERT INTO orders_live VALUES ('A',20,'2025-01-15'),('A',20,'2025-01-15'),"
+            "('A',1000,'2025-02-01'),('B',0,'2025-01-31')"
+        )
+        oracle = connection.execute(
+            "SELECT region, "
+            "SUM(amt) FILTER (WHERE ts >= '2025-01-01' AND ts < '2025-02-01'),"
+            "SUM(amt) FILTER (WHERE ts >= '2023-01-01' AND ts < '2023-02-01') FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) "
+            "GROUP BY region ORDER BY region"
+        ).fetchall()
+        assert oracle == [("A", 40, 10), ("B", 0, 5)]
+        for direction in ("asc", "desc"):
+            for limit in (None, 1):
+                request = query.model_copy(
+                    update={"order": [(order_ref, direction)], "limit": limit}
+                )
+                logical = to_logical_plan(request, catalog)
+                routed = apply_partition_to_plan(logical, cube)
+                native_plan = explain_plan(request, catalog)
+                assert [col.alias for col in native_plan.project.columns] == [
+                    dimension_output,
+                    "total",
+                ]
+                artifacts = [
+                    compile_query(request, catalog),
+                    compile_plan(logical, catalog),
+                    compile_plan(routed, catalog),
+                    compile_plan(native_plan, catalog),
+                ]
+                expected = [("A", 40, 10, 30, 300), ("B", 0, 5, -5, -100)]
+                measure_order = order_ref.startswith("compare.") or order_ref == "total_current"
+                expected.sort(
+                    key=lambda row: row[1] if measure_order else row[0],
+                    reverse=direction == "desc",
+                )
+                wanted = expected if limit is None else expected[:1]
+                for artifact in artifacts:
+                    assert artifact.physical_sources_hit == ("archive", "live")
+                    assert artifact.columns == [
+                        dimension_output,
+                        "total_current",
+                        "total_prior",
+                        "total_delta",
+                        "total_pct_change",
+                    ]
+                    assert [out.sql_alias for out in artifact.analysis.outputs] == artifact.columns
+                    assert [meta.name for meta in artifact.column_meta] == artifact.columns
+                    assert artifact.column_meta[0].kind == "dimension"
+                    dimension_node = next(
+                        node
+                        for node in artifact.analysis.nodes
+                        if node.node_id == artifact.analysis.outputs[0].node_id
+                    )
+                    assert dimension_node.catalog_ref == "orders.region"
+                    actual = connection.execute(artifact.sql, artifact.params).fetchall()
+                    assert actual == wanted
+                    assert Counter(actual) == Counter(wanted)
+                    assert sum(row[1] for row in actual) == sum(row[1] for row in wanted)
+                    assert sum(row[2] for row in actual) == sum(row[2] for row in wanted)
+                    analysis_result = artifact.analysis.result
+                    original_result = artifacts[0].analysis.result
+                    assert analysis_result is not None and original_result is not None
+                    assert analysis_result.order == original_result.order
+                    order_node_id, order_direction = analysis_result.order[0]
+                    order_node = next(
+                        node for node in artifact.analysis.nodes if node.node_id == order_node_id
+                    )
+                    assert order_direction == direction
+                    if measure_order:
+                        assert order_node.kind == "comparison"
+                        assert order_node.period_role == "current"
+                    else:
+                        assert order_node.catalog_ref == "orders.region"
+
+
+@pytest.mark.parametrize("explicit_key", [False, True])
+@pytest.mark.parametrize("order_ref", ["orders.key", "customers.key", "total_current", "key"])
+def test_compare_dimension_synonyms_refuse_ambiguity_but_honor_explicit_aliases(
+    explicit_key: bool, order_ref: str
+) -> None:
+    orders = _execution_orders(
+        dimensions=[
+            Dimension(name="region", sql="{o}.region", type="string", aliases=["key"]),
+            Dimension(name="customer_id", sql="{o}.customer_id", type="number"),
+        ],
+        measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    ).model_copy(
+        update={
+            "joins": [
+                Join(to="customers", on="{o}.customer_id = {c}.id", relationship="many_to_one")
+            ]
+        }
+    )
+    customers = Cube(
+        name="customers",
+        table="customers",
+        alias="c",
+        dialect=Dialect.DUCKDB,
+        dimensions=[
+            Dimension(name="id", sql="{c}.id", type="number"),
+            Dimension(name="country", sql="{c}.country", type="string", aliases=["key"]),
+        ],
+    )
+    catalog = {"orders": orders, "customers": customers}
+    # Neither total_current nor key is emitted for the dimension; area wins.
+    # Both still denote that explicit target, not a measure facet or another
+    # cube's input synonym.
+    aliases = {"total_current": "orders.key"}
+    if explicit_key:
+        aliases["key"] = "orders.region"
+    aliases.update(
+        {
+            "area": "orders.region",
+            "zone": "customers.country",
+            "gross": "orders.revenue",
+            "total": "orders.revenue",
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["orders.region", "customers.country"],
+        measures=["orders.revenue"],
+        aliases=aliases,
+        time_dimension=TimeWindow(dimension="orders.placed_at", range=("2025-01-01", "2025-02-01")),
+        compare=CompareWindow(mode="explicit", range=("2023-01-01", "2023-02-01")),
+        order=[(order_ref, "asc")],
+    )
+    logical = to_logical_plan(query, catalog)
+    routed = apply_partition_to_plan(logical, orders)
+    if order_ref == "key" and not explicit_key:
+        with pytest.raises(CompileError, match="ambiguous comparison dimension reference"):
+            compile_query(query, catalog)
+        for plan in (logical, routed):
+            with pytest.raises(CompileError, match="ambiguous comparison dimension reference"):
+                compile_plan(plan, catalog)
+        return
+    artifacts = [
+        compile_query(query, catalog),
+        compile_plan(logical, catalog),
+        compile_plan(routed, catalog),
+    ]
+    expected = [("A", "Z", 40, 10, 30, 300), ("B", "Y", 0, 5, -5, -100)]
+    country_order = order_ref == "customers.key"
+    expected.sort(key=lambda row: row[1] if country_order else row[0])
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE customers(id INTEGER, country VARCHAR);"
+            "INSERT INTO customers VALUES (1,'Z'),(2,'Y');"
+            "CREATE TABLE orders_archive(region VARCHAR, customer_id INTEGER, "
+            "amt INTEGER, ts TIMESTAMP);"
+            "CREATE TABLE orders_live(region VARCHAR, customer_id INTEGER, "
+            "amt INTEGER, ts TIMESTAMP);"
+            "INSERT INTO orders_archive VALUES "
+            "('A',1,10,'2023-01-15'),('B',2,5,'2023-01-20');"
+            "INSERT INTO orders_live VALUES "
+            "('A',1,20,'2025-01-15'),('A',1,20,'2025-01-15'),('B',2,0,'2025-01-31')"
+        )
+        oracle = connection.execute(
+            "SELECT o.region, c.country, "
+            "SUM(amt) FILTER (WHERE ts >= '2025-01-01' AND ts < '2025-02-01'),"
+            "SUM(amt) FILTER (WHERE ts >= '2023-01-01' AND ts < '2023-02-01') FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) o "
+            "JOIN customers c ON o.customer_id = c.id GROUP BY o.region, c.country"
+        ).fetchall()
+        assert Counter(oracle) == Counter([("A", "Z", 40, 10), ("B", "Y", 0, 5)])
+        for artifact in artifacts:
+            assert artifact.columns == [
+                "area",
+                "zone",
+                "total_current",
+                "total_prior",
+                "total_delta",
+                "total_pct_change",
+            ]
+            assert [meta.name for meta in artifact.column_meta] == artifact.columns
+            assert [out.sql_alias for out in artifact.analysis.outputs] == artifact.columns
+            actual = connection.execute(artifact.sql, artifact.params).fetchall()
+            assert actual == expected
+            assert Counter(actual) == Counter(expected)
+            assert sum(row[2] for row in actual) == 40
+            assert sum(row[3] for row in actual) == 15
+            analysis_result = artifact.analysis.result
+            assert analysis_result is not None
+            order_node_id, _direction = analysis_result.order[0]
+            node = next(node for node in artifact.analysis.nodes if node.node_id == order_node_id)
+            assert node.catalog_ref == ("customers.country" if country_order else "orders.region")
+
+
+@pytest.mark.parametrize(
+    ("dimension_synonym", "measure_alias"),
+    [(False, None), (True, None), (False, "orders.revenue"), (False, "orders.n")],
+)
+def test_compare_order_analysis_binds_the_emitted_coordinate(
+    dimension_synonym: bool, measure_alias: str | None
+) -> None:
+    cube = _execution_orders(
+        dimensions=[
+            Dimension(
+                name="region",
+                sql="{o}.region",
+                type="string",
+                aliases=["revenue_current"],
+            )
+        ],
+        measures=[
+            Measure(name="revenue", sql="{o}.amount", agg="sum"),
+            Measure(name="n", sql="*", agg="count"),
+        ],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    )
+    catalog = {"orders": cube}
+    aliases = (
+        {"total": "orders.revenue", "counted": "orders.n"}
+        if dimension_synonym
+        else {
+            "total_current": "orders.n",
+            "counted": "orders.n",
+            "total": "orders.revenue",
+        }
+    )
+    order_ref = "revenue_current" if dimension_synonym else "total_current"
+    coordinate = "region" if dimension_synonym else "total_current"
+    if measure_alias is not None:
+        aliases = {measure_alias: "orders.revenue", "counted": "orders.n"}
+        order_ref = "compare.revenue.current"
+        coordinate = f"{measure_alias}_current"
+    revenue_output = measure_alias or "total"
+    query = SemanticQuery(
+        dimensions=["orders.region"],
+        measures=["orders.revenue", "orders.n"],
+        aliases=aliases,
+        time_dimension=TimeWindow(dimension="orders.placed_at", range=("2025-01-01", "2025-02-01")),
+        compare=CompareWindow(mode="explicit", range=("2023-01-01", "2023-02-01")),
+    )
+    columns = [
+        "region",
+        f"{revenue_output}_current",
+        f"{revenue_output}_prior",
+        f"{revenue_output}_delta",
+        f"{revenue_output}_pct_change",
+        "counted_current",
+        "counted_prior",
+        "counted_delta",
+        "counted_pct_change",
+    ]
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(region VARCHAR, amt INTEGER, ts TIMESTAMP);"
+            "CREATE TABLE orders_live(region VARCHAR, amt INTEGER, ts TIMESTAMP);"
+            "INSERT INTO orders_archive VALUES ('A',10,'2023-01-15'),('B',5,'2023-01-20');"
+            "INSERT INTO orders_live VALUES ('A',70,'2025-01-15'),"
+            "('B',20,'2025-01-15'),('B',20,'2025-01-15'),('A',1000,'2025-02-01')"
+        )
+        oracle = connection.execute(
+            "SELECT region, "
+            "SUM(CASE WHEN ts >= '2025-01-01' AND ts < '2025-02-01' THEN amt ELSE 0 END),"
+            "SUM(CASE WHEN ts >= '2023-01-01' AND ts < '2023-02-01' THEN amt ELSE 0 END),"
+            "SUM(CASE WHEN ts >= '2025-01-01' AND ts < '2025-02-01' THEN 1 ELSE 0 END),"
+            "SUM(CASE WHEN ts >= '2023-01-01' AND ts < '2023-02-01' THEN 1 ELSE 0 END) FROM "
+            "(SELECT * FROM orders_archive UNION ALL SELECT * FROM orders_live) o GROUP BY region"
+        ).fetchall()
+        assert Counter(oracle) == Counter([("A", 70, 10, 1, 1), ("B", 40, 5, 2, 1)])
+        for direction in ("asc", "desc"):
+            expected = [
+                ("A", 70, 10, 60, 600, 1, 1, 0, 0),
+                ("B", 40, 5, 35, 700, 2, 1, 1, 100),
+            ]
+            expected.sort(
+                key=lambda row: row[0] if dimension_synonym else row[1],
+                reverse=direction == "desc",
+            )
+            if measure_alias is None:
+                # The former independent lookup chose the opposing order:
+                # a revenue facet for the synonym, or n for the discarded alias.
+                wrong = sorted(
+                    expected,
+                    key=lambda row: row[1] if dimension_synonym else row[5],
+                    reverse=direction == "desc",
+                )
+                assert wrong[0][0] != expected[0][0]
+            for limit in (None, 1):
+                request = query.model_copy(
+                    update={"order": [(order_ref, direction)], "limit": limit}
+                )
+                logical = to_logical_plan(request, catalog)
+                routed = apply_partition_to_plan(logical, cube)
+                artifacts = [
+                    compile_query(request, catalog),
+                    compile_plan(logical, catalog),
+                    compile_plan(routed, catalog),
+                ]
+                wanted = expected if limit is None else expected[:1]
+                for artifact in artifacts:
+                    assert artifact.physical_sources_hit == ("archive", "live")
+                    assert artifact.columns == columns
+                    assert [meta.name for meta in artifact.column_meta] == columns
+                    assert [out.sql_alias for out in artifact.analysis.outputs] == columns
+                    result = artifact.analysis.result
+                    assert result is not None
+                    output = next(
+                        out for out in artifact.analysis.outputs if out.sql_alias == coordinate
+                    )
+                    assert result.order == ((output.node_id, direction),)
+                    node = next(
+                        item for item in artifact.analysis.nodes if item.node_id == output.node_id
+                    )
+                    if dimension_synonym:
+                        assert node.kind == "dimension"
+                        assert node.catalog_ref == "orders.region"
+                    else:
+                        assert node.kind == "comparison"
+                        assert node.period_role == "current"
+                        operand = next(
+                            item
+                            for item in artifact.analysis.nodes
+                            if item.node_id == node.operand_ids[0]
+                        )
+                        assert operand.catalog_ref == "orders.revenue"
+                    actual = connection.execute(artifact.sql, artifact.params).fetchall()
+                    assert actual == wanted
+                    assert Counter(actual) == Counter(wanted)
+                    for index in (1, 2, 5, 6):
+                        assert sum(int(row[index]) for row in actual) == sum(
+                            int(row[index]) for row in wanted
+                        )
+
+
+@pytest.mark.parametrize("facet", ["current", "prior", "delta", "pct_change"])
+@pytest.mark.parametrize("measure_alias", [None, "total"])
+@pytest.mark.parametrize("alias_dimension", [False, True])
+def test_compare_completed_output_rejects_dimension_measure_facet_collision(
+    facet: str, measure_alias: str | None, alias_dimension: bool
+) -> None:
+    output_name = f"{measure_alias or 'revenue'}_{facet}"
+    cube = _execution_orders(
+        dimensions=[
+            Dimension(
+                name="region" if alias_dimension else output_name,
+                sql="{o}.region",
+                type="string",
+                aliases=["key"],
+            )
+        ],
+        measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")],
+        renames={"revenue": "amt", "placed_at": "ts"},
+    )
+    catalog = {"orders": cube}
+    aliases = {output_name: "orders.key"} if alias_dimension else {}
+    if measure_alias is not None:
+        aliases.update({"gross": "orders.revenue", measure_alias: "orders.revenue"})
+    query = SemanticQuery(
+        dimensions=["orders.key"],
+        measures=["orders.revenue"],
+        aliases=aliases,
+        time_dimension=TimeWindow(dimension="orders.placed_at", range=("2025-01-01", "2025-02-01")),
+        compare=CompareWindow(mode="explicit", range=("2023-01-01", "2023-02-01")),
+    )
+    logical = to_logical_plan(query, catalog)
+    routed = apply_partition_to_plan(logical, cube)
+    message = rf"Comparison output column '{output_name}' is duplicated.*Choose distinct"
+    with pytest.raises(CompileError, match=message):
+        compile_query(query, catalog)
+    for plan in (logical, routed):
+        with pytest.raises(CompileError, match=message):
+            compile_plan(plan, catalog)
 
 
 def test_route_all_sources_when_query_unbounded() -> None:

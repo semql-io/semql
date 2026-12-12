@@ -335,3 +335,35 @@ decoding, including ambiguity/precision refusal and cleanup/cancellation.
 Both final test commands ran with `PYTHONTZPATH=''`, exercising the declared
 timezone-data package instead of a system database. Large follow-up source
 review cleared all predicate-slice findings after these repairs.
+
+### Physical-source discovery and pruning repair proof
+
+Bounded native PostgreSQL/ClickHouse reproductions confirmed discarded catalog
+expressions could fail inactive-qualifier resolution, and a window on another
+cube or time axis could incorrectly prune sources. Discovery now uses the
+authorized source catalog without adding joins, bindings or table-template
+aliases. Physical pruning is restricted to the canonical owning routing axis.
+
+Follow-up regressions cover renamed views through direct and logical-plan
+compilation, canonical analysis bindings, explicit/previous comparison periods,
+and current-empty/prior-empty/both-empty routing. Ordering and ranking use
+the unique projected time coordinate, preventing legal measure output aliases
+from capturing the canonical axis during plan round-trips. Explicit measure
+output aliases retain precedence in both ordinary and ranked final ordering;
+opposing chronology/revenue fixtures cover canonical-looking and view aliases.
+Independent full row-bag, total and count oracles retain the existing NULL
+percentage change for a missing comparison operand.
+
+Follow-up alias regressions retain accepted duplicate targets and input synonyms,
+resolve native output coordinates by canonical field identity, keep comparison
+CTE/join names canonical and reject duplicate completed comparison columns.
+Comparison SQL and analysis share resolved output coordinates instead of
+independently guessing alias precedence.
+
+Final targeted checks passed 496 compiler/plan/partition/view/comparison/security
+tests, with one existing expected failure, and 246 native PostgreSQL/ClickHouse
+cases, with 117 explicitly inapplicable backend cells skipped. Ruff, mypy and
+Pyright passed for nine affected files; API comparison against the current
+default branch found no breaking changes.
+Large follow-up source review cleared the physical-source, time-view and output
+coordinate repairs, including the final comparison facet boundary.

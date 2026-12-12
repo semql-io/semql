@@ -63,6 +63,7 @@ from sqlglot.errors import ParseError
 import semql.logical as _logical_mod
 from semql._resolve import (
     CONTEXT_PLACEHOLDER_RE,
+    field_reference_matches,
     find_field,
     resolve_query_fields,
     resolve_sql,
@@ -1683,15 +1684,14 @@ class _CompileEnv:
                 self.applied_rollup = rollup.name
                 self.plan = rollup_plan
 
-        # Time-partitioned source routing (#48). For each cube in the
-        # join graph that declares ``physical_sources``, intersect
-        # the plan's ``time_window.range`` with each source's range
-        # and stash the matched names. ``_from_clause_stage`` reads
-        # this to dispatch the partitioned emit path.
+        # Route the canonical owning axis through every effective period.
+        # CompareSplit supplies both ranges; each inner SELECT still applies
+        # its own ordinary time bounds above the retained source union.
+        # ``_from_clause_stage`` dispatches from these matched names.
         for s in self.plan.scans:
             c = s.cube
             if c.physical_sources:
-                matched = select_physical_sources(c, self.plan.time_window)
+                matched = _logical_mod.physical_sources_for_plan(self.plan, c)
                 self.physical_sources_matched[c.name] = tuple(s.name for s in matched)
 
         # Derive the join-graph view from the plan. The plan's
@@ -1756,13 +1756,16 @@ class _CompileEnv:
             [d.name for _, d in self.dim_fields],
             [m.name for _, m in self.measure_fields],
         )
-        self.dim_col_names: list[str] = [self._col_name(c, d.name) for c, d in self.dim_fields]
+        self.dim_col_names: list[str] = [
+            self.base_column_name(c, d.name) for c, d in self.dim_fields
+        ]
         self.measure_col_names: list[str] = [
-            self._col_name(c, m.name) for c, m in self.measure_fields
+            self.base_column_name(c, m.name) for c, m in self.measure_fields
         ]
         # Alias placeholder — populated after the time-block below,
         # once ``self.time_col_name`` is set.
         self.alias_map: dict[str, str] = {}
+        self.resolved_output_order: tuple[tuple[str, str], ...] | None = None
 
         # Time-block: read granularity from the plan, not the spec tree.
         # The plan's ``time_window`` is the lowered representation of
@@ -1776,7 +1779,9 @@ class _CompileEnv:
             assert self.time_dim is not None and plan_time_window is not None
             granularity = plan_time_window.granularity
             assert granularity is not None
-            self.time_col_name = f"{self.time_dim.name}_{granularity}"
+            self.time_col_name = next(
+                col.alias for col in self.plan.project.columns if col.kind == "time"
+            )
 
         # Output column aliases. Validate every alias (resolves
         # to a declared field; key doesn't collide with an existing
@@ -1805,9 +1810,9 @@ class _CompileEnv:
                     )
                 # The original col_name for this field is what
                 # projection emits; we substitute the alias key in
-                # its place. ``_col_name`` returns either the bare
+                # its place. ``base_column_name`` returns either the bare
                 # name or ``{cube}_{name}`` for collisions.
-                original_col = self._col_name(ref_cube, ref_field.name)
+                original_col = self.base_column_name(ref_cube, ref_field.name)
                 # If the alias target is a measure / dim that's
                 # already in the query, replace its column name with
                 # the alias key. If the target is a measure / dim
@@ -1823,11 +1828,28 @@ class _CompileEnv:
                 self.alias_map[original_col] = alias_key
                 existing_cols.add(alias_key)
 
+            # Bind the native Project to the same last-alias-wins coordinates
+            # used by emission. Canonical ColumnRef identities stay unchanged;
+            # a prebuilt plan is copied, never mutated.
+            if any(col.alias in self.alias_map for col in self.plan.project.columns):
+                self.plan = _dc_replace(
+                    self.plan,
+                    project=_dc_replace(
+                        self.plan.project,
+                        columns=[
+                            _dc_replace(col, alias=self.alias_map[col.alias])
+                            if col.alias in self.alias_map
+                            else col
+                            for col in self.plan.project.columns
+                        ],
+                    ),
+                )
+
     # ------------------------------------------------------------------
     # Helpers — were inline closures inside ``compile_query`` before.
     # ------------------------------------------------------------------
 
-    def _col_name(self, cube: Cube, field_name: str) -> str:
+    def base_column_name(self, cube: Cube, field_name: str) -> str:
         return output_alias(cube.name, field_name, self._collisions)
 
     def field_is_masked(self, field: Measure | Dimension | TimeDimension) -> bool:
@@ -2217,15 +2239,18 @@ class _CompileEnv:
         # Inactive cubes may share aliases with this source. Give their names
         # nonlocal discovery-only qualifiers instead of impersonating a local
         # column. Active aliases and identifier context keep normal precedence.
+        # A fragment's execution catalog omits other backends; only discovery
+        # may recognize their original, authorized declarations.
+        discovery_catalog = self.physical_scan_catalog or self.catalog
         precedence = {*self.cube_aliases, *self.cube_aliases.values(), *self.ctx}
         reserved = {
             key.casefold()
             for key in chain(
-                precedence, self.catalog, (known.alias for known in self.catalog.values())
+                precedence, discovery_catalog, (known.alias for known in discovery_catalog.values())
             )
         }
         aliases: dict[str, str] = {}
-        for index, (name, known) in enumerate(self.catalog.items()):
+        for index, (name, known) in enumerate(discovery_catalog.items()):
             if name in self.cube_aliases:
                 continue
             qualifier = f"_semql_foreign_{index}"
@@ -2325,7 +2350,13 @@ class _CompileEnv:
         measure_count = 0
         for col in self.plan.project.columns:
             col_name = col.alias
-            out_name = self.alias_map.get(col_name, col_name) if apply_aliases else col_name
+            # Native Project aliases are already resolved. Compare CTEs retain
+            # canonical internal names, independently of public output aliases.
+            out_name = (
+                col_name
+                if apply_aliases or col.kind == "time"
+                else self.base_column_name(col.cube, col.field_name)
+            )
             if col.kind == "dimension":
                 assert col.field is not None and isinstance(col.field, Dimension)
                 expr = self.masked_field_expr(
@@ -2580,6 +2611,7 @@ class _CompileEnv:
                 evaluated_scopes=tuple(sorted(self.evaluated_scopes)),
                 applied_rollup=result.applied_rollup,
                 physical_sources_hit=result.physical_sources_hit,
+                _resolved_output_order=self.resolved_output_order,
                 scope_coverage=(
                     "not_established"
                     if self.viewer is not None
@@ -2640,10 +2672,22 @@ def _resolve_compare_outer_ref(
     *,
     what: str,
     measure_aliases: dict[str, str] | None = None,
+    dimension_refs: dict[str, set[str]] | None = None,
+    dimension_aliases: dict[str, str] | None = None,
 ) -> str:
     """Resolve canonical or aliased compare output references."""
+    if dimension_aliases is not None and ref in dimension_aliases:
+        return dimension_aliases[ref]
     if ref in outer_columns:
         return ref
+    candidates = dimension_refs.get(ref) if dimension_refs is not None else None
+    if candidates:
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        raise CompileError(
+            f"{what} {ref!r}: ambiguous comparison dimension reference. "
+            f"Use a qualified field or an output alias from {sorted(candidates)}."
+        )
     if ref.startswith("compare.") and ref.count(".") == 2:
         _, measure_name, facet = ref.split(".", 2)
         if facet not in _COMPARE_FACETS:
@@ -2652,7 +2696,11 @@ def _resolve_compare_outer_ref(
                 f"Supported: {', '.join(_COMPARE_FACETS)}."
             )
         aliases = measure_aliases or {}
-        if measure_name not in measure_col_names and measure_name not in aliases.values():
+        if (
+            measure_name not in measure_col_names
+            and measure_name not in aliases
+            and measure_name not in aliases.values()
+        ):
             raise CompileError(
                 f"{what} {ref!r}: measure {measure_name!r} is not in this "
                 f"query's measures. Add it to ``measures`` or pick from "
@@ -2699,8 +2747,33 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
     outer = outer.with_("current", current_inner, copy=False)
     outer = outer.with_("prior", prior_inner, copy=False)
 
+    # Keep accepted input names separate from emitted coordinates. In particular,
+    # duplicate alias targets emit only the last alias, and bare input synonyms
+    # can match dimensions on more than one cube.
+    dimension_refs: dict[str, set[str]] = {}
+    for requested, (cube, dimension), col_name in zip(
+        q.dimensions, env.dim_fields, dim_col_names, strict=True
+    ):
+        output_name = env.alias_map.get(col_name, col_name)
+        refs = {requested, col_name}
+        for name in (dimension.name, *dimension.aliases):
+            if field_reference_matches(name, cube, dimension):
+                refs.update((name, f"{cube.name}.{name}"))
+        for ref in refs:
+            dimension_refs.setdefault(ref, set()).add(output_name)
+    dimension_aliases: dict[str, str] = {}
+    for alias, target in q.aliases.items():
+        for (cube, dimension), col_name in zip(env.dim_fields, dim_col_names, strict=True):
+            if field_reference_matches(target, cube, dimension):
+                # Explicit output aliases outrank coincident input synonyms
+                # and facets, even when a later alias is physically emitted.
+                dimension_aliases[alias] = env.alias_map.get(col_name, col_name)
+                break
+
     outer_columns: list[str] = []
+    canonical_output_columns: list[str] = []
     for col_name in dim_col_names:
+        output_name = env.alias_map.get(col_name, col_name)
         outer = outer.select(
             exp.alias_(
                 exp.Anonymous(
@@ -2710,12 +2783,13 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
                         exp.column(col_name, table="prior"),
                     ],
                 ),
-                col_name,
+                output_name,
                 copy=False,
             ),
             copy=False,
         )
-        outer_columns.append(col_name)
+        outer_columns.append(output_name)
+        canonical_output_columns.append(col_name)
     if env.has_time_breakdown:
         assert time_col_name is not None
         outer = outer.select(
@@ -2733,10 +2807,16 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
             copy=False,
         )
         outer_columns.append(time_col_name)
+        canonical_output_columns.append(time_col_name)
 
     measure_aliases = {
         col_name: env.alias_map.get(col_name, col_name) for col_name in measure_col_names
     }
+    for alias, target in q.aliases.items():
+        for (cube, measure), col_name in zip(env.measure_fields, measure_col_names, strict=True):
+            if field_reference_matches(target, cube, measure):
+                measure_aliases[alias] = env.alias_map.get(col_name, col_name)
+                break
     for col_name in measure_col_names:
         output_name = measure_aliases[col_name]
         cur_ref = exp.column(col_name, table="current")
@@ -2793,6 +2873,17 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         outer = outer.select(exp.alias_(pct_expr, pct_col, copy=False), copy=False)
 
         outer_columns.extend([cur_col, pri_col, delta_col, pct_col])
+        canonical_output_columns.extend(f"{col_name}_{facet}" for facet in _COMPARE_FACETS)
+
+    seen_columns: set[str] = set()
+    for name in outer_columns:
+        if name in seen_columns:
+            raise CompileError(
+                f"Comparison output column {name!r} is duplicated. "
+                "Choose distinct dimension aliases and measure aliases, including "
+                "their generated _current, _prior, _delta and _pct_change columns."
+            )
+        seen_columns.add(name)
 
     outer = outer.from_(exp.to_table("current"), copy=False)
     join_dims = dim_col_names + ([time_col_name] if time_col_name else [])
@@ -2850,6 +2941,7 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
             copy=False,
         )
 
+    resolved_order: list[tuple[str, str]] = []
     for ref, direction in env.plan.order.keys:
         col = _resolve_compare_outer_ref(
             ref,
@@ -2857,11 +2949,17 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
             measure_col_names,
             what="ORDER BY",
             measure_aliases=measure_aliases,
+            dimension_refs=dimension_refs,
+            dimension_aliases=dimension_aliases,
         )
+        resolved_order.append((col, direction))
         outer = outer.order_by(
             exp.Ordered(this=exp.column(col, table="compared"), desc=(direction == "desc")),
             copy=False,
         )
+    # Analysis consumes these same emitted coordinates, not the original input
+    # names whose alias/synonym spellings can also denote other semantic nodes.
+    env.resolved_output_order = tuple(resolved_order)
     if env.plan.limit.limit is not None:
         outer = outer.limit(int(env.plan.limit.limit), copy=False)
     if env.plan.limit.offset is not None and env.plan.limit.offset > 0:
@@ -2871,17 +2969,9 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
     )
     sql = outer.sql(dialect=env.sqlglot_dialect, pretty=False, normalize_functions=False)
 
-    canonical_output_columns = [
-        next(
-            (
-                f"{canonical}{name[len(alias) :]}"
-                for canonical, alias in measure_aliases.items()
-                if name.startswith(f"{alias}_")
-            ),
-            name,
-        )
-        for name in outer_columns
-    ]
+    # Metadata follows the originating canonical fields, not alias spelling.
+    # Outer names can be synonyms or resemble another measure's facet prefix;
+    # CTE projections and join coordinates above remain canonical.
     cm = _build_column_meta(
         canonical_output_columns,
         env.dim_fields,
@@ -3272,6 +3362,12 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
         if col_name != m.name:
             measure_alias_map[col_name] = agg_node
 
+    def explicit_output_coordinate(ref: str) -> str:
+        """Bind an accepted alias once, including canonical input synonyms."""
+        alias_cube, alias_field = _resolve_field(q.aliases[ref], env.catalog)
+        original_name = env.base_column_name(alias_cube, alias_field.name)
+        return env.alias_map.get(original_name, original_name)
+
     # Inline derived measures — ad-hoc ratios / sums / diffs composed
     # at query time over existing catalog measures. Each gets a fresh
     # SELECT projection + an alias-map entry so order / having can
@@ -3342,11 +3438,10 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
         window_columns = list(columns)
         used_rank_names = set(window_columns)
         for ref, _direction in env.plan.order.keys:
-            canonical = q.aliases.get(ref, ref)
-            if selected.get(canonical, selected.get(ref, ref)) in columns:
+            if ref in q.aliases or selected.get(ref, ref) in columns:
                 continue
             try:
-                owner_cube, ordered_field = _resolve_field(canonical, env.catalog)
+                owner_cube, ordered_field = _resolve_field(ref, env.catalog)
             except CompileError:
                 continue
             if isinstance(ordered_field, Measure):
@@ -3361,11 +3456,9 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
                 )
                 window_columns.append(hidden_name)
                 rank_order_hidden[ref] = hidden_name
-                rank_order_hidden[canonical] = hidden_name
 
         def rank_output(ref: str) -> str:
-            canonical = q.aliases.get(ref, ref)
-            name = selected.get(canonical, selected.get(ref, ref))
+            name = explicit_output_coordinate(ref) if ref in q.aliases else selected.get(ref, ref)
             if name not in columns:
                 raise CompileError(
                     f"Ranking reference {ref!r} must name a selected grouped output."
@@ -3374,7 +3467,7 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
 
         ranked_output_refs.update(
             {
-                ref: selected.get(q.aliases.get(ref, ref), selected.get(ref, ref))
+                ref: explicit_output_coordinate(ref) if ref in q.aliases else selected.get(ref, ref)
                 for ref in (*q.dimensions, *q.measures)
             }
         )
@@ -3604,21 +3697,28 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
             )
 
     for ref, direction in env.plan.order.keys:
-        if ref.startswith("compare."):
+        if ref.startswith("compare.") and ref not in q.aliases:
             raise CompileError(
                 f"ORDER BY {ref!r}: ``compare.<measure>.<facet>`` "
                 "references are only valid when the query sets "
                 "``compare=CompareWindow(...)``."
             )
         hidden_order_name = rank_order_hidden.get(ref) if q.rank is not None else None
-        if hidden_order_name is not None:
-            order_target: exp.Expression = exp.column(hidden_order_name, table="_semql_ranked")
+        order_target: exp.Expression
+        if ref in q.aliases:
+            # Dereference once to the validated logical target, then bind its
+            # actual projected coordinate. Several accepted aliases may target
+            # one field; only the last alias is physically emitted.
+            order_target = exp.column(
+                explicit_output_coordinate(ref),
+                table="_semql_ranked" if q.rank is not None else None,
+            )
+        elif hidden_order_name is not None:
+            order_target = exp.column(hidden_order_name, table="_semql_ranked")
         elif q.rank is not None:
             ranked_name = ranked_output_refs.get(ref)
             if ranked_name is None:
                 ranked_name = qualified_to_output.get(ref)
-            if ranked_name is None:
-                ranked_name = ranked_output_refs.get(q.aliases.get(ref, ref))
             if ranked_name is None:
                 try:
                     ranked_cube, ranked_field = _resolve_field(ref, env.catalog)
@@ -4051,18 +4151,9 @@ def compile_federated_fragment(
         source_cube = source_catalog.get(scan.cube.name, scan.cube)
         if source_cube.physical_sources:
             # Raw-row fragments express time bounds as ordinary filters.
-            # Retain the original owning window for physical pruning only;
-            # it must not prune an unrelated cube's routing dimension.
-            window = (
-                source_time_window
-                if source_time_window is not None
-                and source_cube.time_partition is not None
-                and source_time_window.dimension
-                == f"{source_cube.name}.{source_cube.time_partition.time_dimension}"
-                else None
-            )
+            # Apply the same owner/axis rule to the original window here.
             env.physical_sources_matched[source_cube.name] = tuple(
-                source.name for source in select_physical_sources(source_cube, window)
+                source.name for source in select_physical_sources(source_cube, source_time_window)
             )
     return env.emit()
 

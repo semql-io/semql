@@ -76,6 +76,14 @@ packages version in lockstep. Format loosely follows
   owning-window pruning in both federation modes.
 - Apply viewer/policy cube and field visibility (including view aliases)
   before federation's value-validating resolution.
+- Prune physical sources only on the resolved owning time axis, including both
+  comparison periods. Preserve view-time ordering, ranking and output names
+  through logical-plan round-trips. Discover unused authorized catalog references
+  without introducing joins, bindings or physical table-name alias substitution.
+- Resolve native output-alias ordering against emitted coordinates, including
+  accepted duplicate alias targets and dimension synonyms. Keep comparison
+  projection, metadata and semantic ordering aligned; reject collisions between
+  dimension aliases and generated comparison facets.
 - Preserve mapped schemas when every physical partition is pruned and render
   multi-source unions as valid subqueries.
 - Resolve PostgreSQL DB-API physical types through the driver's registry,

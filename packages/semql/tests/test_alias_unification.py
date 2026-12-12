@@ -2,7 +2,7 @@
 
 The output-column collision logic existed twice —
 ``logical._col_alias`` (used to set ``ColumnRef.alias`` in the plan's
-Project) and ``_CompileEnv._col_name`` (used by the emitter) — and both
+Project) and ``_CompileEnv.base_column_name`` (used by the emitter) — and both
 were load-bearing in the same query. They computed the collision set on
 *different* bases: the emitter counts resolved field *names*, while
 ``_col_alias`` counted the query's ref *locals*. They agree for ordinary

@@ -13,10 +13,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from semql._resolve import _ResolvedFields, field_reference_matches
+from semql._resolve import _ResolvedFields, field_reference_matches, find_field, split
 from semql.contracts import SemanticCheck
 from semql.logical import LogicalPlan
 from semql.model import BaseField, Cube, Dimension, Measure, TimeDimension
+from semql.refs import is_qualified
 from semql.spec import BoolExpr, Filter, SemanticQuery
 
 
@@ -241,6 +242,7 @@ def build_analysis(
     derivations: tuple[SemanticDerivation, ...] = (),
     applied_rollup: str | None = None,
     physical_sources_hit: tuple[str, ...] = (),
+    _resolved_output_order: tuple[tuple[str, str], ...] | None = None,
 ) -> SemanticAnalysis:
     """Project resolved logical origins to an artifact-local semantic graph."""
     next_node = 1
@@ -528,9 +530,12 @@ def build_analysis(
         )
         predicate_ids.append(node_id)
     time_range_binding = None
+    time_axis_ref = None
     if query.time_dimension is not None:
-        ref = query.time_dimension.dimension
-        field_id = add_predicate_field(*fields[ref])
+        time_input = fields[query.time_dimension.dimension]
+        time_axis_ref = f"{time_input[0].name}.{time_input[1].name}"
+        ref = time_axis_ref
+        field_id = add_predicate_field(*time_input)
         time_range_binding = f"b{len(bindings) + 1}"
         bindings.append(
             SemanticBinding(
@@ -718,6 +723,14 @@ def build_analysis(
     aliases: dict[str, str] = {}
     for alias, target in query.aliases.items():
         target_field = fields.get(target)
+        if target_field is None and is_qualified(target):
+            owner, name = split(target)
+            alias_cube = next(
+                (cube for cube in resolved_fields.touched if cube.name == owner), None
+            )
+            alias_field = find_field(alias_cube, name) if alias_cube is not None else None
+            if alias_cube is not None and alias_field is not None:
+                target_field = (alias_cube, alias_field)
         aliases[alias] = (
             f"{target_field[0].name}.{target_field[1].name}" if target_field is not None else target
         )
@@ -725,13 +738,19 @@ def build_analysis(
     having_targets: dict[str, str] = {}
     measure_names_by_node: dict[str, set[str]] = {}
 
+    def base_projection_alias(ref: str, alias: str) -> str:
+        # Native Project already carries the emitted coordinate. Logical-only
+        # callers (including federation) retain their existing alias selection.
+        if aliases.get(alias) == ref:
+            return alias
+        return next((key for key, target in aliases.items() if target == ref), alias)
+
     def add_output(ref: str, alias: str, node_id: str, identity: str) -> None:
         from semql.errors import CompileError
 
         if identity in seen:
             raise CompileError(f"Duplicate semantic projection for {ref!r}.")
         seen.add(identity)
-        alias = next((key for key, target in aliases.items() if target == ref), alias)
         outputs.append(
             SemanticOutput(
                 output_id=f"o{len(outputs) + 1}",
@@ -743,7 +762,7 @@ def build_analysis(
     for col in plan.project.columns:
         ref = f"{col.cube.name}.{col.field_name}"
         node_id = add_field(ref, "output")
-        add_output(ref, col.alias, node_id, node_id)
+        add_output(ref, base_projection_alias(ref, col.alias), node_id, node_id)
         if col.kind == "measure":
             names = measure_names_by_node.setdefault(node_id, set())
             names.update((ref, col.field_name, col.alias))
@@ -898,7 +917,13 @@ def build_analysis(
     selected_order_fields: list[tuple[Cube, Measure | Dimension | TimeDimension]] | None = None
     order: list[tuple[str, str]] = []
     unresolved_order = False
-    for name, direction in query.order:
+    order_inputs = query.order if _resolved_output_order is None else _resolved_output_order
+    for name, direction in order_inputs:
+        if _resolved_output_order is not None:
+            # The emitter has already resolved input aliases and synonyms.
+            # Bind only the actual completed output, without reinterpreting it.
+            order.append((alias_to_node[name], direction))
+            continue
         ref = aliases.get(name, name)
         order_node_id = alias_to_node.get(name) or output_refs.get(ref) or ref_to_node.get(ref)
         if order_node_id is None:
@@ -932,7 +957,7 @@ def build_analysis(
                 SemanticBinding(
                     slot=prior_binding_ref,
                     kind="time_window",
-                    reference=query.time_dimension.dimension,
+                    reference=time_axis_ref,
                     operator=query.compare.mode,
                     stage="compare",
                     arity=2,
@@ -992,7 +1017,7 @@ def build_analysis(
     if query.rank is not None:
 
         def ranking_node(ref: str) -> str:
-            canonical = query.aliases.get(ref, ref)
+            canonical = aliases.get(ref, ref)
             node_id = alias_to_node.get(ref) or output_refs.get(canonical)
             if node_id is None:
                 raise ValueError(f"Ranking reference {ref!r} has no semantic node.")

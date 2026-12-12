@@ -46,32 +46,48 @@ import sqlglot
 import sqlglot.expressions as exp
 from sqlglot.optimizer.scope import traverse_scope
 
-from semql._resolve import CONTEXT_PLACEHOLDER_RE
+from semql._resolve import CONTEXT_PLACEHOLDER_RE, split
 from semql._resolve import resolve_sql as resolve_catalog_sql
 from semql.backend import SqlResolver, _ident
 from semql.dialect import dialect_for
 from semql.errors import ContractError
 from semql.instant import parse_instant
-from semql.model import Cube, TimePartitionedSource
+from semql.model import Cube, TimePartitionedSource, View
 from semql.spec import TimeWindow
 
 
 def select_physical_sources(
     cube: Cube,
     time_window: TimeWindow | None,
+    *,
+    views: dict[str, View] | None = None,
 ) -> list[TimePartitionedSource]:
     """Return the sources whose half-open range intersects the
     query's ``TimeWindow.range``.
 
-    No time window → every source matches. A source with a range
-    that doesn't intersect the query's range is skipped. Two
+    No window on this cube's routing dimension → every source matches.
+    View-local names resolve to their underlying canonical time reference;
+    output aliases do not change routing identity. A source with a range
+    that doesn't intersect the applicable query range is skipped. Two
     sources MAY overlap; the caller is responsible for
     deduplicating rows if the overlap is non-empty. Returns the
     sources in declaration order so the emitted SQL is stable."""
     if not cube.physical_sources:
         return []
 
-    if time_window is None:
+    if time_window is None or cube.time_partition is None:
+        return list(cube.physical_sources)
+
+    reference = time_window.dimension
+    if views:
+        owner, field = split(reference)
+        view = views.get(owner)
+        if view is not None:
+            reference = view.fields.get(field, reference)
+    # Source ranges describe one declared axis, not every timestamp on this
+    # cube or its joined neighbors. Retain all sources for other predicates;
+    # the ordinary row-level window still applies above the source union.
+    if reference != f"{cube.name}.{cube.time_partition.time_dimension}":
         return list(cube.physical_sources)
 
     q_start, q_end = time_window.range

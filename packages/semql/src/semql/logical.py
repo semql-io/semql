@@ -49,6 +49,7 @@ from semql.model import (
     Provenance,
     Rollup,
     TimeDimension,
+    TimePartitionedSource,
     View,
 )
 from semql.model import Join as ModelJoin
@@ -367,6 +368,19 @@ def to_logical_plan(
     if not resolved.touched:
         raise CompileError("Could not determine any cubes from the query.")
 
+    # Route and reconstruct plans with canonical identity. Output naming is
+    # carried independently by Project, so a renamed view is not a new axis.
+    time_window = query.time_dimension
+    time_reference: tuple[str, str] | None = None
+    if time_window is not None and resolved.time_cube is not None and resolved.time_dim is not None:
+        canonical_time_ref = f"{resolved.time_cube.name}.{resolved.time_dim.name}"
+        if time_window.dimension != canonical_time_ref:
+            # Output alias keys keep their request meaning. Only references
+            # to this renamed input axis follow its canonical declaration.
+            if time_window.dimension not in query.aliases:
+                time_reference = (time_window.dimension, canonical_time_ref)
+            time_window = time_window.model_copy(update={"dimension": canonical_time_ref})
+
     # 1. Join graph (delegates to the existing BFS helper).
     left_join_cubes = set(query.left_joins)
     cubes_in_from, join_edges = build_join_graph(
@@ -445,21 +459,16 @@ def to_logical_plan(
         # ``aggregate.time.granularity`` and renders the truncation
         # expression itself.  Carrying the source TimeDimension on
         # the ColumnRef keeps the resolved-field invariant uniform.
-        source_td = next(
-            (
-                td
-                for td in resolved.time_cube.time_dimensions
-                if td.name == aggregate.time.field_name
-            ),
-            None,
-        )
         project_cols.append(
             ColumnRef(
                 cube=resolved.time_cube,
                 field_name=aggregate.time.field_name,
-                alias=f"{aggregate.time.field_name}_{aggregate.time.granularity}",
+                alias=(
+                    f"{resolved.time_output_name or aggregate.time.field_name}_"
+                    f"{aggregate.time.granularity}"
+                ),
                 kind="time",
-                field=source_td,
+                field=resolved.time_dim,
             )
         )
     for cube, m in resolved.measure_fields:
@@ -469,8 +478,44 @@ def to_logical_plan(
         )
     project = Project(columns=project_cols)
 
-    # 6. Order / Limit.
-    order = OrderBy(keys=list(query.order))
+    if time_reference is not None:
+        time_output = next((col for col in project_cols if col.kind == "time"), None)
+        if time_output is not None:
+            # Ordering/ranking consume grouped output coordinates, not input
+            # declarations. The canonical field may itself be a measure alias;
+            # the actual time output is unique under the output-alias contract.
+            time_reference = (time_reference[0], time_output.alias)
+
+    # 6. Order / Limit. Carry the time-axis rewrite through every reference
+    # reconstructed by compile_plan, while Project retains its view label.
+    order = OrderBy(
+        keys=[
+            (
+                time_reference[1]
+                if time_reference is not None and ref == time_reference[0]
+                else ref,
+                direction,
+            )
+            for ref, direction in query.order
+        ]
+    )
+    rank = query.rank
+    if time_reference is not None and rank is not None:
+        requested, target = time_reference
+        if requested in rank.partition_by or any(item.field == requested for item in rank.order_by):
+            rank = rank.model_copy(
+                update={
+                    "partition_by": [
+                        target if ref == requested else ref for ref in rank.partition_by
+                    ],
+                    "order_by": [
+                        item.model_copy(update={"field": target})
+                        if item.field == requested
+                        else item
+                        for item in rank.order_by
+                    ],
+                }
+            )
     limit = Limit(limit=query.limit, offset=query.offset)
 
     # 7. Build the inner LogicalPlan (the template).  When
@@ -486,7 +531,7 @@ def to_logical_plan(
         limit=limit,
         touched=resolved.touched,
         root=cubes_in_from[0],
-        time_window=query.time_dimension,
+        time_window=time_window,
         having=tuple(query.having),
         segments=tuple(query.segments),
         aliases=tuple(query.aliases.items()),
@@ -528,13 +573,13 @@ def to_logical_plan(
         limit=limit,
         touched=resolved.touched,
         root=cubes_in_from[0],
-        time_window=query.time_dimension,
+        time_window=time_window,
         compare=compare,
         having=tuple(query.having),
         segments=tuple(query.segments),
         aliases=tuple(query.aliases.items()),
         symmetric=symmetric,
-        rank=query.rank,
+        rank=rank,
         join_diagnostics=join_diagnostics,
     )
 
@@ -1104,6 +1149,24 @@ def partition_scans(plan: LogicalPlan) -> dict[Dialect, LogicalPlan]:
     return out
 
 
+def physical_sources_for_plan(plan: LogicalPlan, cube: Cube) -> list[TimePartitionedSource]:
+    """Retain sources needed by either comparison arm, in declaration order.
+
+    CompareSplit owns period calculation. Both native emission and the plan
+    transform consume its effective ranges without widening across the gap
+    or dropping the separate row-level predicates for current and prior.
+    """
+    window = plan.time_window
+    if plan.compare is None or window is None:
+        return select_physical_sources(cube, window)
+    names = {
+        source.name
+        for bounds in (plan.compare.current_range, plan.compare.prior_range)
+        for source in select_physical_sources(cube, window.model_copy(update={"range": bounds}))
+    }
+    return [source for source in cube.physical_sources if source.name in names]
+
+
 def apply_partition_to_plan(plan: LogicalPlan, cube: Cube) -> LogicalPlan:
     """Route a time-partitioned cube through the matching physical
     sources. Pure plan→plan transform.
@@ -1144,7 +1207,7 @@ def apply_partition_to_plan(plan: LogicalPlan, cube: Cube) -> LogicalPlan:
             f"physical_sources but no time_partition."
         )
 
-    matched = select_physical_sources(cube, plan.time_window)
+    matched = physical_sources_for_plan(plan, cube)
     if not matched:
         partitioned = PartitionedScan(sources=(), is_empty=True)
     else:
@@ -1187,6 +1250,7 @@ __all__ = [
     "Scan",
     "TimeBreakdown",
     "apply_partition_to_plan",
+    "physical_sources_for_plan",
     "apply_rollup_to_plan",
     "find_join_path",
     "find_join_path_detailed",
