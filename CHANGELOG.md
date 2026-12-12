@@ -7,8 +7,175 @@ packages version in lockstep. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+
+- Bump federation artifacts to version 5 for final masked-output constants and
+  compact NULL-aware predicate truth.
+  Upgrade compiler and executor together and recompile stored plans.
+- Bump compiled-query artifacts to version 2 so exact Decimal bindings survive
+  JSON without reinterpreting host-owned dictionary parameters. Upgrade compiler
+  and executor together and recompile stored version-0 or version-1 queries.
+- Document existing predicate normalization/placement and physical rewrite
+  premises: CNF alone does not permit movement across authorization scopes,
+  outer joins or aggregation stages. Clarify returned-row authorization
+  containment versus backend evaluation-order security barriers.
+- Semantic comparison refuses unsupported or missing required aggregation-input
+  meaning, including hidden nodes and population operations. New-versus-legacy
+  artifacts without that capability are `not_established`, not inferred equal
+  or different from absent metadata.
+
+### Fixed
+
+- Preserve exact decimal residuals across JSON round-trips and reject malformed
+  codec metadata or non-integer artifact versions. Preflight every staged
+  fragment version before the first database call.
+- Apply field authorization consistently to dimension input aliases, retain
+  canonical identity through residual dependencies, and preserve output aliases.
+- Keep denied and unknown declarations indistinguishable in view, alias, rollup
+  and staged-key diagnostics. Build suggestions from visible names without
+  reconstructing catalog models; inactive private qualifiers remain recognizable
+  without authorizing their resolution or execution.
+- Preserve final measure masks and masking metadata in raw-row federation,
+  including empty aggregates and custom constants, without fetching inputs
+  needed only for masked outputs.
+- Restore catalog base predicates and security context requirements when
+  compiling a host-transformed logical plan.
+- Preserve foreign-only and mixed Boolean request predicates after federated
+  LEFT lookup joins and before final aggregation, including flat filters and
+  NULL tests; retain residual field dependencies in both execution modes.
+  Explicit multi-backend `left_joins` now refuse rather than being ignored.
+- Reduce foreign federation scans with proven NULL-rejecting source-local
+  conjuncts while retaining post-join residuals in both modes. NULL-accepting
+  restrictions stay merge-only unless a same-source conjunct rejects absent
+  rows. Required flat filters must run on their owning backend; unsafe or
+  missing scope now refuses before execution, with no residual-reference waiver.
+  See the rewrite-correctness migration guide for safe scoping remediation.
+- Exclude incompatible ClickHouse contains/exact fractional-decimal predicates
+  from foreign pushdown and its NULL-rejection proof; required scope refuses
+  rather than scanning unrestricted data. Preserve integer filter precision
+  with exact ClickHouse integer parameters, including integral decimal literals.
+  Bound compact integral decimals before integer expansion, and preserve custom
+  placeholder codecs and driver types. Unproved custom numeric pushdown remains
+  merge-only; required scope refuses.
+- Keep automatic semi-join planning invariant under size hints for nullable
+  foreign filters; require equivalent predicates and nonmultiplying lookups.
+- Preserve matching-row occurrences in federation fallbacks and COUNT's zero
+  identity on empty qualifying input without changing SUM's NULL identity or
+  an absent symmetric fact's NULL count. Preserve distinct dimension-only
+  result projections separately from internal row bags.
+- Keep foreign PostgreSQL `contains` at the merge; Unicode case matching is not
+  proven equivalent across backends. Refuse protected
+  predicates whose owning-backend truth is not equivalent, rather than exporting
+  protected values or silently changing matching semantics.
+- Lower masked NULL-test predicates without exponential synthetic CNF expansion,
+  preserving absent-row and three-valued Boolean behavior.
+- Validate public ungrouped row limits before federation decomposition and
+  align ungrouped TimeWindow metadata with its filter-only SQL behavior.
+- Preserve zoned timestamp instants through merge-key validation and async
+  streaming, including distinct DST-fold instants and offset-aware duplicate
+  keys; refuse ambiguous or lossy adapter values instead of guessing.
+- Declare timezone-result and timezone-database runtime dependencies so
+  timezone-aware federation results work without incidental development or
+  operating-system timezone packages.
+- Parenthesize computed Boolean operands in the shared filter emitter, retaining
+  their intended truth under comparisons, membership and NULL tests.
+- Preserve masked-field predicate truth without exporting protected raw
+  values, project temporal residuals without bucketing, and resolve all
+  merge coordinates after dependency-driven alias collisions.
+- Keep generated residual/raw-row projections above physical-source unions,
+  retaining declared scan columns, per-source mappings, authorization and
+  owning-window pruning in both federation modes.
+- Apply viewer/policy cube and field visibility (including view aliases)
+  before federation's value-validating resolution.
+- Prune physical sources only on the resolved owning time axis, including both
+  comparison periods. Preserve view-time ordering, ranking and output names
+  through logical-plan round-trips. Discover unused authorized catalog references
+  without introducing joins, bindings or physical table-name alias substitution.
+- Resolve native output-alias ordering against emitted coordinates, including
+  accepted duplicate alias targets and dimension synonyms. Keep comparison
+  projection, metadata and semantic ordering aligned; reject collisions between
+  dimension aliases and generated comparison facets.
+- Keep grouped federation windows with no granularity filter-only: do not add a
+  timestamp output or grouping key. Independently selected timestamps keep their
+  aliases and grouping; foreign windows retain their source-local population.
+- Preserve sub-day and offset-equivalent DATE-window bounds without changing
+  ordinary DATE predicates. DATE buckets remain zone-free calendar coordinates,
+  including ClickHouse Date32 ranges and microsecond-precise window endpoints.
+- Preserve owning timezone/week-start buckets in raw-row federation without
+  collapsing source occurrences. Dense spines use the same bucket policy and
+  half-open interval, including empty ranges and shortened DST hours.
+  Unsupported multi-backend raw-row dense filling refuses before execution.
+- Normalize previous-period bounds as instants before arithmetic; refuse
+  unrepresentable intervals without disclosing or clipping endpoint values.
+- Bind offset-free PostgreSQL/DuckDB timestamp windows as UTC and ClickHouse
+  windows as exact UTC microseconds. Keep uncertain-precision source pruning
+  conservative; refuse lossy SemQL-owned normalization.
+- Require an explicit bucket timezone for clock-dependent built-in timestamp
+  spines; keep DATE/calendar, BigQuery UTC and custom-strategy contracts separate.
+  Decline PostgreSQL/DuckDB timestamp-window rollups without clock-alignment proof.
+- Materialize and stream unzoned ClickHouse DateTime64 civil coordinates and
+  Date32 dates losslessly; refuse unsupported precision or timezone erasure.
+- Preserve literal output aliases through federated ordering, HAVING and
+  semantic evidence, including qualified-looking and explicit time labels.
+  Resolve cohort view keys and metrics by their owning declarations without
+  changing public labels. Ungrouped time filters do not claim bucketed results.
+- Refuse cross-source equality on masked keys instead of changing membership or
+  exporting protected identities. Keep hidden and missing staged view keys
+  indistinguishable, including requests with two invalid keys.
+- Preserve duplicate-bearing fragment inputs and AVG results when catalog names
+  overlap generated state names. Fall back to base tables when time-rollup
+  bucket coverage, clock alignment or boundary precision is unproven.
+- Preserve empty semi-join scalar identities, HAVING and pagination instead of
+  returning no rows unconditionally. Keep public empty membership lists invalid.
+- Preserve native masked aggregate cardinality on empty and populated input;
+  mask every supported comparison facet and retain selected masks during filling.
+- Match comparison groups before masking their public dimension values, avoiding
+  cross-products between groups with identical displayed masks. Keep HAVING
+  bindings aligned with emitted metrics and semantic analysis.
+- Resolve symmetric bridge-field synonyms to canonical fragment coordinates
+  while retaining requested output aliases; reuse an already-selected bridge key.
+- Regroup native symmetric SUM/COUNT states at the requested bridge grain,
+  including one global result without dimensions. Preserve absent-fact NULLs,
+  apply final masks after grouping and rank/limit the regrouped results.
+- Keep view declarations separate from output labels through logical-plan
+  round-trips. Prevent synonyms from bypassing masks or canonical precedence,
+  and reject aliases targeting unselected same-named fields. Recompile stored
+  logical view plans from the original query and trusted catalog/views.
+- Preserve mapped schemas when every physical partition is pruned and render
+  multi-source unions as valid subqueries.
+- Resolve PostgreSQL DB-API physical types through the driver's registry,
+  preserving BIGINT width, `name` text, the full unsigned OID range and
+  empty/all-NULL fragment schemas at merge.
+- Project raw dependencies rather than aggregate aliases or `* AS measure`
+  through physical-source unions; preserve original COUNT input/NULL semantics
+  when describing stored rollup counts.
+- Preserve COUNT's zero identity for empty stored-state reaggregation, and
+  avoid applying catalog measure FILTER again to already-filtered rollup states.
+
 ### Added
 
+- Real-backend original-tree/CNF execution coverage with independent bag and
+  membership oracles for duplicates, NULLs, LEFT JOIN placement and viewer scope.
+- Aggregate owning-source locality and explicit row-occurrence, distinct-value,
+  duplicate-insensitive or operand-defined weighting in compiled analysis,
+  including hidden operands. Output grain remains separate from input identity.
+- Measure-local filtered populations and explicit observed-fact unions of
+  independently filtered, authorized symmetric inputs. Catalog SQL remains
+  opaque; source locality/weighting remain independent of physical derivation.
+- Record actual population join kinds, distinguishing native INNER membership
+  from federated lookup LEFT membership, including unmatched/scoped-out lookups.
+  Symmetric lineage retains supported bridge-declared join directions.
+- Independent native-backend aggregation oracles for unequal join repetition,
+  equal-valued distinct entities, absent/NULL/empty populations and skewed
+  sum/non-NULL-count average recomposition; public artifact compatibility and
+  graph-integrity coverage. See `docs/migrations/rewrite-correctness.md`.
+- Bounded deterministic native DuckDB/PostgreSQL/ClickHouse metamorphic cases:
+  independent three-valued membership, complete original/CNF bags and actual
+  TRUE/FALSE/UNKNOWN UNION ALL reconstruction; SUM/non-NULL-COUNT mean states
+  include fixed empty, all-NULL, uneven, duplicate and unauthorized witnesses.
+  Explicit per-backend limits remain 32 generated predicates, 16 generated
+  state cases, depth three and 24 rows under every Hypothesis profile; this
+  does not establish arbitrary SQL equivalence or order/limit rewrites.
 - Optional versioned metric-contract registries round-trip with catalogs and
   validate canonical field references without changing ordinary compilation.
 - Pure `check_semantics` and `Catalog.check_semantics` distinguish structural

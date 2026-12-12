@@ -138,11 +138,6 @@ _CASES: list[tuple[str, SemanticQuery, FederationMode]] = [
     ("raw_percentile", SQ(measures=["orders.amount_median"], dimensions=_REGION), "raw_rows"),
     ("raw_ratio", SQ(measures=["orders.aov"], dimensions=_REGION), "raw_rows"),
     (
-        "raw_time_day",
-        SQ(measures=["orders.revenue"], dimensions=["customers.region"], time_dimension=_DAY),
-        "raw_rows",
-    ),
-    (
         "raw_having",
         SQ(
             measures=["orders.distinct_customers"],
@@ -162,7 +157,8 @@ _EXPECTED: dict[str, tuple[str, dict[str, object]]] = {
         {},
     ),
     "distributive_count": (
-        f'SELECT "f1"."region" AS "region", SUM("f0"."count") AS "count"{_J} GROUP BY 1',
+        f'SELECT "f1"."region" AS "region", COALESCE(SUM("f0"."count"), 0) AS "count"{_J} '
+        "GROUP BY 1",
         {},
     ),
     "distributive_avg": (
@@ -177,7 +173,7 @@ _EXPECTED: dict[str, tuple[str, dict[str, object]]] = {
     ),
     "distributive_multi_measure": (
         'SELECT "f1"."region" AS "region", SUM("f0"."revenue") AS "revenue", '
-        'SUM("f0"."count") AS "count"' + _J + " GROUP BY 1",
+        'COALESCE(SUM("f0"."count"), 0) AS "count"' + _J + " GROUP BY 1",
         {},
     ),
     "distributive_order_limit": (
@@ -217,11 +213,6 @@ _EXPECTED: dict[str, tuple[str, dict[str, object]]] = {
     "raw_ratio": (
         'SELECT "f1"."region" AS "region", SUM("f0"."__rm_revenue") / NULLIF(COUNT(*), 0) '
         'AS "aov"' + _J + " GROUP BY 1",
-        {},
-    ),
-    "raw_time_day": (
-        'SELECT "f1"."region" AS "region", DATE_TRUNC(\'day\', "f0"."__rt_created_at") '
-        'AS "created_at_day", SUM("f0"."__rm_revenue") AS "revenue"' + _J + " GROUP BY 1, 2",
         {},
     ),
     "raw_having": (

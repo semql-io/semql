@@ -12,13 +12,19 @@ from typing import Any
 from pydantic import ValidationError
 from semql.analysis import CatalogContext, SemanticAnalysis
 from semql.bindings import validate_bindings
-from semql.cohort import COHORT_PLAN_VERSION, CohortPlan, CohortQuery, CohortStage
-from semql.compile import COMPILED_QUERY_VERSION, ColumnMeta
+from semql.cohort import CohortPlan, CohortQuery, CohortStage
+from semql.compile import ColumnMeta
 from semql.errors import ContractError
-from semql.federate import FEDERATED_PLAN_VERSION
 from semql.spec import SemanticQuery
 
-from semql_engine.engine import Engine, ExecutionContractError, ExecutionResult
+from semql_engine.engine import (
+    Engine,
+    ExecutionContractError,
+    ExecutionResult,
+    validate_federated_plan_version,
+)
+
+SUPPORTED_COHORT_PLAN_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -168,7 +174,7 @@ def run_cohort(
     cache_namespace: str | None = None,
 ) -> CohortResult:
     """Run selection, validate it, then restrict and align each measurement."""
-    if plan.version != COHORT_PLAN_VERSION:
+    if plan.version != SUPPORTED_COHORT_PLAN_VERSION:
         raise _fail("artifact_version_unsupported", "preflight")
     if not plan.measurements or len(plan.measurements) != len(plan.cohort.measurements):
         raise _fail("cohort_plan_invalid", "preflight")
@@ -178,9 +184,9 @@ def run_cohort(
     if len(expected_names) != len(set(expected_names)):
         raise _fail("cohort_plan_invalid", "preflight")
     for stage in (plan.source, *plan.measurements):
+        validate_federated_plan_version(stage.plan)
         if (
-            stage.plan.version != FEDERATED_PLAN_VERSION
-            or stage.plan.columns != list(stage.columns)
+            stage.plan.columns != list(stage.columns)
             or len(stage.columns) != len(stage.column_meta)
             or tuple(stage.plan.column_meta) != stage.column_meta
             or len(stage.key_columns) != len(stage.key_types)
@@ -191,7 +197,7 @@ def run_cohort(
         ):
             raise _fail("cohort_plan_invalid", "preflight")
         for index, fragment in enumerate(stage.plan.fragments):
-            if fragment.version != COMPILED_QUERY_VERSION or fragment.binding_requirements is None:
+            if fragment.binding_requirements is None:
                 raise _fail("artifact_version_unsupported", "preflight")
             try:
                 validate_bindings(

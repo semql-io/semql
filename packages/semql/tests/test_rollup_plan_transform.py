@@ -39,6 +39,7 @@ def _orders_with_rollup() -> tuple[dict[str, Cube], Cube, Rollup]:
             TimeDimension(
                 name="created_at",
                 sql="{o}.created_at",
+                type="date",
                 granularities=("day", "month"),
             )
         ],

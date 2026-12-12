@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import re
 import sys
 import time
 import uuid
@@ -45,6 +46,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any, Literal, NoReturn, Protocol, TypeGuard, cast, runtime_checkable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
 from semql.analysis import SemanticAnalysis
@@ -53,9 +55,9 @@ from semql.bindings import (
     final_binding_requirements,
     validate_bindings,
 )
-from semql.compile import COMPILED_QUERY_VERSION, ColumnMeta, CompiledQuery
+from semql.compile import ColumnMeta, CompiledQuery
 from semql.errors import ContractError
-from semql.federate import FEDERATED_PLAN_VERSION, FederatedPlan, MergeSpec
+from semql.federate import FederatedPlan, MergeSpec
 from semql.model import Dialect
 from semql.safe import is_read_only_statement
 
@@ -72,6 +74,11 @@ _INLINE_MERGE_DEPRECATION = (
     "a future release. Pass merge_engine=DuckDBMergeEngine() (which will become the "
     "default) to route the merge through the MergeEngine protocol."
 )
+
+
+# Consumer capabilities, deliberately independent of the installed compiler.
+SUPPORTED_COMPILED_QUERY_VERSION = 2
+SUPPORTED_FEDERATED_PLAN_VERSION = 5
 
 
 class EngineError(RuntimeError):
@@ -153,9 +160,9 @@ def _assert_merge_read_only(merge_sql: str) -> None:
         raise EngineError("Merge SQL is not a read-only SELECT; refusing to execute.")
 
 
-def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
-    """Validate versions, fragment binds, and rendered merge SQL before I/O."""
-    if plan.version != FEDERATED_PLAN_VERSION:
+def validate_federated_plan_version(plan: FederatedPlan) -> None:
+    """Check the wrapper and every compiled fragment before staged source I/O."""
+    if plan.version != SUPPORTED_FEDERATED_PLAN_VERSION:
         raise ExecutionContractError(
             "Federated plan uses an unsupported version.",
             reason="artifact_version_unsupported",
@@ -164,15 +171,21 @@ def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
             stage="preflight",
         )
     for index, fragment in enumerate(plan.fragments):
-        artifact_name = f"fragment_{index}"
-        if fragment.version != COMPILED_QUERY_VERSION:
+        if fragment.version != SUPPORTED_COMPILED_QUERY_VERSION:
             raise ExecutionContractError(
                 "Compiled fragment uses an unsupported version.",
                 reason="artifact_version_unsupported",
-                artifact=artifact_name,
+                artifact=f"fragment_{index}",
                 operation="execute",
                 stage="preflight",
             )
+
+
+def _preflight(plan: FederatedPlan) -> tuple[str, dict[str, Any]]:
+    """Validate versions, fragment binds, and rendered merge SQL before I/O."""
+    validate_federated_plan_version(plan)
+    for index, fragment in enumerate(plan.fragments):
+        artifact_name = f"fragment_{index}"
         requirements = fragment.binding_requirements
         if requirements is None:
             raise ExecutionContractError(
@@ -326,9 +339,16 @@ def _duckdb_key_value(value: object, duckdb_type: str, null_sentinel: object) ->
         return uuid.UUID(str(value))
     if duckdb_type == "DATE" and isinstance(value, (dt.date, dt.datetime)):
         return value.date() if isinstance(value, dt.datetime) else value
-    if duckdb_type in {"TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"} and isinstance(
+    if duckdb_type in {"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"} and isinstance(
         value, dt.datetime
     ):
+        if value.tzinfo is not None and value.utcoffset() is not None:
+            # Python compares same-ZoneInfo fold values by wall clock, while
+            # DuckDB compares TIMESTAMPTZ instants. Across zones Python can
+            # also treat an ambiguous-fold instant as unequal to itself in UTC.
+            return value.astimezone(dt.UTC)
+        raise TypeError("a zoned merge key requires an offset-aware datetime")
+    if duckdb_type == "TIMESTAMP" and isinstance(value, dt.datetime):
         return value
     if duckdb_type in {"TIME", "TIME WITH TIME ZONE"} and isinstance(value, dt.time):
         return value
@@ -372,6 +392,13 @@ def _validate_merge_keys(
             result.column_types,
             fragment_index=index,
         )
+        datetime_codecs = {
+            position: codec
+            for position in positions
+            if result.column_types is not None
+            and (declared := result.column_types[position]) is not None
+            and (codec := _temporal_type(declared, result.columns[position], index)) is not None
+        }
         null_sentinel = object()
         seen: set[tuple[object, ...]] = set()
         for row in result.rows:
@@ -380,7 +407,15 @@ def _validate_merge_keys(
                 continue
             try:
                 normalized = tuple(
-                    _duckdb_key_value(value, types[position], null_sentinel)
+                    _duckdb_key_value(
+                        _decode_temporal_value(
+                            value, datetime_codecs[position], result.columns[position], index
+                        )
+                        if position in datetime_codecs
+                        else value,
+                        types[position],
+                        null_sentinel,
+                    )
                     for position, value in zip(positions, key, strict=True)
                 )
                 duplicate = normalized in seen
@@ -619,6 +654,7 @@ def _merge_spec_key(spec: Any) -> tuple[Any, ...]:  # noqa: ANN401 — MergeSpec
         spec.mode,
         spec.limit,
         spec.offset,
+        spec.distinct,
         repr(spec.bridges),
         repr(spec.dimensions),
         repr(spec.measures),
@@ -1080,14 +1116,11 @@ def _infer_legacy_column_type(
     _incompatible_legacy_schema(column, fragment_index)
 
 
-def _infer_column_types(
-    columns: list[str],
-    rows: list[tuple[Any, ...]],
-    column_types: Sequence[str | None] | None = None,
-    *,
-    fragment_index: int | None = None,
-) -> list[str]:
-    """Resolve declared types, using all observed values only for legacy adapters."""
+def _validate_physical_schema(
+    columns: Sequence[str],
+    column_types: Sequence[str | None] | None,
+    fragment_index: int | None,
+) -> None:
     if column_types is not None and len(column_types) != len(columns):
         raise ExecutionContractError(
             "Adapter physical schema does not match its columns.",
@@ -1096,6 +1129,17 @@ def _infer_column_types(
             operation="merge",
             stage="materialization",
         )
+
+
+def _infer_column_types(
+    columns: list[str],
+    rows: list[tuple[Any, ...]],
+    column_types: Sequence[str | None] | None = None,
+    *,
+    fragment_index: int | None = None,
+) -> list[str]:
+    """Resolve declared types, using all observed values only for legacy adapters."""
+    _validate_physical_schema(columns, column_types, fragment_index)
     types: list[str] = []
     for col_idx, column in enumerate(columns):
         declared = column_types[col_idx] if column_types is not None else None
@@ -1116,11 +1160,186 @@ def _infer_column_types(
     return types
 
 
+_CLICKHOUSE_DATETIME = re.compile(
+    r"(?:DateTime\(\s*'(?P<zone>[^']+)'\s*\)"
+    r"|DateTime64\(\s*(?P<precision>[0-9]+)\s*(?:,\s*'(?P<zone64>[^']+)'\s*)?\))",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _TemporalCodec:
+    kind: Literal["date", "datetime"]
+    precision: int = 0
+    zone: ZoneInfo | None = None
+
+
+def _temporal_type(
+    declared: str,
+    column: str,
+    fragment_index: int | None,
+) -> _TemporalCodec | None:
+    """Recognize ClickHouse's declared date, civil-clock and zoned codecs."""
+    raw = declared.strip()
+    while wrapper := re.fullmatch(r"(?:Nullable|LowCardinality)\((.*)\)", raw, re.IGNORECASE):
+        raw = wrapper[1].strip()
+    if raw.casefold() == "date32":
+        return _TemporalCodec("date")
+    match = _CLICKHOUSE_DATETIME.fullmatch(raw)
+    if match is None:
+        return None
+    precision = int(match["precision"] or "0")
+    if precision > 6:
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            reason="physical_schema_unsupported",
+            message="Declared timestamp precision exceeds DuckDB's lossless timestamp limit.",
+        )
+    zone_name = match["zone"] or match["zone64"]
+    try:
+        zone = ZoneInfo(zone_name) if zone_name is not None else None
+    except (ZoneInfoNotFoundError, ValueError):
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            reason="physical_schema_unsupported",
+            message="Adapter declared an unsupported timestamp timezone.",
+        )
+    return _TemporalCodec("datetime", precision, zone)
+
+
+def _decode_temporal_value(
+    value: object,
+    codec: _TemporalCodec,
+    column: str,
+    fragment_index: int | None,
+) -> object:
+    """Decode declared HTTP cells without dropping precision or timezone meaning."""
+    if value is None:
+        return None
+    if codec.kind == "date":
+        if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
+            return value
+        if isinstance(value, str):
+            try:
+                return dt.date.fromisoformat(value)
+            except ValueError:
+                _incompatible_legacy_schema(
+                    column,
+                    fragment_index,
+                    message="Adapter date is not a valid ISO date.",
+                )
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            message="Adapter must provide date values or ISO date strings.",
+        )
+    zone, precision = codec.zone, codec.precision
+    if isinstance(value, str):
+        fraction = re.search(r"[.,]([0-9]+)", value)
+        if fraction is not None and any(digit != "0" for digit in fraction[1][precision:]):
+            _incompatible_legacy_schema(
+                column,
+                fragment_index,
+                message="Adapter timestamp exceeds its declared lossless precision.",
+            )
+        try:
+            timestamp = dt.datetime.fromisoformat(value)
+        except ValueError:
+            _incompatible_legacy_schema(
+                column,
+                fragment_index,
+                message="Adapter timestamp is not a valid ISO datetime.",
+            )
+    elif isinstance(value, dt.datetime):
+        timestamp = value
+    else:
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            message="Adapter must provide datetime values or ISO timestamp strings.",
+        )
+    if timestamp.microsecond % (10 ** (6 - precision)):
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            message="Adapter timestamp exceeds its declared precision.",
+        )
+    if zone is None:
+        if timestamp.tzinfo is not None:
+            _incompatible_legacy_schema(
+                column,
+                fragment_index,
+                message="An unzoned timestamp requires a timezone-free adapter value.",
+            )
+        return timestamp
+    if timestamp.tzinfo is not None and timestamp.utcoffset() is not None:
+        return timestamp
+    aware = timestamp.replace(tzinfo=zone)
+    if aware.utcoffset() != aware.replace(fold=1).utcoffset():
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            message=(
+                "Ambiguous or nonexistent local timestamp requires an offset-aware adapter value."
+            ),
+        )
+    if aware.astimezone(dt.UTC).astimezone(zone).replace(tzinfo=None) != timestamp:
+        _incompatible_legacy_schema(
+            column,
+            fragment_index,
+            message="Nonexistent local timestamp requires an offset-aware adapter value.",
+        )
+    return aware
+
+
+_TemporalColumn = tuple[int, str, _TemporalCodec]
+
+
+def _temporal_columns(
+    columns: Sequence[str],
+    column_types: Sequence[str | None] | None,
+    fragment_index: int | None,
+) -> list[_TemporalColumn]:
+    """Prepare declared temporal codecs once per result, without consuming rows."""
+    _validate_physical_schema(columns, column_types, fragment_index)
+    if column_types is None:
+        return []
+    return [
+        (position, column, codec)
+        for position, (column, declared) in enumerate(zip(columns, column_types, strict=True))
+        if declared is not None
+        and (codec := _temporal_type(declared, column, fragment_index)) is not None
+    ]
+
+
+def _decode_temporal_row(
+    row: Sequence[Any],
+    datetime_columns: Sequence[_TemporalColumn],
+    fragment_index: int | None,
+) -> tuple[Any, ...]:
+    """Share lossless decoding between materialization and bounded streaming."""
+    converted: list[Any] | None = None
+    for position, column, codec in datetime_columns:
+        value = _decode_temporal_value(row[position], codec, column, fragment_index)
+        if value is not row[position]:
+            if converted is None:
+                converted = list(row)
+            converted[position] = value
+    return tuple(converted) if converted is not None else tuple(row)
+
+
 def _duckdb_declared_type(
     value: str,
     column: str,
     fragment_index: int | None,
 ) -> str:
+    codec = _temporal_type(value, column, fragment_index)
+    if codec is not None:
+        if codec.kind == "date":
+            return "DATE"
+        return "TIMESTAMPTZ" if codec.zone is not None else "TIMESTAMP"
     raw = " ".join(value.strip().upper().split())
     while True:
         for wrapper in ("NULLABLE", "LOWCARDINALITY"):
@@ -1282,6 +1501,12 @@ def _load_fragment_into(
     con.execute(f"CREATE TABLE frag_{index} ({type_decls})")
     if not rows:
         return
+    datetime_columns = _temporal_columns(columns, column_types, fragment_index)
+    # Callers pass an engine-owned materialized list. Reuse native SDK values
+    # and allocate replacement tuples only for values that actually need decoding.
+    if datetime_columns:
+        for row_index, row in enumerate(rows):
+            rows[row_index] = _decode_temporal_row(row, datetime_columns, fragment_index)
     placeholders = ", ".join("?" for _ in columns)
     con.executemany(
         f"INSERT INTO frag_{index} ({col_idents}) VALUES ({placeholders})",
@@ -1469,6 +1694,9 @@ class AsyncEngine:
                 try:
                     row_iter = iter(adapter_result.rows)
                     self._validate_result(0, fragment, adapter_result)
+                    datetime_columns = _temporal_columns(
+                        adapter_result.columns, adapter_result.column_types, 0
+                    )
                     if plan.merge_spec.merge_key_requirements:
                         materialized_result = _materialize_result(
                             AdapterResult(
@@ -1485,7 +1713,12 @@ class AsyncEngine:
                         chunk: list[tuple[Any, ...]] = []
                         for _ in range(chunk_rows):
                             try:
-                                chunk.append(tuple(next(row_iter)))
+                                row = next(row_iter)
+                                chunk.append(
+                                    _decode_temporal_row(row, datetime_columns, 0)
+                                    if datetime_columns
+                                    else tuple(row)
+                                )
                             except StopIteration:
                                 break
                         if not chunk:

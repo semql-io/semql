@@ -4,9 +4,9 @@
 
 Pure pre-pass that converts a ``BoolExpr`` into Conjunctive Normal
 Form: a top-level AND of clauses, each clause an OR of literals.
-The compiler's WHERE emission reads the tree, but downstream consumers
+The compiler's WHERE emission reads the tree. Downstream consumers
 (distributive-mode federation, segment routing, pushdown detection)
-need a shape where every clause is independently movable / inspectable.
+can inspect each clause, but placement requires separate semantic checks.
 
 Algorithm (standard recursive distribution + de-Morgan + dedup):
 
@@ -27,11 +27,10 @@ Algorithm (standard recursive distribution + de-Morgan + dedup):
      - ``OR(AND(a, b), c)`` -> ``AND(OR(a, c), OR(b, c))``
      - Repeated until no OR has an AND child.
 
-  4. **Identity** — drop tautologies / contradictions:
-     - ``AND(..., True)`` -> the rest (Filter can't be True, so this
-       is a no-op for our trees — but document the invariant).
+  SQL UNKNOWN is preserved: complementary predicates are not simplified
+  using two-valued tautology or contradiction rules.
 
-  5. **Rebuild** — emit a new ``BoolExpr`` (or the original if it was
+  4. **Rebuild** — emit a new ``BoolExpr`` (or the original if it was
      already in CNF).
 
   The function is **pure**: no I/O, no globals, deterministic for

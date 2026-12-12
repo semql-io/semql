@@ -15,7 +15,8 @@ without raising.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from semql.errors import (
     CompileError,
     Diagnostic,
     FilterTypeError,
+    PlaceholderError,
     QueryLocation,
     ResolveError,
     UnknownIdentifierError,
@@ -31,10 +33,65 @@ from semql.errors import (
 )
 from semql.model import Cube, Dimension, Measure, Segment, TimeDimension, View
 from semql.refs import is_qualified, parse_qualified_ref
+from semql.safe import SAFE_SQL_IDENTIFIER_RE
 from semql.spec import BoolExpr, Filter, SemanticQuery
 
 if TYPE_CHECKING:
     pass
+
+
+_IDENTIFIER_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+# Security/scope emission binds these values. Dependency discovery replaces
+# the same tokens without looking up values or registering execution binds.
+CONTEXT_PLACEHOLDER_RE = re.compile(r"\{ctx\.([a-z_][a-z0-9_]*)\}")
+
+
+def resolve_sql(
+    sql: str,
+    cube_aliases: dict[str, str],
+    context: dict[str, str],
+    *,
+    diagnostic_aliases: dict[str, str] | None = None,
+) -> str:
+    """Resolve catalog aliases and safe identifier-context substitutions.
+
+    Cube names and aliases take precedence over context. Typed ClickHouse
+    parameters and ``{ctx.X}`` value placeholders are left untouched; their
+    owners handle them separately rather than interpolating values as SQL.
+    Discovery may recognize additional inactive qualifiers; ``diagnostic_aliases``
+    limits the vocabulary reported by that discovery-only call.
+    """
+    alias_lookup: dict[str, str] = {}
+    for cube_name, alias in cube_aliases.items():
+        alias_lookup[alias] = alias
+        alias_lookup[cube_name] = alias
+    reported_aliases = cube_aliases if diagnostic_aliases is None else diagnostic_aliases
+    known = sorted({*reported_aliases, *reported_aliases.values(), *context})
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in alias_lookup:
+            return alias_lookup[name]
+        if name in context:
+            value = context[name]
+            if SAFE_SQL_IDENTIFIER_RE.fullmatch(value) is None:
+                raise PlaceholderError(
+                    f"Context value for placeholder {{{name}}} is not a safe "
+                    f"SQL identifier: {value!r}. Interpolated (non-bound) "
+                    "placeholders must match a [A-Za-z_][A-Za-z0-9_]* "
+                    "identifier (optionally dot-qualified); refusing to "
+                    "splice it raw into the query.",
+                    placeholder=name,
+                    known=known,
+                )
+            return value
+        raise PlaceholderError(
+            f"Unknown placeholder {{{name}}} in catalog SQL. Known: {known}.",
+            placeholder=name,
+            known=known,
+        )
+
+    return _IDENTIFIER_PLACEHOLDER_RE.sub(replace, sql)
 
 
 def split(qualified: str) -> tuple[str, str]:
@@ -69,23 +126,57 @@ def resolve_field(
             valid_alternatives=alternatives,
         )
     cube = catalog[cube_name]
-    for m in cube.measures:
-        if m.name == field_name:
-            return cube, m
-    for d in cube.dimensions:
-        if d.name == field_name or field_name in d.aliases:
-            return cube, d
-    for td in cube.time_dimensions:
-        if td.name == field_name:
-            return cube, td
-    for seg in cube.segments:
-        if seg.name == field_name:
-            return cube, seg
-    hint = closest_match(field_name, cube.field_names())
-    alternatives = difflib.get_close_matches(field_name, list(cube.field_names()), n=3, cutoff=0.4)
-    known = ", ".join(sorted(cube.field_names()))
+    field = find_field(cube, field_name)
+    if field is not None:
+        return cube, field
+    raise unknown_field_error(cube.name, field_name, cube.field_names())
+
+
+def find_field(cube: Cube, field_name: str) -> Measure | Dimension | TimeDimension | Segment | None:
+    """Canonical declarations take precedence over dimension input synonyms."""
+    for measure in cube.measures:
+        if measure.name == field_name:
+            return measure
+    for dimension in cube.dimensions:
+        if dimension.name == field_name:
+            return dimension
+    for time_dimension in cube.time_dimensions:
+        if time_dimension.name == field_name:
+            return time_dimension
+    for segment in cube.segments:
+        if segment.name == field_name:
+            return segment
+    for dimension in cube.dimensions:
+        if field_name in dimension.aliases:
+            return dimension
+    return None
+
+
+def field_reference_matches(
+    reference: str, cube: Cube, field: Measure | Dimension | TimeDimension
+) -> bool:
+    """Match a selected declaration, preserving canonical-first input resolution."""
+    if is_qualified(reference):
+        parsed = parse_qualified_ref(reference)
+        if parsed.cube != cube.name:
+            return False
+        name = parsed.field
+    else:
+        name = reference
+    resolved = find_field(cube, name)
+    return resolved is not None and type(resolved) is type(field) and resolved.name == field.name
+
+
+def unknown_field_error(
+    cube_name: str, field_name: str, field_names: Collection[str]
+) -> UnknownIdentifierError:
+    """Build a diagnostic from the caller's authorized name vocabulary."""
+    names = sorted(field_names)
+    hint = closest_match(field_name, names)
+    alternatives = difflib.get_close_matches(field_name, names, n=3, cutoff=0.4)
+    known = ", ".join(names)
     suffix = f" Did you mean {hint!r}?" if hint else ""
-    raise UnknownIdentifierError(
+    return UnknownIdentifierError(
         f"Unknown field {field_name!r} on cube {cube_name!r}. Known fields: {known}.{suffix}",
         kind="field",
         name=field_name,
@@ -161,6 +252,11 @@ class _ResolvedFields:
     # emitted as output columns, yet still feed the fan-out guard — a
     # cross-cube operand that fans out must be refused like any measure.
     derived_operand_fields: list[tuple[Cube, Measure]]
+    # Original declarations for view references. Projection copies carry local
+    # output labels; those labels must never stand in for declaration identity.
+    view_declarations: dict[str, tuple[Cube, Measure | Dimension | TimeDimension | Segment]]
+    # A view-local label names the output, never the owning time declaration.
+    time_output_name: str | None = None
 
 
 def walk_where_leaves(expr: BoolExpr | Filter) -> list[Filter]:
@@ -187,16 +283,35 @@ def _filter_field_type(
     return None
 
 
+def resolve_field_declaration(
+    qualified: str,
+    catalog: dict[str, Cube],
+    views_map: dict[str, View],
+) -> tuple[Cube, Measure | Dimension | TimeDimension | Segment]:
+    """Resolve the owning declaration without substituting a view output label."""
+    prefix, local = split(qualified)
+    if prefix in views_map:
+        view = views_map[prefix]
+        if local not in view.fields:
+            raise CompileError(
+                f"View {prefix!r} has no field {local!r}. "
+                f"Known fields on this view: {sorted(view.fields)}."
+            )
+        return resolve_field(view.fields[local], catalog)
+    return resolve_field(qualified, catalog)
+
+
 def _make_view_resolver(
     catalog: dict[str, Cube],
     views_map: dict[str, View],
+    view_declarations: dict[str, tuple[Cube, Measure | Dimension | TimeDimension | Segment]],
 ) -> Callable[[str], tuple[Cube, Measure | Dimension | TimeDimension | Segment]]:
     """Build the per-call view-aware resolver.
 
     Rewrites `view.local_name` references to the underlying
-    `cube.field` BUT re-aliases the returned field so the SELECT
-    output column uses the view's local name (not the underlying
-    field name)."""
+    `cube.field` and re-aliases selectable measures/dimensions to the
+    view-local output name. Time declarations retain canonical identity;
+    the time-window resolver carries their output label separately."""
 
     def _resolve(
         qualified: str,
@@ -205,13 +320,12 @@ def _make_view_resolver(
             ref = parse_qualified_ref(qualified)
             prefix, local = ref.cube, ref.field
             if prefix in views_map:
-                view = views_map[prefix]
-                if local not in view.fields:
-                    raise CompileError(
-                        f"View {prefix!r} has no field {local!r}. "
-                        f"Known fields on this view: {sorted(view.fields)}."
-                    )
-                cube, fld = resolve_field(view.fields[local], catalog)
+                cube, fld = resolve_field_declaration(qualified, catalog, views_map)
+                view_declarations[qualified] = (cube, fld)
+                # Time fields also define routing and population identity.
+                # Their view label is output metadata, not a declaration.
+                if isinstance(fld, TimeDimension):
+                    return cube, fld
                 return cube, fld.model_copy(update={"name": local})
         return resolve_field(qualified, catalog)
 
@@ -267,7 +381,8 @@ def walk_query_fields(
     `_ResolvedFields.touched` includes cubes from every reference that
     *did* resolve, so authorisation / lifecycle / cross-backend checks
     downstream still see partially-resolved queries."""
-    resolve_with_views = _make_view_resolver(catalog, views_map or {})
+    view_declarations: dict[str, tuple[Cube, Measure | Dimension | TimeDimension | Segment]] = {}
+    resolve_with_views = _make_view_resolver(catalog, views_map or {}, view_declarations)
     diagnostics: list[ResolutionDiagnostic] = []
 
     measure_fields: list[tuple[Cube, Measure]] = []
@@ -318,10 +433,16 @@ def walk_query_fields(
 
     time_cube: Cube | None = None
     time_dim: TimeDimension | None = None
+    time_output_name: str | None = None
     if q.time_dimension is not None:
         tref = q.time_dimension.dimension
+        output_name: str | None = None
         try:
             tcube, tfld = resolve_with_views(tref)
+            output_name = tfld.name
+            owner, local = split(tref)
+            if views_map and owner in views_map:
+                output_name = local
         except Exception as exc:
             diagnostics.append(_diagnostic_from_resolve_exc(tref, exc))
             tcube, tfld = None, None
@@ -352,6 +473,7 @@ def walk_query_fields(
                 )
             else:
                 time_cube, time_dim = tcube, tfld
+                time_output_name = output_name
 
     touched: list[Cube] = []
     for c, _ in [*measure_fields, *dim_fields]:
@@ -517,6 +639,20 @@ def walk_query_fields(
             if dep_cube not in touched:
                 touched.append(dep_cube)
 
+    # Alias targets may be the only occurrence of a view reference. Retain its
+    # declaration for analysis without adding an unselected cube to the query.
+    if views_map:
+        for alias, ref in q.aliases.items():
+            if ref in view_declarations:
+                continue
+            try:
+                if not is_qualified(ref) or split(ref)[0] not in views_map:
+                    continue
+                view_declarations[ref] = resolve_field_declaration(ref, catalog, views_map)
+            except ResolveError as exc:
+                alias_error = CompileError(f"aliases[{alias!r}] = {ref!r}: {exc}")
+                diagnostics.append(_diagnostic_from_resolve_exc(ref, alias_error))
+
     resolved = _ResolvedFields(
         measure_fields=measure_fields,
         dim_fields=dim_fields,
@@ -527,6 +663,8 @@ def walk_query_fields(
         segment_resolutions=segment_resolutions,
         touched=touched,
         derived_operand_fields=derived_operand_fields,
+        view_declarations=view_declarations,
+        time_output_name=time_output_name,
     )
     return resolved, diagnostics
 

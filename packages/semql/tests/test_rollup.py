@@ -16,10 +16,14 @@ table = fastest read). The applied rollup name is surfaced on
 
 from __future__ import annotations
 
+from collections import Counter
+from datetime import UTC, datetime
+
 import duckdb
 import pytest
 from pydantic import ValidationError
 from semql import (
+    BoolExpr,
     Catalog,
     Cube,
     Dialect,
@@ -32,7 +36,9 @@ from semql import (
     TimeDimension,
     TimeWindow,
 )
-from semql.spec import CompareWindow
+from semql.compile import compile_query
+from semql.model import GranularityLiteral, WeekStartLiteral
+from semql.spec import CompareWindow, FilterOp
 
 
 def _orders_cube(*, rollups: list[Rollup] | None = None) -> Cube:
@@ -61,6 +67,282 @@ def _orders_cube(*, rollups: list[Rollup] | None = None) -> Cube:
 # ---------------------------------------------------------------------------
 # Catalog validation — refusal at registration
 # ---------------------------------------------------------------------------
+
+
+def test_public_row_listing_keeps_the_source_bag_instead_of_rollup_states() -> None:
+    cube = _orders_cube(
+        rollups=[
+            Rollup(
+                name="by_region",
+                physical_table="orders_region",
+                dimensions=["region"],
+                measures=["revenue"],
+            )
+        ]
+    ).model_copy(update={"dialect": Dialect.DUCKDB})
+    catalog = Catalog([cube])
+    raw = catalog.compile(
+        SemanticQuery(
+            dimensions=["orders.region"],
+            ungrouped=True,
+            limit=10,
+        )
+    )
+    grouped = catalog.compile(
+        SemanticQuery(
+            dimensions=["orders.region"],
+            measures=["orders.revenue"],
+        )
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE orders (region VARCHAR, amount DOUBLE)")
+        connection.execute("INSERT INTO orders VALUES ('us',10),('us',20)")
+        connection.execute("CREATE TABLE orders_region (region VARCHAR, revenue DOUBLE)")
+        connection.execute("INSERT INTO orders_region VALUES ('us',30)")
+        assert connection.execute(raw.sql, raw.params).fetchall() == [("us",), ("us",)]
+        assert connection.execute(grouped.sql, grouped.params).fetchall() == [("us", 30)]
+    assert raw.applied_rollup is None
+    assert grouped.applied_rollup == "by_region"
+
+
+@pytest.mark.parametrize("dialect", [Dialect.POSTGRES, Dialect.DUCKDB])
+@pytest.mark.parametrize(
+    ("grain", "start", "end", "week_start", "timezone", "date_field", "routed"),
+    [
+        ("second", "2026-01-01T00:00:00", "2026-01-01T00:00:01", "monday", None, False, True),
+        ("second", "2026-01-01T00:00:00.1", "2026-01-01T00:00:01", "monday", None, False, False),
+        ("minute", "2026-01-01T00:00:00", "2026-01-01T00:01:00", "monday", None, False, True),
+        ("minute", "2026-01-01T00:00:01", "2026-01-01T00:01:00", "monday", None, False, False),
+        ("hour", "2026-01-01T00:00:00", "2026-01-01T01:00:00", "monday", None, False, True),
+        ("hour", "2026-01-01T00:30:00", "2026-01-01T01:00:00", "monday", None, False, False),
+        ("day", "2026-01-01", "2026-01-02", "monday", None, False, True),
+        ("day", "2026-01-01T12:00:00", "2026-01-02", "monday", None, False, False),
+        ("day", "2026-01-01", "2026-01-01T12:00:00", "monday", None, False, False),
+        ("day", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00+00:00", "monday", "UTC", False, False),
+        ("day", "2026-01-01", "2026-01-02", "monday", "UTC", False, False),
+        ("day", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "monday", None, False, False),
+        ("day", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "monday", "UTC", True, True),
+        ("day", "2026-01-01T00:00:00.0000009", "2026-01-02", "monday", None, False, False),
+        ("day", "2026-01-01", "2026-01-02T00:00:00.0000009", "monday", None, False, False),
+        ("day", "2026-01-01T00:00:00.0000000", "2026-01-02", "monday", None, False, False),
+        ("day", "2026-01-01T00:00:00.000000", "2026-01-02", "monday", None, False, True),
+        (
+            "day",
+            "2026-01-01T05:00:00+05:00",
+            "2026-01-02T05:00:00+05:00",
+            "monday",
+            None,
+            False,
+            False,
+        ),
+        ("day", "2026-01-01", "2026-01-02", "monday", "America/New_York", False, False),
+        ("day", "2026-01-01", "2026-01-02", "monday", "America/New_York", True, True),
+        ("week", "2026-01-05", "2026-01-12", "monday", None, False, True),
+        ("week", "2026-01-04", "2026-01-11", "sunday", None, False, True),
+        ("week", "2026-01-05", "2026-01-12", "sunday", None, False, False),
+        ("month", "2026-01-01", "2026-02-01", "monday", None, False, True),
+        ("month", "2026-01-02", "2026-02-01", "monday", None, False, False),
+        ("quarter", "2026-01-01", "2026-04-01", "monday", None, False, True),
+        ("quarter", "2026-02-01", "2026-04-01", "monday", None, False, False),
+        ("year", "2026-01-01", "2027-01-01", "monday", None, False, True),
+        ("year", "2026-07-01", "2027-01-01", "monday", None, False, False),
+        ("day", "not-an-instant", "still-not-an-instant", "monday", None, False, False),
+    ],
+)
+def test_time_rollup_requires_proven_whole_buckets_under_the_owning_clock(
+    grain: GranularityLiteral,
+    start: str,
+    end: str,
+    week_start: WeekStartLiteral,
+    timezone: str | None,
+    date_field: bool,
+    routed: bool,
+    dialect: Dialect,
+) -> None:
+    cube = _orders_cube().model_copy(
+        update={
+            "dialect": dialect,
+            "timezone": timezone,
+            "week_start": week_start,
+            "time_dimensions": [
+                TimeDimension(
+                    name="placed_at", sql="{o}.placed_at", type="date" if date_field else "time"
+                )
+            ],
+            "rollups": [
+                Rollup(
+                    name="stored",
+                    physical_table="stored",
+                    measures=["revenue"],
+                    time_dimension="placed_at",
+                    granularity=grain,
+                )
+            ],
+        }
+    )
+    compiled = Catalog([cube]).compile(
+        SemanticQuery(
+            measures=["orders.revenue"],
+            time_dimension=TimeWindow(
+                dimension="orders.placed_at", granularity=grain, range=(start, end)
+            ),
+        )
+    )
+    # Both native codecs bind timestamp-window bounds as UTC even when the
+    # source/session clock is not. DATE retains its separate calendar proof.
+    proven_route = routed and date_field
+    assert compiled.applied_rollup == ("stored" if proven_route else None)
+
+
+def test_duckdb_utc_window_rollup_fallback_keeps_session_buckets_and_flat_filter_routing() -> None:
+    cube = _orders_cube(
+        rollups=[
+            Rollup(
+                name="daily",
+                physical_table="orders_daily",
+                measures=["revenue"],
+                time_dimension="placed_at",
+                granularity="day",
+            )
+        ]
+    ).model_copy(update={"dialect": Dialect.DUCKDB})
+    base_cube = cube.model_copy(update={"rollups": []})
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.placed_at",
+            granularity="day",
+            range=("2026-01-01", "2026-01-02"),
+        ),
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("SET TimeZone = 'America/New_York'")
+        connection.execute("CREATE TABLE orders (placed_at TIMESTAMPTZ, amount INTEGER)")
+        connection.execute(
+            "INSERT INTO orders VALUES ('2026-01-01T01:00:00Z',10),('2026-01-01T12:00:00Z',20)"
+        )
+        connection.execute("CREATE TABLE orders_daily (placed_at_day TIMESTAMP, revenue INTEGER)")
+        connection.execute(
+            "INSERT INTO orders_daily VALUES ('2025-12-31 00:00:00',10),('2026-01-01 00:00:00',20)"
+        )
+        expected = Counter(
+            [
+                (datetime(2025, 12, 31, 5, tzinfo=UTC), 10),
+                (datetime(2026, 1, 1, 5, tzinfo=UTC), 20),
+            ]
+        )
+        for source in (base_cube, cube):
+            compiled = compile_query(query, {"orders": source})
+            assert compiled.applied_rollup is None
+            assert (
+                Counter(
+                    (stamp.astimezone(UTC), amount)
+                    for stamp, amount in connection.execute(
+                        compiled.sql, compiled.params
+                    ).fetchall()
+                )
+                == expected
+            )
+        predicates = [
+            Filter(dimension="orders.placed_at", op="gte", values=["2026-01-01"]),
+            Filter(dimension="orders.placed_at", op="lt", values=["2026-01-02"]),
+        ]
+        for shape in ("flat", "where"):
+            scalar = SemanticQuery(
+                measures=["orders.revenue"],
+                filters=predicates if shape == "flat" else [],
+                where=BoolExpr(op="and", children=predicates) if shape == "where" else None,
+            )
+            # Ordinary filters keep the session-clock population: only 12Z.
+            for source in (base_cube, cube):
+                compiled = compile_query(scalar, {"orders": source})
+                assert compiled.applied_rollup == ("daily" if source is cube else None)
+                assert connection.execute(compiled.sql, compiled.params).fetchall() == [(20,)]
+
+
+def test_time_rollup_does_not_assume_an_override_uses_standard_bucket_boundaries() -> None:
+    from semql.backend import PostgresDialect
+
+    cube = _orders_cube(
+        rollups=[
+            Rollup(
+                name="daily",
+                physical_table="daily",
+                measures=["revenue"],
+                time_dimension="placed_at",
+                granularity="day",
+            )
+        ]
+    )
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.placed_at", granularity="day", range=("2026-01-01", "2026-01-02")
+        ),
+    )
+    # An override has no declared bucket-boundary proof, even if it happens
+    # to use the standard implementation. The valid base query still compiles.
+    compiled = compile_query(
+        query, {cube.name: cube}, dialects={Dialect.POSTGRES: PostgresDialect()}
+    )
+    assert compiled.applied_rollup is None
+
+
+@pytest.mark.parametrize("shape", ["flat", "where", "negated"])
+@pytest.mark.parametrize(
+    ("op", "value", "routed"),
+    [
+        ("gte", "2026-01-01", True),
+        ("lt", "2026-01-02", True),
+        ("gte", "2026-01-01T12:00:00", False),
+        ("lt", "2026-01-01T12:00:00", False),
+        ("gte", "2026-01-01T00:00:00.0000009", False),
+        ("lt", "2026-01-02T00:00:00.0000009", False),
+        ("gte", "2026-01-01T00:00:00Z", False),
+        ("eq", "2026-01-01", False),
+        ("neq", "2026-01-01", False),
+        ("in", "2026-01-01", False),
+        ("not_in", "2026-01-01", False),
+        ("gt", "2026-01-01", False),
+        ("lte", "2026-01-01", False),
+        ("is_null", None, True),
+        ("not_null", None, True),
+    ],
+)
+def test_stored_time_filters_require_bucket_constant_predicates(
+    shape: str, op: FilterOp, value: str | None, routed: bool
+) -> None:
+    cube = _orders_cube(
+        rollups=[
+            Rollup(
+                name="daily",
+                physical_table="daily",
+                measures=["revenue"],
+                time_dimension="placed_at",
+                granularity="day",
+            )
+        ]
+    )
+    predicate = Filter(dimension="orders.placed_at", op=op, values=[] if value is None else [value])
+    where = (
+        BoolExpr(op="not", children=[predicate])
+        if shape == "negated"
+        else BoolExpr(
+            op="and",
+            children=[
+                predicate,
+                Filter(dimension="orders.placed_at", op="lt", values=["2026-02-01"]),
+            ],
+        )
+    )
+    compiled = Catalog([cube]).compile(
+        SemanticQuery(
+            measures=["orders.revenue"],
+            filters=[predicate] if shape == "flat" else [],
+            where=None if shape == "flat" else where,
+        )
+    )
+    assert compiled.applied_rollup == ("daily" if routed else None)
 
 
 def test_rollup_unknown_dimension_rejected() -> None:
@@ -182,6 +464,8 @@ def test_rollup_duplicate_names_rejected() -> None:
 
 
 def _cat_with_daily_rollup() -> Catalog:
+    # Positive routing cases use a DATE axis with a provable calendar clock.
+    # Timestamp-window fallback is covered independently above.
     cube = _orders_cube(
         rollups=[
             Rollup(
@@ -194,6 +478,10 @@ def _cat_with_daily_rollup() -> Catalog:
                 measures=["revenue", "count"],
             )
         ]
+    ).model_copy(
+        update={
+            "time_dimensions": [TimeDimension(name="placed_at", sql="{o}.placed_at", type="date")]
+        }
     )
     return Catalog([cube])
 
@@ -279,7 +567,19 @@ def test_measure_not_stored_falls_back_to_base_table() -> None:
 def test_granularity_mismatch_falls_back_to_base_table() -> None:
     """Rollup is daily; query asks for hourly → no match (Phase 1
     doesn't down-aggregate a daily-bucketed column)."""
-    cat = _cat_with_daily_rollup()
+    cube = (
+        _cat_with_daily_rollup()
+        .as_dict()["orders"]
+        .model_copy(
+            update={
+                "dialect": Dialect.DUCKDB,
+                "time_dimensions": [TimeDimension(name="placed_at", sql="{o}.placed_at")],
+            }
+        )
+    )
+    # Keep a valid hourly timestamp base query; DATE axes cannot exercise
+    # this fallback or preserve the requested hourly output.
+    cat = Catalog([cube])
     q = SemanticQuery(
         measures=["orders.revenue"],
         dimensions=["orders.region"],
@@ -291,6 +591,8 @@ def test_granularity_mismatch_falls_back_to_base_table() -> None:
     )
     out = cat.compile(q)
     assert out.applied_rollup is None
+    assert out.columns == ["region", "placed_at_hour", "revenue"]
+    assert "orders_daily_region" not in out.sql
 
 
 def test_filter_on_non_stored_dimension_falls_back() -> None:

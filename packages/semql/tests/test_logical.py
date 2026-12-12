@@ -14,10 +14,14 @@ Stage 1 of the LogicalPlan IR refactor (see
 
 from __future__ import annotations
 
-from datetime import datetime
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from typing import Literal
 
 import pytest
-from semql.compile import compile_query
+from semql.compile import CompiledQuery, compile_plan, compile_query
+from semql.errors import ContractError
 from semql.logical import (
     ColumnRef,
     CompareSplit,
@@ -30,7 +34,15 @@ from semql.logical import (
     TimeBreakdown,
     to_logical_plan,
 )
-from semql.model import Cube, Dialect, Dimension, Measure, TimeDimension
+from semql.model import (
+    Cube,
+    Dialect,
+    Dimension,
+    Measure,
+    TimeDimension,
+    TimePartition,
+    TimePartitionedSource,
+)
 from semql.spec import (
     BoolExpr,
     CompareWindow,
@@ -187,15 +199,207 @@ def test_compare_sets_compare_split_node() -> None:
     # back by its own duration).
     assert plan.compare.plan is not None
     assert plan.compare.plan.compare is None
-    assert query.time_dimension is not None
-    cs = datetime.fromisoformat(query.time_dimension.range[0])
-    ce = datetime.fromisoformat(query.time_dimension.range[1])
-    duration = ce - cs
-    assert plan.compare.current_range == query.time_dimension.range
-    assert plan.compare.prior_range == (
-        (cs - duration).isoformat(),
-        cs.isoformat(),
+    assert plan.compare.current_range == (
+        "2025-01-01T00:00:00+00:00",
+        "2025-01-02T00:00:00+00:00",
     )
+    assert plan.compare.prior_range == (
+        "2024-12-31T00:00:00+00:00",
+        "2025-01-01T00:00:00+00:00",
+    )
+
+
+@pytest.mark.parametrize(
+    ("window", "current", "prior"),
+    [
+        (
+            ("2026-01-02", "2026-01-03T00:00:00+00:00"),
+            ("2026-01-02T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
+            ("2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+        ),
+        (
+            ("2026-01-02T05:00:00+05:00", "2026-01-02T19:00:00-05:00"),
+            ("2026-01-02T00:00:00+00:00", "2026-01-03T00:00:00+00:00"),
+            ("2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+        ),
+        (
+            ("2026-01-02T00:00:00+00:00", "2026-01-02T05:00:00+05:00"),
+            ("2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+            ("2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00"),
+        ),
+        (
+            ("2026-01-02T05:00:00.000001000+05:00", "2026-01-02T19:00:00.000003000-05:00"),
+            ("2026-01-02T00:00:00.000001+00:00", "2026-01-03T00:00:00.000003+00:00"),
+            ("2025-12-31T23:59:59.999999+00:00", "2026-01-02T00:00:00.000001+00:00"),
+        ),
+        (
+            ("0001-01-01T02:00:00+01:00", "0001-01-01T02:30:00+01:00"),
+            ("0001-01-01T01:00:00+00:00", "0001-01-01T01:30:00+00:00"),
+            ("0001-01-01T00:30:00+00:00", "0001-01-01T01:00:00+00:00"),
+        ),
+        (
+            ("9999-12-31T22:00:00-01:00", "9999-12-31T22:30:00-01:00"),
+            ("9999-12-31T23:00:00+00:00", "9999-12-31T23:30:00+00:00"),
+            ("9999-12-31T22:30:00+00:00", "9999-12-31T23:00:00+00:00"),
+        ),
+    ],
+)
+def test_previous_period_uses_common_utc_instants(
+    window: tuple[str, str], current: tuple[str, str], prior: tuple[str, str]
+) -> None:
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+        compare=CompareWindow(mode="previous_period"),
+    )
+    plan = to_logical_plan(query, _orders_catalog())
+    assert plan.compare is not None
+    assert plan.compare.current_range == current
+    assert plan.compare.prior_range == prior
+    assert plan.compare.mode == "previous_period"
+    # Emission through both public paths consumes the same normalized periods.
+    for compiled in (
+        compile_query(query, _orders_catalog()),
+        compile_plan(plan, _orders_catalog()),
+    ):
+        assert set(compiled.params.values()) == {*current, *prior}
+        assert compiled.analysis.result is not None
+        assert compiled.analysis.result.time_policy is not None
+        assert compiled.analysis.result.time_policy.prior_binding_ref is not None
+        assert compiled.analysis.result.time_policy.alignment == "previous_period"
+        assert [
+            binding.operator
+            for binding in compiled.analysis.binding_dependencies
+            if binding.stage == "compare"
+        ] == ["previous_period"]
+        restored = CompiledQuery.model_validate(json.loads(json.dumps(compiled.model_dump())))
+        assert restored.analysis == compiled.analysis
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("0001-01-01", "0001-01-02"),
+        ("0001-01-01T00:00:00+05:00", "0001-01-02T00:00:00+05:00"),
+        ("9999-12-30T23:00:00-02:00", "9999-12-31T23:00:00-02:00"),
+        ("not-an-instant", "2026-01-03"),
+        ("2026-01-02T00:00:00.0000001Z", "2026-01-03"),
+        ("2026-01-02T00:00:00,0000001Z", "2026-01-03"),
+        ("2026-01-02", "2026-01-03T00:00:00.0000001Z"),
+        ("2026-01-02T00:00:00+01:00:00.0000001", "2026-01-03"),
+        ("2026-01-02T00:00:00-00:00:00.000001", "2026-01-03"),
+        ("2026-01-02T00:00:00+00:00:00.000001", "2026-01-03"),
+    ],
+)
+def test_previous_period_unrepresentable_bounds_are_typed_and_sanitized(
+    window: tuple[str, str],
+) -> None:
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+        compare=CompareWindow(mode="previous_period"),
+    )
+    for lower in (to_logical_plan, compile_query):
+        with pytest.raises(ContractError) as failure:
+            lower(query, _orders_catalog())
+        assert failure.value.reason == "comparison_range_unrepresentable"
+        payload = str(failure.value.to_payload())
+        assert all(endpoint not in payload for endpoint in window)
+        assert failure.value.__cause__ is None
+
+
+@pytest.mark.parametrize("mode", ["previous_period", "explicit"])
+def test_comparison_mode_survives_authoritative_plan_range_rewrites(
+    mode: Literal["previous_period", "explicit"],
+) -> None:
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at", range=("2026-01-02", "2026-01-03")
+        ),
+        compare=CompareWindow(
+            mode=mode,
+            range=("2025-01-01", "2025-01-02") if mode == "explicit" else None,
+        ),
+    )
+    catalog = _orders_catalog()
+    plan = to_logical_plan(query, catalog)
+    assert plan.compare is not None
+    rewritten = replace(
+        plan,
+        compare=replace(
+            plan.compare,
+            current_range=("2026-03-02", "2026-03-03"),
+            # Deliberately not a previous-duration interval: a trusted host's
+            # stored effective bounds must not be recomputed from its mode.
+            prior_range=("2024-07-01", "2024-08-01"),
+        ),
+    )
+    compiled = compile_plan(rewritten, catalog)
+    assert {datetime.fromisoformat(value) for value in compiled.params.values()} == {
+        datetime(2026, 3, 2, tzinfo=UTC),
+        datetime(2026, 3, 3, tzinfo=UTC),
+        datetime(2024, 7, 1, tzinfo=UTC),
+        datetime(2024, 8, 1, tzinfo=UTC),
+    }
+    restored = CompiledQuery.model_validate(json.loads(json.dumps(compiled.model_dump())))
+    assert restored.analysis.result is not None
+    assert restored.analysis.result.time_policy is not None
+    assert restored.analysis.result.time_policy.alignment == mode
+    assert [
+        binding.operator
+        for binding in restored.analysis.binding_dependencies
+        if binding.stage == "compare"
+    ] == [mode]
+
+
+def test_previous_period_partition_routing_uses_both_normalized_intervals() -> None:
+    from semql.logical import apply_partition_to_plan
+
+    cube = Cube(
+        name="events",
+        alias="e",
+        dialect=Dialect.DUCKDB,
+        time_dimensions=[TimeDimension(name="at", sql="{e}.at", type="date")],
+        time_partition=TimePartition(time_dimension="at"),
+        physical_sources=[
+            TimePartitionedSource(
+                name="prior",
+                table="prior_events",
+                range_start="2026-01-01",
+                range_end="2026-01-02",
+            ),
+            TimePartitionedSource(
+                name="current",
+                table="current_events",
+                range_start="2026-01-02",
+                range_end="2026-01-03",
+            ),
+        ],
+        measures=[Measure(name="amount", sql="{e}.amount", agg="sum")],
+    )
+    query = SemanticQuery(
+        measures=["events.amount"],
+        time_dimension=TimeWindow(
+            dimension="events.at",
+            range=("2026-01-02", "2026-01-02T19:00:00-05:00"),
+        ),
+        compare=CompareWindow(mode="previous_period"),
+    )
+    catalog = {"events": cube}
+    plan = to_logical_plan(query, catalog)
+    routed = apply_partition_to_plan(plan, cube)
+    for compiled in (
+        compile_query(query, catalog),
+        compile_plan(plan, catalog),
+        compile_plan(routed, catalog),
+    ):
+        assert compiled.physical_sources_hit == ("prior", "current")
+        assert set(compiled.params.values()) == {
+            "2026-01-01 00:00:00",
+            "2026-01-02 00:00:00",
+            "2026-01-03 00:00:00",
+        }
 
 
 def test_plan_repr_is_one_line_per_node() -> None:

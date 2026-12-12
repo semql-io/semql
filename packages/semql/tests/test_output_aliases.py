@@ -21,6 +21,7 @@ from __future__ import annotations
 import pytest
 from semql.compile import compile_query
 from semql.errors import CompileError
+from semql.model import AuthContext, Cube, Dialect, Dimension, Measure, View
 from semql.spec import Filter, SemanticQuery
 
 from .conftest import CONTEXT
@@ -125,6 +126,70 @@ def test_duplicate_alias_keys_detected_at_compile(catalog: dict) -> None:
     # only one alias survives. The compiler should accept it.
     cq = compile_query(q, catalog, context=CONTEXT)
     assert "net" in cq.columns
+
+
+@pytest.mark.parametrize("through_view", [False, True])
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("alias", ["facts.renamed", "facts.missing"])
+def test_qualified_output_clause_alias_authorizes_its_selected_declaration(
+    through_view: bool, protected: bool, alias: str
+) -> None:
+    cube = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        measures=[
+            Measure(
+                name="n",
+                sql="*",
+                agg="count",
+                required_roles=["admin"] if protected else [],
+            ),
+            Measure(name="renamed", sql="{f}.amount", agg="sum", required_roles=["admin"]),
+        ],
+        dimensions=[Dimension(name="city", sql="{f}.city", type="string")],
+    )
+    view = View(name="public", fields={"count": "facts.n"})
+    selected = "public.count" if through_view else "facts.n"
+    query = SemanticQuery(
+        dimensions=["facts.city"],
+        measures=[selected],
+        aliases={"early": selected, alias: selected},
+        having=[Filter(dimension=alias, op="gte", values=[2])],
+        order=[(alias, "desc")],
+    )
+    views = {view.name: view}
+    viewer = AuthContext(viewer_id="reader")
+    if protected:
+        with pytest.raises(CompileError):
+            compile_query(query, {cube.name: cube}, views=views, viewer=viewer)
+        return
+    compiled = compile_query(query, {cube.name: cube}, views=views, viewer=viewer)
+    assert compiled.columns == ["city", alias]
+    assert [meta.name for meta in compiled.column_meta] == compiled.columns
+    analysis = compiled.analysis
+    nodes = {node.node_id: node for node in analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in analysis.outputs] == [
+        "facts.city",
+        "facts.n",
+    ]
+    assert analysis.result is not None
+    ((ordered_id, direction),) = analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "facts.n"
+    assert direction == "desc"
+    (predicate_id,) = analysis.result.predicate_ids
+    assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == "facts.n"
+    # The same spelling in an input predicate still means the protected SUM.
+    with pytest.raises(CompileError):
+        compile_query(
+            query.model_copy(
+                update={"filters": [Filter(dimension="facts.renamed", op="gte", values=[2])]}
+            ),
+            {cube.name: cube},
+            views=views,
+            viewer=viewer,
+        )
 
 
 def test_empty_aliases_dict_default() -> None:

@@ -149,6 +149,38 @@ def test_stale_cohort_plan_is_rejected_before_io(db: duckdb.DuckDBPyConnection) 
     assert calls == []
 
 
+@pytest.mark.parametrize("stage", ["source", "measurement"])
+@pytest.mark.parametrize("legacy_version", [3, 4])
+def test_stale_federated_cohort_stage_refuses_before_selection_io(
+    db: duckdb.DuckDBPyConnection, stage: str, legacy_version: int
+) -> None:
+    calls: list[str] = []
+
+    class CountingAdapter(_Adapter):
+        def execute(self, sql: str, params: Mapping[str, Any]) -> AdapterResult:
+            calls.append(sql)
+            return super().execute(sql, params)
+
+    plan = _plan()
+    if stage == "source":
+        plan = replace(
+            plan,
+            source=replace(plan.source, plan=replace(plan.source.plan, version=legacy_version)),
+        )
+    else:
+        measurement = plan.measurements[0]
+        plan = replace(
+            plan,
+            measurements=(
+                replace(measurement, plan=replace(measurement.plan, version=legacy_version)),
+            ),
+        )
+    with pytest.raises(ExecutionContractError) as error:
+        run_cohort(plan, Engine(adapters={Dialect.DUCKDB: CountingAdapter(db)}))
+    assert error.value.reason == "artifact_version_unsupported"
+    assert calls == []
+
+
 def test_duplicate_selection_identity_fails_before_measurement_io(
     db: duckdb.DuckDBPyConnection,
 ) -> None:

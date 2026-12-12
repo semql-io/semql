@@ -11,7 +11,9 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=1.5.4",
+    "pytz>=2026.6",
     "semql>=0.14.0,<0.15",
+    "tzdata>=2026.4",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

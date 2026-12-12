@@ -1,9 +1,9 @@
 name: CI
 
 # Tiers by trigger (W5/§10.7):
-#   * pull_request to main -> fast lane, budget ~5 min: static checks, the
-#     unit/security test lane (no integration/e2e/bench), per-package
-#     coverage ratchet, the public-API-breakage diff, and the build smoke.
+#   * pull_request to main -> fast lane, budget ~5 min: static checks,
+#     unit/security tests, per-package coverage (engine includes bounded
+#     real-backend rewrite checks), public-API-breakage diff, and build smoke.
 #   * push to main         -> merge gate, budget ~15 min: everything in the
 #     fast lane plus the full test suite (integration + security).
 #   * workflow_dispatch    -> manual: the merge-gate shape plus the nightly
@@ -135,9 +135,8 @@ jobs:
           -m "not integration and not e2e and not bench"
 
   # --- Coverage ratchet (PRs + merge) --------------------------------------
-  # Per-package floor: a raise-only ratchet. Floors sit a few points below
-  # the measured self-coverage so ordinary variance never trips them; bump
-  # a floor up whenever a package's real coverage climbs, never down.
+  # Per-package floor: a raise-only ratchet. Raise floors with verified
+  # branch coverage; never lower them to unblock a run.
   coverage:
     name: coverage ${{ matrix.package }} (>=${{ matrix.floor }}%)
     runs-on: ubuntu-latest
@@ -145,12 +144,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Floors are ~2-3 pts below the measured branch coverage (in
-        # comments) so variance never trips them; ratchet up, never down.
+        # Measured branch coverage is recorded beside each floor.
         include:
           - { package: semql, import: semql, floor: 88 } # 91%
           - { package: semql-auth, import: semql_auth, floor: 82 } # 84%
-          - { package: semql-engine, import: semql_engine, floor: 83 } # 85%
+          - { package: semql-engine, import: semql_engine, floor: 85 } # 85.10%
           - { package: semql-erd, import: semql_erd, floor: 64 } # 67%
           - { package: semql-introspect, import: semql_introspect, floor: 83 } # 85%
           - { package: semql-mcp, import: semql_mcp, floor: 88 } # 90%
@@ -174,6 +172,11 @@ jobs:
       # -o addopts="" drops the repo-wide "--cov=semql" default so each
       # package measures only its own source against its own floor.
       - name: pytest + coverage floor
+        # The engine floor requires native-provider evidence on every trigger.
+        # Reuse this runner without adding a job or backend matrix.
+        env:
+          SEMQL_CONFORMANCE_TESTCONTAINERS: ${{ matrix.package == 'semql-engine' && '1' || '' }}
+          SEMQL_CONFORMANCE_REQUIRED: ${{ matrix.package == 'semql-engine' && '1' || '' }}
         run: >
           uv run pytest packages/${{ matrix.package }} -p no:tach
           -o addopts=""

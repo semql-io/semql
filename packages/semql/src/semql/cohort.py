@@ -11,12 +11,13 @@ from uuid import UUID
 
 from pydantic import ConfigDict, Field, model_validator
 
+from semql._resolve import resolve_field_declaration
 from semql.analysis import CatalogContext
 from semql.backend import DialectStrategy
 from semql.compile import ColumnMeta
 from semql.errors import FederationError, ResolveError
 from semql.federate import FederatedPlan, compile_federated_query
-from semql.introspect import PolicyFn, ScopeFn, resolve_field
+from semql.introspect import PolicyFn, ScopeFn
 from semql.model import (
     AuthContext,
     Cube,
@@ -206,7 +207,7 @@ def compile_cohort_query(
 
     def dimension_type(ref: str) -> str:
         try:
-            _cube, field = resolve_field(ref, compile_catalog, views=compile_views)
+            _cube, field = resolve_field_declaration(ref, compile_catalog, compile_views or {})
         except ResolveError:
             raise FederationError(
                 "Cohort identity reference must resolve to an authorized dimension.",
@@ -221,7 +222,7 @@ def compile_cohort_query(
 
     def output_column(ref: str, plan: FederatedPlan, *, role: str) -> str:
         try:
-            cube, field = resolve_field(ref, compile_catalog, views=compile_views)
+            cube, field = resolve_field_declaration(ref, compile_catalog, compile_views or {})
         except ResolveError:
             raise FederationError(
                 "Cohort output reference must resolve to an authorized field.",
@@ -259,7 +260,7 @@ def compile_cohort_query(
         ref: str, visiting: frozenset[str] = frozenset()
     ) -> tuple[tuple[Any, ...], str | None]:
         try:
-            cube, field = resolve_field(ref, compile_catalog, views=compile_views)
+            cube, field = resolve_field_declaration(ref, compile_catalog, compile_views or {})
         except ResolveError:
             raise FederationError(
                 "Comparison operand must resolve to a declared measure.",

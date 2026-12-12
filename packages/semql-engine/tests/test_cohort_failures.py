@@ -98,6 +98,32 @@ class _CountingAdapter:
         return self.inner.execute(sql, params)
 
 
+@pytest.mark.parametrize("stage_name", ["source", "measurement"])
+def test_stale_cohort_compiled_fragment_refuses_before_selection_io(
+    connection: duckdb.DuckDBPyConnection, stage_name: str
+) -> None:
+    cube = _cube()
+    plan = compile_cohort_query(_query(), {cube.name: cube}, viewer=AuthContext(viewer_id="reader"))
+    stage = plan.source if stage_name == "source" else plan.measurements[0]
+    stale = replace(
+        stage,
+        plan=replace(
+            stage.plan,
+            fragments=[replace(stage.plan.fragments[0], version=1)],
+        ),
+    )
+    plan = (
+        replace(plan, source=stale)
+        if stage_name == "source"
+        else replace(plan, measurements=(stale,))
+    )
+    adapter = _CountingAdapter(connection)
+    with pytest.raises(ExecutionContractError) as error:
+        run_cohort(plan, Engine(adapters={Dialect.DUCKDB: adapter}))
+    assert error.value.reason == "artifact_version_unsupported"
+    assert adapter.calls == []
+
+
 def test_null_selection_key_aborts_before_dependent_io(
     connection: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -561,6 +587,103 @@ def test_float_comparisons_preserve_division_and_missingness(
     assert result.rows[0][-1] == (pytest.approx(expected) if expected is not None else None)
     assert result.rows[1][-1] is None
     assert result.presence["current"] == (True, False)
+
+
+@pytest.mark.parametrize("masked_key", [False, True])
+def test_view_measure_comparison_uses_canonical_identity_and_emitted_labels(
+    connection: duckdb.DuckDBPyConnection, masked_key: bool
+) -> None:
+    cube = _cube()
+    if masked_key:
+        cube = cube.model_copy(
+            update={
+                "dimensions": [
+                    field.model_copy(
+                        update={"required_roles": ["reader"], "mask_roles": ["reader"]}
+                    )
+                    if field.name == "id"
+                    else field
+                    for field in cube.dimensions
+                ]
+            }
+        )
+    view = View(
+        name="people",
+        fields={"person": "facts.id", "area": "facts.region", "value": "facts.amount"},
+    )
+    query = _query()
+    canonical = query.measurements[0]
+    public = canonical.model_copy(
+        update={
+            "name": "public",
+            "query": canonical.query.model_copy(
+                update={
+                    "dimensions": ["people.person", "people.area"],
+                    "measures": ["people.value"],
+                }
+            ),
+            "key_mapping": {"facts.id": "people.person"},
+            "attributes": ["people.area"],
+        }
+    )
+    query = query.model_copy(
+        update={
+            "measurements": [canonical, public],
+            "comparisons": [
+                CohortComparison(
+                    name="delta",
+                    left=CohortMetric(measurement="public", column="value"),
+                    right=CohortMetric(measurement="current", column="amount"),
+                )
+            ],
+        }
+    )
+    if masked_key:
+        with pytest.raises(FederationError) as error:
+            compile_cohort_query(
+                query,
+                {cube.name: cube},
+                views={view.name: view},
+                viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            )
+        assert error.value.reason == "cohort_masked_identity"
+        return
+    plan = compile_cohort_query(
+        query,
+        {cube.name: cube},
+        views={view.name: view},
+        viewer=AuthContext(viewer_id="reader"),
+    )
+    stage = plan.measurements[1]
+    assert stage.key_columns == ("person",)
+    assert stage.attribute_columns == ("area",)
+    assert stage.metric_columns == ("value",)
+    assert stage.key_types == ("number",)
+    nodes = {node.node_id: node for node in stage.plan.analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in stage.plan.analysis.outputs] == [
+        "facts.id",
+        "facts.region",
+        "facts.amount",
+    ]
+    result = run_cohort(plan, Engine(adapters={Dialect.DUCKDB: DuckDBAdapter(connection)}))
+    assert result.columns == (
+        "selection.id",
+        "selection.region",
+        "current.region",
+        "current.amount",
+        "public.area",
+        "public.value",
+        "comparison.delta",
+    )
+    assert result.rows == (
+        (1, "West", "West", Decimal("7"), "West", Decimal("7"), Decimal("0")),
+        (2, "East", None, None, None, None, None),
+    )
+    assert result.presence == {"current": (True, False), "public": (True, False)}
+    metadata = {meta.name: meta for meta in result.column_meta}
+    assert metadata["public.value"].unit is None
+    assert metadata["comparison.delta"].unit is None
+    assert not metadata["comparison.delta"].masked
 
 
 def test_view_member_keys_and_attributes_execute_with_canonical_output_names(

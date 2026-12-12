@@ -6,6 +6,8 @@ on. All tests are deterministic and free of I/O — `compile_query` is pure.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from pydantic import ValidationError
 from semql.compile import MAX_UNGROUPED_ROWS, CompiledQuery, CompileError, compile_query
@@ -93,7 +95,10 @@ def test_compile_pg_time_dimension_with_granularity(catalog: dict[str, Cube]) ->
     assert "date_trunc('day'" in out.sql
     assert "%(p0)s" in out.sql
     assert "%(p1)s" in out.sql
-    assert out.params == {"p0": "2026-01-01", "p1": "2026-02-01"}
+    assert {datetime.fromisoformat(value) for value in out.params.values()} == {
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 2, 1, tzinfo=UTC),
+    }
     assert "GROUP BY" in out.sql
 
 

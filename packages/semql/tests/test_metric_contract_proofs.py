@@ -1,7 +1,10 @@
+from typing import Literal
+
+import pytest
 from semql.analysis import SemanticAnalysis, SemanticPopulation
 from semql.compile import compile_query
 from semql.contracts import MetricContract, ProofStatus, SemanticCheck, SemanticExpectations
-from semql.model import AuthContext, Cube, Dialect, Measure, Segment, TimeDimension
+from semql.model import AuthContext, Cube, Dialect, Dimension, Measure, Segment, TimeDimension
 from semql.spec import SemanticQuery, TimeWindow
 from semql.validate import check_semantics
 
@@ -92,7 +95,11 @@ def test_each_metric_occurrence_needs_its_own_required_population() -> None:
             "nodes": (*base.nodes, prior),
             "populations": (
                 *base.populations,
-                SemanticPopulation(population_id="prior-population", inclusion="query_rows"),
+                SemanticPopulation(
+                    population_id="prior-population",
+                    inclusion="query_rows",
+                    source_refs=base.populations[0].source_refs,
+                ),
             ),
             "result": result,
         }
@@ -112,6 +119,7 @@ def test_each_metric_occurrence_needs_its_own_required_population() -> None:
                     population_id="prior-population",
                     inclusion="query_rows",
                     predicate_ids=base.populations[0].predicate_ids,
+                    source_refs=base.populations[0].source_refs,
                 ),
             ),
         }
@@ -215,6 +223,54 @@ def test_missing_or_contradictory_time_policy_cannot_prove_unbucketed_result() -
         assert not report.accepted
     monthly_contract = _contract("orders.amount", permitted_granularities=("month",))
     assert check_semantics(monthly, {monthly_contract.reference: monthly_contract}).accepted
+
+
+@pytest.mark.parametrize("granularity", ["day", "week"])
+@pytest.mark.parametrize("select_time", [False, True])
+def test_ungrouped_time_filter_does_not_prove_bucketed_intent(
+    granularity: Literal["day", "week"], select_time: bool
+) -> None:
+    cube = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[
+            Dimension(name="id", sql="{f}.id", type="number"),
+            Dimension(name="raw_t", sql="{f}.at", type="time"),
+        ],
+        time_dimensions=[TimeDimension(name="t", sql="{f}.at")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+    )
+    query = SemanticQuery(
+        dimensions=["facts.id", "facts.raw_t"] if select_time else ["facts.id"],
+        ungrouped=True,
+        limit=10,
+        time_dimension=TimeWindow(
+            dimension="facts.t",
+            granularity=granularity,
+            range=("2026-01-01", "2026-01-03"),
+        ),
+    )
+    analysis = compile_query(query, {cube.name: cube}).analysis
+    expectations = SemanticExpectations(
+        granularity=granularity,
+        time_axis="facts.t",
+        origin="independently_confirmed",
+        evidence_ref="request:bucketed-report",
+    )
+    report = check_semantics(analysis, {}, expectations)
+    assert _status(report, "intent_granularity") == ProofStatus.DISPROVED
+    assert _status(report, "intent_time_axis") == ProofStatus.PROVED
+
+    grouped = compile_query(
+        query.model_copy(update={"ungrouped": False, "measures": ["facts.n"]}),
+        {cube.name: cube},
+    ).analysis
+    contract = _contract("facts.n")
+    grouped_report = check_semantics(grouped, {contract.reference: contract}, expectations)
+    assert _status(grouped_report, "intent_granularity") == ProofStatus.PROVED
+    assert _status(grouped_report, "intent_time_axis") == ProofStatus.PROVED
 
 
 def test_confirmed_granularity_intent_requires_consistent_temporal_evidence() -> None:

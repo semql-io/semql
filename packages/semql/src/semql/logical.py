@@ -34,11 +34,13 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from datetime import UTC
+from typing import Literal, cast
 
 from semql._resolve import _ResolvedFields, walk_query_fields
 from semql.cnf import to_cnf
-from semql.errors import CompileError, JoinPathError
+from semql.errors import CompileError, ContractError, JoinPathError
+from semql.instant import parse_microsecond_instant
 from semql.model import (
     Cube,
     Dialect,
@@ -49,6 +51,7 @@ from semql.model import (
     Provenance,
     Rollup,
     TimeDimension,
+    TimePartitionedSource,
     View,
 )
 from semql.model import Join as ModelJoin
@@ -93,6 +96,9 @@ class ColumnRef:
     alias: str
     kind: Literal["dimension", "time", "measure", "computed"]
     field: Measure | Dimension | TimeDimension | None = None
+    # Retain view request spelling for a lossless plan -> query reconstruction.
+    # field_name/field identify the owning declaration; alias names the output.
+    input_ref: str | None = None
 
     @property
     def provenance(self) -> Provenance:
@@ -214,9 +220,15 @@ class CompareSplit:
     plan: LogicalPlan
     current_range: tuple[str, str]
     prior_range: tuple[str, str]
+    # Existing host-constructed splits with authoritative ranges are explicit
+    # unless their producer retains previous-period provenance.
+    mode: Literal["previous_period", "explicit"] = "explicit"
 
     def __repr__(self) -> str:
-        return f"CompareSplit(current_range={self.current_range}, prior_range={self.prior_range})"
+        return (
+            f"CompareSplit(mode={self.mode!r}, current_range={self.current_range}, "
+            f"prior_range={self.prior_range})"
+        )
 
 
 @dataclass(frozen=True)
@@ -367,6 +379,19 @@ def to_logical_plan(
     if not resolved.touched:
         raise CompileError("Could not determine any cubes from the query.")
 
+    # Route and reconstruct plans with canonical identity. Output naming is
+    # carried independently by Project, so a renamed view is not a new axis.
+    time_window = query.time_dimension
+    time_reference: tuple[str, str] | None = None
+    if time_window is not None and resolved.time_cube is not None and resolved.time_dim is not None:
+        canonical_time_ref = f"{resolved.time_cube.name}.{resolved.time_dim.name}"
+        if time_window.dimension != canonical_time_ref:
+            # Output alias keys keep their request meaning. Only references
+            # to this renamed input axis follow its canonical declaration.
+            if time_window.dimension not in query.aliases:
+                time_reference = (time_window.dimension, canonical_time_ref)
+            time_window = time_window.model_copy(update={"dimension": canonical_time_ref})
+
     # 1. Join graph (delegates to the existing BFS helper).
     left_join_cubes = set(query.left_joins)
     cubes_in_from, join_edges = build_join_graph(
@@ -394,10 +419,10 @@ def to_logical_plan(
             )
         )
 
-    # 3. Filters — carry the spec tree, not a SQL string. Apply the
-    # CNF pre-pass so every downstream consumer (federation, segment
-    # routing, pushdown) sees a top-level AND of OR-clauses. The
-    # pass is pure: a tree already in CNF is rebuilt equal to itself.
+    # 3. Filters — normalise truth structure, not placement. CNF exposes
+    # conjuncts but grants no movement across scope, outer joins or
+    # aggregation; consumers must preserve those premises (see cnf.py).
+    # A tree already in CNF is rebuilt structurally equal to itself.
     filters: list[Predicate] = [Predicate(expr=to_cnf(f)) for f in query.filters]
     if query.where is not None:
         filters.append(Predicate(expr=to_cnf(query.where)))
@@ -434,10 +459,18 @@ def to_logical_plan(
         [m.name for _, m in resolved.measure_fields],
     )
     project_cols: list[ColumnRef] = []
-    for cube, dim in resolved.dim_fields:
+    for ref, (cube, dim) in zip(query.dimensions, resolved.dim_fields, strict=True):
         alias = output_alias(cube.name, dim.name, collisions)
+        declaration_cube, declaration = resolved.view_declarations.get(ref, (cube, dim))
         project_cols.append(
-            ColumnRef(cube=cube, field_name=dim.name, alias=alias, kind="dimension", field=dim)
+            ColumnRef(
+                cube=declaration_cube,
+                field_name=declaration.name,
+                alias=alias,
+                kind="dimension",
+                field=cast(Dimension, declaration),
+                input_ref=ref if ref in resolved.view_declarations else None,
+            )
         )
     if aggregate is not None and aggregate.time is not None and resolved.time_cube is not None:
         # The time-breakdown column's "field" is the source
@@ -445,32 +478,71 @@ def to_logical_plan(
         # ``aggregate.time.granularity`` and renders the truncation
         # expression itself.  Carrying the source TimeDimension on
         # the ColumnRef keeps the resolved-field invariant uniform.
-        source_td = next(
-            (
-                td
-                for td in resolved.time_cube.time_dimensions
-                if td.name == aggregate.time.field_name
-            ),
-            None,
-        )
         project_cols.append(
             ColumnRef(
                 cube=resolved.time_cube,
                 field_name=aggregate.time.field_name,
-                alias=f"{aggregate.time.field_name}_{aggregate.time.granularity}",
+                alias=(
+                    f"{resolved.time_output_name or aggregate.time.field_name}_"
+                    f"{aggregate.time.granularity}"
+                ),
                 kind="time",
-                field=source_td,
+                field=resolved.time_dim,
             )
         )
-    for cube, m in resolved.measure_fields:
+    for ref, (cube, m) in zip(query.measures, resolved.measure_fields, strict=True):
         alias = output_alias(cube.name, m.name, collisions)
+        declaration_cube, declaration = resolved.view_declarations.get(ref, (cube, m))
         project_cols.append(
-            ColumnRef(cube=cube, field_name=m.name, alias=alias, kind="measure", field=m)
+            ColumnRef(
+                cube=declaration_cube,
+                field_name=declaration.name,
+                alias=alias,
+                kind="measure",
+                field=cast(Measure, declaration),
+                input_ref=ref if ref in resolved.view_declarations else None,
+            )
         )
     project = Project(columns=project_cols)
 
-    # 6. Order / Limit.
-    order = OrderBy(keys=list(query.order))
+    if time_reference is not None:
+        time_output = next((col for col in project_cols if col.kind == "time"), None)
+        if time_output is not None:
+            # Ordering/ranking consume grouped output coordinates, not input
+            # declarations. The canonical field may itself be a measure alias;
+            # the actual time output is unique under the output-alias contract.
+            time_reference = (time_reference[0], time_output.alias)
+
+    # 6. Order / Limit. Carry the time-axis rewrite through every reference
+    # reconstructed by compile_plan, while Project retains its view label.
+    order = OrderBy(
+        keys=[
+            (
+                time_reference[1]
+                if time_reference is not None and ref == time_reference[0]
+                else ref,
+                direction,
+            )
+            for ref, direction in query.order
+        ]
+    )
+    rank = query.rank
+    if time_reference is not None and rank is not None:
+        requested, target = time_reference
+        if requested in rank.partition_by or any(item.field == requested for item in rank.order_by):
+            rank = rank.model_copy(
+                update={
+                    "partition_by": [
+                        target if ref == requested else ref for ref in rank.partition_by
+                    ],
+                    "order_by": [
+                        item.model_copy(update={"field": target})
+                        if item.field == requested
+                        else item
+                        for item in rank.order_by
+                    ],
+                }
+            )
     limit = Limit(limit=query.limit, offset=query.offset)
 
     # 7. Build the inner LogicalPlan (the template).  When
@@ -486,7 +558,7 @@ def to_logical_plan(
         limit=limit,
         touched=resolved.touched,
         root=cubes_in_from[0],
-        time_window=query.time_dimension,
+        time_window=time_window,
         having=tuple(query.having),
         segments=tuple(query.segments),
         aliases=tuple(query.aliases.items()),
@@ -496,17 +568,24 @@ def to_logical_plan(
     # twice, binding each range to the inner select it builds.
     compare: CompareSplit | None = None
     if query.compare is not None and query.time_dimension is not None:
-        from datetime import datetime
-
         current_range = query.time_dimension.range
         if query.compare.mode == "previous_period":
-            cs = datetime.fromisoformat(current_range[0])
-            ce = datetime.fromisoformat(current_range[1])
-            duration = ce - cs
-            prior_range: tuple[str, str] = (
-                (cs - duration).isoformat(),
-                cs.isoformat(),
-            )
+            # Subtract instants, never offset-local wall clocks. This is also
+            # the authoritative interval for emission and physical routing.
+            try:
+                cs = parse_microsecond_instant(current_range[0]).astimezone(UTC)
+                ce = parse_microsecond_instant(current_range[1]).astimezone(UTC)
+                prior_start = cs - (ce - cs)
+            except (ValueError, OverflowError):
+                raise ContractError(
+                    "Previous-period comparison cannot represent its UTC intervals. "
+                    "Use representable bounds or an explicit comparison range.",
+                    reason="comparison_range_unrepresentable",
+                    operation="previous_period",
+                    stage="compile",
+                ) from None
+            current_range = (cs.isoformat(), ce.isoformat())
+            prior_range: tuple[str, str] = (prior_start.isoformat(), cs.isoformat())
         else:
             assert query.compare.range is not None
             prior_range = query.compare.range
@@ -514,6 +593,7 @@ def to_logical_plan(
             plan=inner,
             current_range=current_range,
             prior_range=prior_range,
+            mode=query.compare.mode,
         )
 
     symmetric = _detect_symmetric_agg(query, resolved, join_edges, cubes_in_from)
@@ -528,13 +608,13 @@ def to_logical_plan(
         limit=limit,
         touched=resolved.touched,
         root=cubes_in_from[0],
-        time_window=query.time_dimension,
+        time_window=time_window,
         compare=compare,
         having=tuple(query.having),
         segments=tuple(query.segments),
         aliases=tuple(query.aliases.items()),
         symmetric=symmetric,
-        rank=query.rank,
+        rank=rank,
         join_diagnostics=join_diagnostics,
     )
 
@@ -562,7 +642,14 @@ def _detect_symmetric_agg(
     only non-fact cube; dimensions (if any) are on the bridge; no time
     breakdown, no where-tree, derived measures, segments, having,
     compare, or ungrouped. Every excluded shape stays a refusal so the
-    emitter never has to handle a half-supported query."""
+    emitter never has to handle a half-supported query.
+
+    Rewrite premises: declared many-to-one keys/cardinality are trusted,
+    not runtime uniqueness evidence. Each fact retains its own filtered,
+    authorized row bag before aggregation; facts are not value-deduplicated.
+    The population is keys observed in at least one fact and admitted by the
+    bridge, not the entire bridge universe. Never move a fact predicate
+    after its aggregation or turn a bridge predicate into a fact filter."""
     if (
         query.ungrouped
         or query.where is not None
@@ -1066,11 +1153,10 @@ def partition_scans(plan: LogicalPlan) -> dict[Dialect, LogicalPlan]:
     A single-backend plan returns a one-entry dict whose value is
     the input plan (no rewrap needed for the common case).
 
-    This is the federation split-point helper.  ``compile_federated_query``
-    can use it to derive the per-partition fragments that each
-    backend's ``compile_query(sub_query, scoped_catalog)`` compiles
-    independently, replacing the ad-hoc ``_build_partition_sub_query``
-    path that duplicates join-graph + filter logic today.
+    This helper partitions source topology only. Filters, projections and
+    aggregate state are not routed, so its multi-backend outputs are not
+    independently executable fragments. The federation builder separately
+    owns predicate assignment, residual dependencies and merge semantics.
     """
     by_dialect: dict[Dialect, list[Scan]] = {}
     for scan in plan.scans:
@@ -1090,12 +1176,30 @@ def partition_scans(plan: LogicalPlan) -> dict[Dialect, LogicalPlan]:
         kept_joins = [
             j for j in plan.joins if j.left.name in scanned_names and j.right.name in scanned_names
         ]
-        # Filters stay with the partition whose scans own the
-        # touched cube.  A full predicate-router is a future pass;
-        # for now the helper's job is to give each backend the
-        # minimum surface to compile against.
+        # This helper partitions source topology only: filters and projections
+        # are deliberately unchanged. It is not an executable fragment router.
+        # The federation builder must separately assign predicates/dependencies
+        # and preserve join null extension and aggregation stage.
         out[dialect] = replace(plan, scans=scans, joins=kept_joins)
     return out
+
+
+def physical_sources_for_plan(plan: LogicalPlan, cube: Cube) -> list[TimePartitionedSource]:
+    """Retain sources needed by either comparison arm, in declaration order.
+
+    CompareSplit owns period calculation. Both native emission and the plan
+    transform consume its effective ranges without widening across the gap
+    or dropping the separate row-level predicates for current and prior.
+    """
+    window = plan.time_window
+    if plan.compare is None or window is None:
+        return select_physical_sources(cube, window)
+    names = {
+        source.name
+        for bounds in (plan.compare.current_range, plan.compare.prior_range)
+        for source in select_physical_sources(cube, window.model_copy(update={"range": bounds}))
+    }
+    return [source for source in cube.physical_sources if source.name in names]
 
 
 def apply_partition_to_plan(plan: LogicalPlan, cube: Cube) -> LogicalPlan:
@@ -1138,7 +1242,7 @@ def apply_partition_to_plan(plan: LogicalPlan, cube: Cube) -> LogicalPlan:
             f"physical_sources but no time_partition."
         )
 
-    matched = select_physical_sources(cube, plan.time_window)
+    matched = physical_sources_for_plan(plan, cube)
     if not matched:
         partitioned = PartitionedScan(sources=(), is_empty=True)
     else:
@@ -1181,6 +1285,7 @@ __all__ = [
     "Scan",
     "TimeBreakdown",
     "apply_partition_to_plan",
+    "physical_sources_for_plan",
     "apply_rollup_to_plan",
     "find_join_path",
     "find_join_path_detailed",

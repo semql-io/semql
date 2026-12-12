@@ -9,18 +9,24 @@ test_compile assertions wouldn't catch it.
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import textwrap
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, cast
 
-from semql import Cube, Dimension, Filter, Measure, SemanticQuery, TimeWindow
+import pytest
+from semql import Cube, DecimalLiteral, Dimension, Filter, Measure, SemanticQuery, TimeWindow, View
 from semql.backend import (
+    ClickHouseDialect,
     DialectStrategy,
     ParamBinder,
     PostgresDialect,
     SqlResolver,
 )
 from semql.compile import compile_query
-from semql.model import Dialect, WeekStartLiteral
+from semql.model import Dialect, DimTypeLiteral, WeekStartLiteral
 from sqlglot import exp
 
 
@@ -257,6 +263,161 @@ def test_third_party_strategy_through_override_kwarg() -> None:
     # The Snowflake placeholder convention (`:name`) shows up in the SQL.
     assert ":p0" in out.sql
     assert out.params == {"p0": "us"}
+
+
+class _ExactDecimalClickHouse(ClickHouseDialect):
+    def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
+        if dim_type == "number":
+            return exp.Placeholder(this=name, kind="Decimal(38, 0)")
+        return super().placeholder(name, dim_type)
+
+
+@pytest.mark.parametrize("value", [9007199254740993, DecimalLiteral(value="9007199254740993")])
+def test_custom_clickhouse_numeric_codec_remains_in_executable_binding_contract(
+    value: int | DecimalLiteral,
+) -> None:
+    cube = Cube(
+        name="lookup",
+        table="lookup",
+        alias="l",
+        dialect=Dialect.CLICKHOUSE,
+        dimensions=[Dimension(name="tenant", sql="{l}.tenant", type="number")],
+        required_filters=["tenant"],
+    )
+    compiled = compile_query(
+        SemanticQuery(
+            dimensions=["lookup.tenant"],
+            filters=[Filter(dimension="lookup.tenant", op="eq", values=[value])],
+        ),
+        {"lookup": cube},
+        dialects={Dialect.CLICKHOUSE: _ExactDecimalClickHouse()},
+    )
+    assert compiled.binding_requirements is not None
+    (requirement,) = compiled.binding_requirements
+    assert requirement.logical_type == "number"
+    assert requirement.driver_type is not None
+    assert exp.DataType.build(requirement.driver_type, dialect="clickhouse") == exp.DataType.build(
+        "Decimal(38, 0)", dialect="clickhouse"
+    )
+    bound = compiled.params[requirement.name]
+    if isinstance(value, DecimalLiteral):
+        assert isinstance(bound, Decimal)
+        assert bound == Decimal(value.value)
+    else:
+        assert isinstance(bound, int)
+        assert bound == value
+
+
+def test_clickhouse_extreme_decimal_exponents_have_bounded_compile_refusals() -> None:
+    # Run the public compiler in a resource/deadline-bounded child so a
+    # regression cannot allocate an exponent-sized integer in the test runner.
+    source = textwrap.dedent(
+        """
+        import sys
+        import pytest
+        from semql import (
+            CompileError, Cube, DecimalLiteral, Dialect, Dimension, Filter,
+            Join, Measure, SemanticQuery, compile_federated_query, compile_query,
+        )
+
+        if sys.platform != "win32":
+            import resource
+            # Darwin may reject RLIMIT_DATA despite reporting an unlimited hard limit.
+            if sys.platform == "linux":
+                resource.setrlimit(resource.RLIMIT_DATA, (256 * 1024**2, 256 * 1024**2))
+            resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
+
+        lookup = Cube(
+            name="lookup", table="lookup", alias="l", dialect=Dialect.CLICKHOUSE,
+            dimensions=[
+                Dimension(name="id", sql="{l}.id", type="number"),
+                Dimension(name="tenant", sql="{l}.tenant", type="number"),
+            ],
+            required_filters=["tenant"],
+        )
+        facts = Cube(
+            name="facts", table="facts", alias="f", dialect=Dialect.DUCKDB,
+            dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+            measures=[Measure(name="n", sql="*", agg="count")],
+            joins=[Join(to="lookup", on="{f}.id = {l}.id", relationship="many_to_one")],
+        )
+        for value in (
+            DecimalLiteral(value="1e1000000000"),
+            DecimalLiteral(value="-1e1000000000"),
+            -(1 << 255) - 1,
+            1 << 256,
+        ):
+            query = SemanticQuery(
+                dimensions=["lookup.id"],
+                filters=[Filter(dimension="lookup.tenant", op="eq", values=[value])],
+            )
+            with pytest.raises(CompileError, match="exact Int256/UInt256 parameter range"):
+                compile_query(query, {"lookup": lookup})
+            for mode in ("distributive", "raw_rows"):
+                foreign = query.model_copy(update={
+                    "dimensions": ["facts.id"], "measures": ["facts.n"],
+                })
+                with pytest.raises(CompileError, match="exact Int256/UInt256 parameter range"):
+                    compile_federated_query(foreign, {"facts": facts, "lookup": lookup}, mode=mode)
+        for literal in ("1e-1000000000", "-1e-1000000000"):
+            query = SemanticQuery(
+                dimensions=["facts.id"], measures=["facts.n"],
+                filters=[Filter(
+                    dimension="lookup.tenant", op="eq", values=[DecimalLiteral(value=literal)],
+                )],
+            )
+            for mode in ("distributive", "raw_rows"):
+                with pytest.raises(CompileError, match="requires a filter on 'tenant'"):
+                    compile_federated_query(query, {"facts": facts, "lookup": lookup}, mode=mode)
+        """
+    )
+    subprocess.run(
+        [sys.executable, "-c", source],
+        check=True,
+        timeout=8,
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize(
+    ("sql", "dim_type", "value"),
+    [
+        ("0", "number", 0),
+        ("-7", "number", -7),
+        ("(3)", "number", 3),
+        ("'bucket'", "string", "bucket"),
+        ("TRUE", "bool", True),
+        ("FALSE", "bool", False),
+        ("NULL", "number", None),
+    ],
+)
+def test_structural_wrapper_keeps_literal_grouping_nonordinal(
+    empty: bool, sql: str, dim_type: DimTypeLiteral, value: object
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    catalog = _orders_catalog()
+    catalog["orders"] = catalog["orders"].model_copy(
+        update={
+            "table": "orders",
+            "dimensions": [Dimension(name="bucket", sql=sql, type=dim_type)],
+            "base_predicate": "1 = 0" if empty else None,
+        }
+    )
+    rec = RecordingDialect(PostgresDialect())
+    compiled = compile_query(
+        SemanticQuery(dimensions=["public.bucket"], measures=["orders.count"]),
+        catalog,
+        views={"public": View(name="public", fields={"bucket": "orders.bucket"})},
+        dialects=_as_dialect_map(rec),
+    )
+    # This is an in-process SQL oracle; native PostgreSQL coverage lives in
+    # test_semantic_backend_conformance, not a DuckDB stand-in claim.
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE orders(id INTEGER)")
+        con.execute("INSERT INTO orders VALUES (1),(2),(3)")
+        assert con.execute(compiled.sql, compiled.params).fetchall() == (
+            [] if empty else [(value, 3)]
+        )
 
 
 def test_unknown_value_aliased_for_lint() -> None:

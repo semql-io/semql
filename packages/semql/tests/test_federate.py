@@ -8,8 +8,11 @@ caller) can run against materialised fragment results.
 
 from __future__ import annotations
 
+import json
+from typing import Literal
+
 import pytest
-from semql.compile import compile_query
+from semql.compile import CompileError, compile_query
 from semql.errors import FederationError
 from semql.federate import (
     FederatedPlan,
@@ -24,7 +27,9 @@ from semql.model import (
     Dimension,
     Join,
     Measure,
+    Segment,
     TimeDimension,
+    View,
 )
 from semql.spec import Filter, InlineDerived, SemanticQuery, TimeWindow
 
@@ -91,6 +96,57 @@ def _federated_catalog() -> dict[str, Cube]:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("kind", ["dimension", "time", "segment", "synonym"])
+def test_selected_catalog_names_are_not_shadowed_by_mean_state_declarations(kind: str) -> None:
+    orders = _orders()
+    dimensions = list(orders.dimensions)
+    time_dimensions = list(orders.time_dimensions)
+    segments = list(orders.segments)
+    ref = "orders.avg_amount__avg_sum"
+    query = SemanticQuery(dimensions=["customers.region"], measures=["orders.avg_amount"])
+    if kind == "dimension":
+        dimensions.append(Dimension(name="avg_amount__avg_sum", sql="{o}.amount", type="number"))
+        query = query.model_copy(update={"dimensions": [*query.dimensions, ref]})
+    elif kind == "time":
+        time_dimensions.append(TimeDimension(name="avg_amount__avg_sum", sql="{o}.created_at"))
+        query = query.model_copy(
+            update={"time_dimension": TimeWindow(dimension=ref, range=("2026-01-01", "2026-02-01"))}
+        )
+    elif kind == "segment":
+        segments.append(Segment(name="avg_amount__avg_sum", sql="{o}.amount > 0"))
+        query = query.model_copy(update={"segments": [ref]})
+    else:
+        dimensions = [
+            dimension.model_copy(update={"aliases": ["avg_amount__avg_sum"]})
+            if dimension.name == "status"
+            else dimension
+            for dimension in dimensions
+        ]
+        query = query.model_copy(update={"dimensions": [*query.dimensions, ref]})
+    orders = orders.model_copy(
+        update={
+            "dimensions": dimensions,
+            "time_dimensions": time_dimensions,
+            "segments": segments,
+        }
+    )
+    plan = compile_federated_query(query, _catalog(orders, _customers()))
+    assert plan.columns == (
+        ["region", "avg_amount__avg_sum", "avg_amount"]
+        if kind == "dimension"
+        else ["region", "status", "avg_amount"]
+        if kind == "synonym"
+        else ["region", "avg_amount"]
+    )
+    # Logical AVG remains the declared metric, independent of its physical state.
+    averages = [
+        node
+        for node in plan.analysis.nodes
+        if node.kind == "aggregate" and node.catalog_ref == "orders.avg_amount"
+    ]
+    assert len(averages) == 1 and averages[0].aggregate == "avg"
+
+
 def test_single_backend_query_returns_one_fragment_plan() -> None:
     """When all touched cubes share a backend, no real federation is
     needed; we still return a ``FederatedPlan`` for API uniformity, but
@@ -109,6 +165,30 @@ def test_single_backend_query_returns_one_fragment_plan() -> None:
     # Columns + meta match the underlying CompiledQuery.
     assert plan.columns == plan.fragments[0].columns
     assert [m.name for m in plan.column_meta] == plan.columns
+
+
+def test_single_fragment_preserves_emitted_last_alias_analysis_and_round_trip() -> None:
+    catalog = _catalog(_orders())
+    query = SemanticQuery(
+        dimensions=["orders.status"],
+        aliases={"first": "orders.status", "second": "orders.status"},
+        order=[("second", "asc")],
+        limit=2,
+    )
+    plan = compile_federated_query(query, catalog)
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    for artifact in (plan, restored):
+        assert artifact.columns == ["second"]
+        assert [meta.name for meta in artifact.column_meta] == ["second"]
+        assert artifact.analysis == artifact.fragments[0].analysis
+        assert artifact.merge_spec.analysis == artifact.analysis
+        assert [output.sql_alias for output in artifact.analysis.outputs] == ["second"]
+        nodes = {node.node_id: node for node in artifact.analysis.nodes}
+        assert nodes[artifact.analysis.outputs[0].node_id].catalog_ref == "orders.status"
+        assert artifact.analysis.result is not None
+        ((ordered_id, direction),) = artifact.analysis.result.order
+        assert nodes[ordered_id].catalog_ref == "orders.status"
+        assert direction == "asc"
 
 
 # ---------------------------------------------------------------------------
@@ -228,20 +308,6 @@ def test_filter_on_fact_routes_to_fact_fragment() -> None:
     assert "paid" not in plan.fragments[1].params.values()
 
 
-def test_filter_on_dim_routes_to_dim_fragment() -> None:
-    catalog = _federated_catalog()
-    plan = compile_federated_query(
-        SemanticQuery(
-            measures=["orders.revenue"],
-            dimensions=["customers.region"],
-            filters=[Filter(dimension="customers.tier", op="eq", values=["gold"])],
-        ),
-        catalog,
-    )
-    assert "gold" in plan.fragments[1].params.values()
-    assert "gold" not in plan.fragments[0].params.values()
-
-
 def test_filter_only_foreign_cube_engages_federation() -> None:
     """A cross-backend query whose foreign cube is referenced *only* by a
     filter (no grouping dimension) must still engage federation.
@@ -253,7 +319,7 @@ def test_filter_only_foreign_cube_engages_federation() -> None:
     a single (Postgres) backend, falls to single-backend compile, and the
     BigQuery ``customers`` bridge gets pulled onto the join path —
     invalid/cross-dialect SQL. Federation must split it into two
-    fragments and route the filter to the customers fragment."""
+    fragments and retain the filter as a post-join merge restriction."""
     catalog = _federated_catalog()
     plan = compile_federated_query(
         SemanticQuery(
@@ -263,12 +329,13 @@ def test_filter_only_foreign_cube_engages_federation() -> None:
         catalog,
     )
     assert len(plan.fragments) == 2
-    # The filter value lands in the customers (BigQuery) fragment, not the
-    # orders (Postgres) measure fragment.
+    # Equality safely reduces the lookup scan, but must also remain post-join
+    # so rows whose matches were filtered away cannot survive null extension.
     bq_idx = next(i for i, f in enumerate(plan.fragments) if f.dialect is Dialect.BIGQUERY)
-    pg_idx = next(i for i, f in enumerate(plan.fragments) if f.dialect is Dialect.POSTGRES)
+    assert "tier" in plan.fragments[bq_idx].columns
     assert "gold" in plan.fragments[bq_idx].params.values()
-    assert "gold" not in plan.fragments[pg_idx].params.values()
+    (clause,) = plan.merge_spec.cross_partition_clauses
+    assert clause == ((False, bq_idx, "tier", "eq", ("gold",)),)
     # And the merge still bridges the two fragments on the join key.
     assert plan.merge_spec.bridges
 
@@ -516,7 +583,9 @@ def test_raw_rows_having_lands_on_merge_spec() -> None:
     )
     plan = compile_federated_query(q, catalog, mode="raw_rows")
     (having,) = plan.merge_spec.having
-    assert having.dimension == "orders.distinct_customers"
+    assert (having.op, tuple(having.values)) == ("gte", (2,))
+    assert having.dimension in {measure.output_name for measure in plan.merge_spec.measures}
+    assert all("HAVING" not in fragment.sql.upper() for fragment in plan.fragments)
 
 
 def test_raw_rows_having_rejects_unknown_measure() -> None:
@@ -542,9 +611,37 @@ def test_distributive_mode_applies_having_at_merge() -> None:
     )
     plan = compile_federated_query(q, catalog)
     (having,) = plan.merge_spec.having
-    assert having.dimension == "orders.revenue"
+    assert (having.op, tuple(having.values)) == ("gt", (100,))
+    assert having.dimension in {measure.output_name for measure in plan.merge_spec.measures}
     # Fragments never see the HAVING — it's a merge-only concern.
     assert all("HAVING" not in frag.sql.upper() for frag in plan.fragments)
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("clause", ["having", "order"])
+def test_nonemitted_dimension_alias_shadows_measure_reference(
+    mode: Literal["distributive", "raw_rows"], clause: str
+) -> None:
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        dimensions=["customers.region"],
+        aliases={"area": "customers.region", "orders.revenue": "customers.region"},
+        having=[Filter(dimension="orders.revenue", op="gte", values=[2])]
+        if clause == "having"
+        else [],
+        order=[("orders.revenue", "desc")] if clause == "order" else [],
+    )
+    if clause == "having":
+        with pytest.raises(FederationError) as error:
+            compile_federated_query(query, _federated_catalog(), mode=mode)
+        assert error.value.reason == "having_unknown_measure"
+        return
+    plan = compile_federated_query(query, _federated_catalog(), mode=mode)
+    assert plan.merge_spec.order_by == [("area", "desc")]
+    assert plan.analysis.result is not None
+    nodes = {node.node_id: node for node in plan.analysis.nodes}
+    ((ordered_id, _direction),) = plan.analysis.result.order
+    assert nodes[ordered_id].catalog_ref == "customers.region"
 
 
 def test_distributive_having_rejects_unknown_measure() -> None:
@@ -694,8 +791,7 @@ def test_raw_rows_supports_filtered_count_star() -> None:
 
 
 def test_raw_rows_supports_time_dimension() -> None:
-    """Raw-row mode projects the raw timestamp at the fragment and
-    buckets via ``date_trunc(grain, col)`` at merge."""
+    """Raw-row mode projects an owning-backend bucket per source occurrence."""
     catalog = _federated_catalog()
     q = SemanticQuery(
         measures=["orders.distinct_customers"],
@@ -707,16 +803,171 @@ def test_raw_rows_supports_time_dimension() -> None:
         ),
     )
     plan = compile_federated_query(q, catalog, mode="raw_rows")
-    # The merge buckets the raw timestamp — the spec carries the grain on
-    # the time dimension output (the engine renders date_trunc('day', ...)).
+    # The merge passes through the actual source bucket without reinterpreting
+    # its clock in the merge connection's timezone.
     time_out = next(d for d in plan.merge_spec.dimensions if d.output_name == "created_at_day")
-    assert time_out.time_grain == "day"
+    assert time_out.time_grain is None
     # Output column name reflects the bucketed grain.
     assert "created_at_day" in plan.columns
-    # Fragment received the range as fragment-side filters on the raw
-    # timestamp column (so the fragment doesn't pull every row).
+    # The owning fragment retains ordinary bounds independently of its bucket.
     primary = plan.fragments[0]
     assert "2026-01-01" in str(primary.params.values()) or "2026-01-01" in primary.sql
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("owner", ["orders", "customers"])
+@pytest.mark.parametrize("selected_timestamp", [False, True])
+def test_grouped_filter_only_window_has_only_requested_output_grain(
+    mode: str, owner: str, selected_timestamp: bool
+) -> None:
+    orders = _orders()
+    customers = _customers().model_copy(
+        update={
+            "time_dimensions": [
+                TimeDimension(name="created_at", sql="{c}.created_at"),
+            ]
+        }
+    )
+    cubes = {"orders": orders, "customers": customers}
+    timed = cubes[owner]
+    cubes[owner] = timed.model_copy(
+        update={
+            "dimensions": [
+                *timed.dimensions,
+                Dimension(name="timestamp", sql=f"{{{timed.alias}}}.created_at", type="time"),
+            ]
+        }
+    )
+    stamp = f"{owner}.timestamp"
+    query = SemanticQuery(
+        dimensions=["customers.region", *([stamp] if selected_timestamp else [])],
+        measures=["orders.revenue", "orders.count", "orders.avg_amount"],
+        # A filter-only TimeDimension name is not a selected output and must
+        # not reserve an alias against a separately selected timestamp.
+        aliases={"created_at": stamp} if selected_timestamp else {},
+        time_dimension=TimeWindow(
+            dimension=f"{owner}.created_at",
+            range=("2026-01-01T01:30:00", "2026-01-02T02:45:00"),
+        ),
+    )
+    plan = compile_federated_query(query, cubes, mode=mode)  # type: ignore[arg-type]
+    expected_columns = [
+        "region",
+        *(["created_at"] if selected_timestamp else []),
+        "revenue",
+        "count",
+        "avg_amount",
+    ]
+    assert plan.columns == expected_columns
+    assert [meta.name for meta in plan.column_meta] == expected_columns
+    assert [output.sql_alias for output in plan.analysis.outputs] == expected_columns
+    assert [output.output_name for output in plan.merge_spec.dimensions] == expected_columns[
+        : 1 + selected_timestamp
+    ]
+    assert plan.analysis.result is not None
+    assert len(plan.analysis.result.grain_node_ids) == 1 + selected_timestamp
+    assert all(output.time_grain is None for output in plan.merge_spec.dimensions)
+    assert plan.analysis.result.time_policy is not None
+    assert plan.analysis.result.time_policy.granularity is None
+    assert plan.analysis.result.time_policy.alignment == "half_open"
+    assert plan.merge_spec.cross_partition_clauses == ()
+    for output in plan.merge_spec.dimensions:
+        for source in output.sources:
+            assert source.column_name in plan.fragments[source.fragment_index].columns
+    if selected_timestamp:
+        assert plan.column_meta[1].storage_type == "time"
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        ("9999-12-31T22:00:00+00:00", "9999-12-31T23:30:00-01:00"),
+        ("0001-01-01T00:30:00+01:00", "0001-01-01T02:00:00+00:00"),
+    ],
+    ids=["utc-overflow", "utc-underflow"],
+)
+@pytest.mark.parametrize("entrypoint", ["native", "distributive", "raw_rows"])
+def test_date_axis_window_utc_conversion_range_errors_are_structured(
+    window: tuple[str, str], entrypoint: str
+) -> None:
+    from semql.errors import CompileError
+
+    orders = _orders().model_copy(
+        update={
+            "time_dimensions": [TimeDimension(name="created_at", sql="{o}.created_at", type="date")]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+    )
+    catalog = _catalog(
+        orders, _customers(Dialect.POSTGRES if entrypoint == "native" else Dialect.BIGQUERY)
+    )
+    with pytest.raises(CompileError, match="UTC") as error:
+        if entrypoint == "native":
+            compile_query(query, catalog)
+        else:
+            compile_federated_query(query, catalog, mode=entrypoint)  # type: ignore[arg-type]
+    assert all(value not in str(error.value) for value in window)
+
+
+@pytest.mark.parametrize(
+    ("window", "normalized"),
+    [
+        (
+            ("9999-12-31T22:00:00+00:00", "9999-12-31T22:30:00-01:00"),
+            ("9999-12-31 22:00:00", "9999-12-31 23:30:00"),
+        ),
+        (
+            ("0001-01-01T01:00:00+01:00", "0001-01-01T02:00:00+00:00"),
+            ("0001-01-01 00:00:00", "0001-01-01 02:00:00"),
+        ),
+    ],
+    ids=["legal-max-year", "legal-min-year"],
+)
+@pytest.mark.parametrize("entrypoint", ["native", "distributive", "raw_rows"])
+def test_date_axis_window_utc_conversion_preserves_legal_calendar_boundaries(
+    window: tuple[str, str], normalized: tuple[str, str], entrypoint: str
+) -> None:
+    orders = _orders().model_copy(
+        update={
+            "time_dimensions": [TimeDimension(name="created_at", sql="{o}.created_at", type="date")]
+        }
+    )
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(dimension="orders.created_at", range=window),
+    )
+    catalog = _catalog(
+        orders, _customers(Dialect.POSTGRES if entrypoint == "native" else Dialect.BIGQUERY)
+    )
+    if entrypoint == "native":
+        compiled = compile_query(query, catalog)
+    else:
+        compiled = compile_federated_query(
+            query,
+            catalog,
+            mode=entrypoint,  # type: ignore[arg-type]
+        ).fragments[0]
+    assert tuple(compiled.params.values()) == normalized
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_filter_only_time_axis_is_not_an_aliasable_output(mode: str) -> None:
+    query = SemanticQuery(
+        dimensions=["customers.region"],
+        measures=["orders.revenue"],
+        time_dimension=TimeWindow(
+            dimension="orders.created_at", range=("2026-01-01", "2026-02-01")
+        ),
+        aliases={"instant": "orders.created_at"},
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(query, _federated_catalog(), mode=mode)  # type: ignore[arg-type]
+    assert error.value.reason == "alias_target_not_selected"
 
 
 def test_raw_rows_single_partition_where_routes_to_fragment() -> None:
@@ -779,9 +1030,8 @@ def test_raw_rows_cross_partition_or_lifted_to_merge() -> None:
 
 
 def test_raw_rows_cross_partition_and_splits_by_cnf() -> None:
-    """``A AND B`` where A is on one partition and B on another should
-    route A to its partition and B to its partition — neither lives
-    in the merge SQL."""
+    """CNF splits A from B: both equalities safely filter their fragments,
+    while B also remains a post-join restriction."""
     from semql.spec import BoolExpr
 
     catalog = _federated_catalog()
@@ -799,11 +1049,11 @@ def test_raw_rows_cross_partition_and_splits_by_cnf() -> None:
     plan = compile_federated_query(q, catalog, mode="raw_rows")
     primary = plan.fragments[0]
     satellite = plan.fragments[1]
-    # Each conjunct lives in its own fragment.
     assert "paid" in str(primary.params.values())
-    assert "gold" in str(satellite.params.values())
-    # Merge stays free of cross-partition predicates.
-    assert plan.merge_spec.cross_partition_clauses == ()
+    assert "gold" in satellite.params.values()
+    assert "tier" in satellite.columns
+    (clause,) = plan.merge_spec.cross_partition_clauses
+    assert clause == ((False, 1, "tier", "eq", ("gold",)),)
 
 
 def test_raw_rows_where_tree_with_not_routes_correctly() -> None:
@@ -931,14 +1181,90 @@ def _employees_bridge(dialect: Dialect = Dialect.POSTGRES) -> Cube:
         alias="e",
         primary_key="id",
         dimensions=[
-            Dimension(name="id", sql="{e}.id", type="number"),
+            Dimension(name="id", sql="{e}.id", type="number", aliases=["badge"]),
             Dimension(name="name", sql="{e}.name", type="string"),
+            Dimension(
+                name="region",
+                sql="{e}.region",
+                type="string",
+                aliases=["territory"],
+                display_name="Territory",
+            ),
         ],
     )
 
 
 def _symmetric_catalog() -> dict[str, Cube]:
     return _catalog(_activity_fact(), _worklog_fact(), _employees_bridge())
+
+
+@pytest.mark.parametrize("owner", ["activity", "worklog", "employees"])
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("selected_key", [False, True])
+def test_symmetric_fragments_refuse_masked_keys_even_on_shared_backend(
+    owner: str, mode: Literal["distributive", "raw_rows"], selected_key: bool
+) -> None:
+    catalog = _symmetric_catalog()
+    cube = catalog[owner]
+    key = "id" if owner == "employees" else "employee_id"
+    catalog[owner] = cube.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(
+                    update={"required_roles": ["reader"], "mask_roles": ["reader"]}
+                )
+                if dimension.name == key
+                else dimension
+                for dimension in cube.dimensions
+            ]
+        }
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(
+            SemanticQuery(
+                measures=["activity.active_secs", "worklog.hours"],
+                dimensions=["employees.badge"] if selected_key else ["employees.name"],
+            ),
+            catalog,
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=mode,
+        )
+    assert error.value.reason == "masked_bridge_key"
+
+
+@pytest.mark.parametrize("owner", ["orders", "customers"])
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_view_projection_cannot_bypass_bridge_key_mask(
+    owner: str, mode: Literal["distributive", "raw_rows"]
+) -> None:
+    catalog = _federated_catalog()
+    cube = catalog[owner]
+    key = "customer_id" if owner == "orders" else "id"
+    catalog[owner] = cube.model_copy(
+        update={
+            "dimensions": [
+                dimension.model_copy(
+                    update={
+                        "required_roles": ["reader"],
+                        "mask_roles": ["reader"],
+                        "mask_value": "'same'",
+                    }
+                )
+                if dimension.name == key
+                else dimension
+                for dimension in cube.dimensions
+            ]
+        }
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(
+            SemanticQuery(measures=["orders.revenue"], dimensions=["public.region"]),
+            catalog,
+            views={"public": View(name="public", fields={"region": "customers.region"})},
+            viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            mode=mode,
+        )
+    assert error.value.reason == "masked_bridge_key"
 
 
 def test_cross_backend_symmetric_compiles_to_bridge_plus_facts() -> None:
@@ -967,6 +1293,89 @@ def test_cross_backend_symmetric_compiles_to_bridge_plus_facts() -> None:
     assert [d.output_name for d in spec.dimensions] == ["name"]
     assert spec.dimensions[0].sources == [plan.merge_spec.dimensions[0].sources[0]]
     assert plan.columns == ["name", "active_secs", "hours"]
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("synonyms", [False, True])
+@pytest.mark.parametrize("alias_style", ["default", "plain", "qualified"])
+def test_symmetric_bridge_coordinates_are_canonical_but_outputs_are_selected(
+    mode: Literal["distributive", "raw_rows"], synonyms: bool, alias_style: str
+) -> None:
+    dimensions = (
+        ["employees.territory", "employees.badge"]
+        if synonyms
+        else ["employees.region", "employees.id"]
+    )
+    names = (
+        ["region", "id", "active_secs", "hours"]
+        if alias_style == "default"
+        else ["area", "employee", "active_secs", "hours"]
+        if alias_style == "plain"
+        else ["worklog.hours", "employees.region", "active_secs", "hours"]
+    )
+    aliases = dict(zip(names[:2], dimensions, strict=True)) if alias_style != "default" else {}
+    plan = compile_federated_query(
+        SemanticQuery(
+            dimensions=dimensions,
+            measures=["activity.active_secs", "worklog.hours"],
+            aliases=aliases,
+            having=[Filter(dimension="hours", op="gte", values=[1])],
+            order=[(names[0] if aliases else "employees.territory", "desc")],
+        ),
+        _symmetric_catalog(),
+        mode=mode,
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    assert restored.columns == names
+    assert restored.fragments[0].columns == ["region", "id"]
+    assert [meta.name for meta in restored.fragments[0].column_meta] == ["region", "id"]
+    assert [
+        (dimension.output_name, [(s.fragment_index, s.column_name) for s in dimension.sources])
+        for dimension in restored.merge_spec.dimensions
+    ] == [(names[0], [(0, "region")]), (names[1], [(0, "id")])]
+    assert all(bridge.left.column_name == "id" for bridge in restored.merge_spec.bridges)
+    assert restored.merge_spec.merge_key_requirements == (
+        MergeKeyRequirement(fragment_index=0, columns=("id",)),
+    )
+    assert [meta.name for meta in restored.column_meta] == names
+    assert restored.column_meta[0].display_name == "Territory"
+    assert [output.sql_alias for output in restored.analysis.outputs] == names
+    nodes = {node.node_id: node for node in restored.analysis.nodes}
+    assert [nodes[output.node_id].catalog_ref for output in restored.analysis.outputs] == [
+        "employees.region",
+        "employees.id",
+        "activity.active_secs",
+        "worklog.hours",
+    ]
+    assert restored.merge_spec.order_by == [(names[0], "desc")]
+    assert restored.merge_spec.having[0].dimension == "hours"
+    assert restored.analysis.result is not None
+    ((ordered_id, direction),) = restored.analysis.result.order
+    assert (nodes[ordered_id].catalog_ref, direction) == ("employees.region", "desc")
+    derivations = {
+        node_id: derivation
+        for derivation in restored.analysis.derivations
+        if derivation.recipe == "federated_projection"
+        for node_id in derivation.logical_node_ids
+    }
+    assert [
+        derivations[output.node_id].physical_refs for output in restored.analysis.outputs[:2]
+    ] == [("fragment:0.region",), ("fragment:0.id",)]
+
+
+@pytest.mark.parametrize("owner", ["employees", "activity", "worklog"])
+def test_symmetric_bridge_synonyms_do_not_bypass_required_scope(owner: str) -> None:
+    catalog = _symmetric_catalog()
+    catalog[owner] = catalog[owner].model_copy(update={"scope": "required_scope"})
+    with pytest.raises(CompileError, match="requires registered ScopeFn"):
+        compile_federated_query(
+            SemanticQuery(
+                dimensions=["employees.territory", "employees.badge"],
+                measures=["activity.active_secs", "worklog.hours"],
+            ),
+            catalog,
+            viewer=AuthContext(viewer_id="reader"),
+        )
 
 
 def test_cross_backend_symmetric_requires_a_bridge_dimension() -> None:

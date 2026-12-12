@@ -22,6 +22,9 @@ role that can't even access the field is a configuration error.
 
 from __future__ import annotations
 
+from typing import Literal
+
+import duckdb
 import pytest
 from semql.compile import compile_query
 from semql.errors import CompileError
@@ -32,7 +35,7 @@ from semql.model import (
     Dimension,
     Measure,
 )
-from semql.spec import SemanticQuery
+from semql.spec import Filter, SemanticQuery
 
 from .conftest import CONTEXT
 
@@ -210,6 +213,70 @@ def test_viewer_with_mask_value_substitutes_literal() -> None:
     salary_meta = next(m for m in cq.column_meta if m.name == "salary")
     assert salary_meta.masked is True
     assert "'REDACTED'" in cq.sql
+
+
+@pytest.mark.parametrize("agg", ["sum", "count"])
+@pytest.mark.parametrize("mask", [None, "'REDACTED'", ""])
+@pytest.mark.parametrize("empty", [False, True])
+def test_masked_scalar_aggregate_preserves_one_row_without_reading_its_input(
+    agg: Literal["sum", "count"], mask: str | None, empty: bool
+) -> None:
+    cube = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[
+            Measure(
+                name="secret",
+                sql="{f}.protected_column_does_not_exist",
+                agg=agg,
+                required_roles=["reader"],
+                mask_roles=["reader"],
+                mask_value=mask,
+            )
+        ],
+    )
+    query = SemanticQuery(
+        measures=["facts.secret"],
+        filters=[Filter(dimension="facts.id", op="lt", values=[0])] if empty else [],
+    )
+    compiled = compile_query(
+        query, {"facts": cube}, viewer=AuthContext(viewer_id="reader", roles=["reader"])
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE facts (id INTEGER)")
+        connection.execute("INSERT INTO facts VALUES (1),(2)")
+        assert connection.execute(compiled.sql, compiled.params).fetchall() == [
+            (None if mask is None else mask.strip("'"),)
+        ]
+    assert compiled.columns == ["secret"]
+    assert compiled.column_meta[0].masked
+    assert compiled.column_meta[0].additive
+    nodes = {node.node_id: node for node in compiled.analysis.nodes}
+    assert nodes[compiled.analysis.outputs[0].node_id].masked
+
+
+@pytest.mark.parametrize("op", ["in", "not_in"])
+def test_empty_membership_cannot_discharge_a_required_filter(op: Literal["in", "not_in"]) -> None:
+    cube = Cube(
+        name="facts",
+        table="facts",
+        alias="f",
+        dialect=Dialect.DUCKDB,
+        dimensions=[Dimension(name="id", sql="{f}.id", type="number")],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        required_filters=["id"],
+    )
+    with pytest.raises(CompileError, match="requires at least one value"):
+        compile_query(
+            SemanticQuery(
+                measures=["facts.n"],
+                filters=[Filter(dimension="facts.id", op=op, values=[])],
+            ),
+            {"facts": cube},
+        )
 
 
 def test_viewer_without_required_role_gets_compile_error() -> None:

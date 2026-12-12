@@ -35,6 +35,29 @@ settings.register_profile("nightly", max_examples=5_000, deadline=None)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "dev"))
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Require provider configuration before collecting mandatory conformance.
+
+    URL-only runs must not silently skip missing providers. With containers
+    enabled, fixtures instead enforce availability through import/startup errors.
+    """
+    if os.environ.get("SEMQL_CONFORMANCE_REQUIRED") != "1":
+        return
+    if os.environ.get("SEMQL_CONFORMANCE_TESTCONTAINERS") == "1":
+        return
+    missing = [
+        name
+        for name in ("SEMQL_CONFORMANCE_POSTGRES", "SEMQL_CONFORMANCE_CLICKHOUSE")
+        if not os.environ.get(name)
+    ]
+    if missing:
+        raise pytest.UsageError(
+            "Required backend conformance is missing "
+            + ", ".join(missing)
+            + "; configure both providers or set SEMQL_CONFORMANCE_TESTCONTAINERS=1."
+        )
+
+
 # --- W5/§10.5 test tiers -----------------------------------------------------
 # Every test in the engine package drives a real (in-process) engine/adapter
 # oracle, so the whole package is ``integration``. Security lives in dedicated

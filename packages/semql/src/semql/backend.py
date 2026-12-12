@@ -40,7 +40,8 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable
-from typing import Any, Protocol, cast, runtime_checkable
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 import sqlglot
 from sqlglot import TokenType as _TT
@@ -48,6 +49,8 @@ from sqlglot import exp
 
 from semql.dialect import dialect_for as sqlglot_dialect_for
 from semql.dialect import placeholder_for
+from semql.errors import ContractError
+from semql.instant import parse_microsecond_instant, utc_naive_endpoint
 from semql.introspect import build_meta_values
 from semql.model import Cube, DerivedTable, Dialect, PhysicalTable, WeekStartLiteral
 
@@ -56,6 +59,8 @@ ParamBinder = Callable[[Any, str], exp.Placeholder]
 
 SqlResolver = Callable[[str], str]
 """Resolve ``{alias}`` / ``{schema}`` placeholders in a SQL fragment."""
+
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @runtime_checkable
@@ -177,10 +182,10 @@ def _aliased_source(cube: Cube, resolve_sql: SqlResolver) -> exp.Expression:
     ``Subquery`` wrapping the resolved SQL (``(<sql>) AS alias``). Both
     flow through the same ``resolve_sql`` placeholder substitution.
 
-    Cubes with ``physical_sources`` are handled by
-    :func:`semql.partition.emit_physical_sources` via the dialect
-    ``emit_source`` method — they have no single ``CubeSource`` to
-    resolve here."""
+    Cubes with ``physical_sources`` are handled by the compiler's
+    physical-source path, which passes its canonical SQL resolver to
+    :func:`semql.partition.emit_physical_sources`. They have no single
+    ``CubeSource`` to resolve here."""
     src = cube.resolved_source
     if isinstance(src, DerivedTable):
         return _aliased_derived(cube, src, resolve_sql)
@@ -230,6 +235,38 @@ def _meta_subquery(cube: Cube, catalog: dict[str, Cube]) -> exp.Subquery:
     return sub
 
 
+def _grouping_literal(expression: exp.Expression) -> bool:
+    """Literal grouping stays a single group even when its output is masked."""
+    return isinstance(expression, (exp.Literal, exp.Null, exp.Boolean)) or (
+        isinstance(expression, (exp.Paren, exp.Neg)) and _grouping_literal(expression.this)
+    )
+
+
+def grouping_coordinate(
+    strategy: DialectStrategy,
+    position: int,
+    expression: exp.Expression,
+) -> exp.Expression:
+    """Disambiguate literals without changing ordinary expression grouping.
+
+    The optional position flag is outside the structural strategy contract.
+    Wrappers need no forwarding method: a CASE expression prevents their
+    literal keys from being interpreted as SELECT ordinals. Explicit opt-outs
+    retain the existing SQL Server / Oracle expression shapes.
+    """
+    if not _grouping_literal(expression):
+        return expression
+    positional = getattr(strategy, "group_by_position", None)
+    if positional is True:
+        return exp.Literal.number(position)
+    if positional is None:
+        return exp.Case(
+            ifs=[exp.If(this=exp.Boolean(this=True), true=expression)],
+            default=expression.copy(),
+        )
+    return expression
+
+
 class _StdSqlDialect:
     """Shared base for backends whose dialect is handled correctly by
     sqlglot's stock renderer — Postgres, DuckDB, BigQuery, Snowflake.
@@ -241,6 +278,7 @@ class _StdSqlDialect:
     the ``LIKE`` semantics survive the BigQuery transpile."""
 
     dialect: Dialect  # set by subclass
+    group_by_position = True
 
     def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
         return placeholder_for(name, dim_type, self.dialect)
@@ -308,24 +346,41 @@ class _StdSqlDialect:
         end: exp.Expression,
         bucket_alias: str,
     ) -> exp.Expression:
-        # Bound ISO values arrive as strings; date_trunc/generate_series
-        # overload resolution needs temporal operands (DuckDB in particular
-        # does not implicitly type these placeholders from context).
-        start = exp.Cast(this=start.copy(), to=exp.DataType.build("TIMESTAMP"))
-        end = exp.Cast(this=end.copy(), to=exp.DataType.build("TIMESTAMP"))
+        return self._emit_time_spine_with_policy(granularity, start, end, bucket_alias)
+
+    def _emit_time_spine_with_policy(
+        self,
+        granularity: str,
+        start: exp.Expression,
+        end: exp.Expression,
+        bucket_alias: str,
+        *,
+        timezone: str | None = None,
+        week_start: WeekStartLiteral = "monday",
+        calendar: bool = False,  # noqa: ARG002
+    ) -> exp.Expression:
+        # Explicit endpoint types disambiguate generate_series. With an owning
+        # zone, bounds are instants and buckets are that zone's local coordinates,
+        # exactly as in trunc() for source timestamps.
+        endpoint_type = "TIMESTAMPTZ" if timezone is not None else "TIMESTAMP"
+        start = exp.Cast(this=start.copy(), to=exp.DataType.build(endpoint_type))
+        end = exp.Cast(this=end.copy(), to=exp.DataType.build(endpoint_type))
+        if timezone is not None and granularity in {"second", "minute", "hour"}:
+            return self._instant_time_spine(
+                granularity, start, end, bucket_alias, timezone, week_start
+            )
+        local_end: exp.Expression = end.copy()
+        if timezone is not None:
+            local_end = exp.AtTimeZone(this=local_end, zone=exp.Literal.string(timezone))
         step = exp.Interval(
             this=exp.Literal.number(1),
             unit=exp.Var(this=granularity.upper()),
         )
-        trunc_start = exp.Anonymous(
-            this="date_trunc", expressions=[exp.Literal.string(granularity), start.copy()]
-        )
+        trunc_start = self.trunc(granularity, start.copy(), timezone, week_start)
         # Generate through the end bucket, then retain only buckets whose
         # starts precede the exclusive end. Subtracting one whole interval
         # loses the end bucket whenever the bound is inside that bucket.
-        trunc_end = exp.Anonymous(
-            this="date_trunc", expressions=[exp.Literal.string(granularity), end.copy()]
-        )
+        trunc_end = self.trunc(granularity, end.copy(), timezone, week_start)
         series = exp.Anonymous(this="generate_series", expressions=[trunc_start, trunc_end, step])
         if self.dialect == Dialect.DUCKDB:
             # DuckDB resolves generate_series(start, end, step) in a
@@ -343,7 +398,11 @@ class _StdSqlDialect:
                 exp.Select()
                 .select(bucket, copy=False)
                 .from_(series_table, copy=False)
-                .where(exp.LT(this=bucket.copy(), expression=end.copy()), copy=False)
+                .where(
+                    exp.LT(this=start.copy(), expression=end.copy()),
+                    exp.LT(this=bucket.copy(), expression=local_end.copy()),
+                    copy=False,
+                )
             )
         inner = exp.Select().select(exp.alias_(series, bucket_alias, copy=False), copy=False)
         return (
@@ -357,7 +416,128 @@ class _StdSqlDialect:
                 copy=False,
             )
             .where(
-                exp.LT(this=exp.column(bucket_alias), expression=end.copy()),
+                exp.LT(this=start.copy(), expression=end.copy()),
+                exp.LT(this=exp.column(bucket_alias), expression=local_end.copy()),
+                copy=False,
+            )
+        )
+
+    def _instant_time_spine(
+        self,
+        granularity: str,
+        start: exp.Expression,
+        end: exp.Expression,
+        bucket_alias: str,
+        timezone: str,
+        week_start: WeekStartLiteral,
+    ) -> exp.Expression:
+        step = exp.Interval(this=exp.Literal.number(1), unit=exp.Var(this=granularity.upper()))
+        series = exp.Anonymous(
+            this="generate_series", expressions=[start.copy(), end.copy(), step.copy()]
+        )
+        instant = exp.column("instant", table="generated")
+        source: exp.Expression = exp.Table(
+            this=series,
+            alias=exp.TableAlias(
+                this=exp.to_identifier("generated"),
+                columns=[exp.to_identifier("instant")],
+            ),
+        )
+        samples = exp.Select().select(exp.alias_(instant.copy(), "instant", copy=False), copy=False)
+        if granularity != "second" and timezone != "UTC":
+            # A fixed UTC phase can skip a shortened civil hour anywhere in
+            # the range. Refine only coarse intervals whose native offset
+            # changes, including a transition exactly at hi; all other
+            # intervals retain the requested grain.
+            intervals = _instant_spine_intervals(source, instant, end)
+            lo = exp.column("lo", table="intervals")
+            hi = exp.column("hi", table="intervals")
+
+            def offset(value: exp.Expression) -> exp.Expression:
+                return exp.Sub(
+                    this=exp.Paren(
+                        this=exp.AtTimeZone(
+                            this=exp.Paren(this=value.copy()),
+                            zone=exp.Literal.string(timezone),
+                        )
+                    ),
+                    expression=exp.Paren(
+                        this=exp.AtTimeZone(
+                            this=exp.Paren(this=value), zone=exp.Literal.string("UTC")
+                        )
+                    ),
+                )
+
+            refined_step = exp.Case(
+                ifs=[
+                    exp.If(
+                        this=exp.NEQ(this=offset(lo.copy()), expression=offset(hi.copy())),
+                        true=exp.Interval(this=exp.Literal.number(1), unit=exp.Var(this="SECOND")),
+                    )
+                ],
+                default=step,
+            )
+            samples = (
+                samples.from_(intervals, copy=False)
+                .join(
+                    exp.Lateral(
+                        this=exp.Anonymous(
+                            this="generate_series",
+                            expressions=[lo.copy(), hi.copy(), refined_step],
+                        ),
+                        alias=exp.TableAlias(
+                            this=exp.to_identifier("generated"),
+                            columns=[exp.to_identifier("instant")],
+                        ),
+                    ),
+                    join_type="CROSS",
+                    copy=False,
+                )
+                .where(
+                    exp.LT(this=lo, expression=hi.copy()),
+                    exp.LT(this=instant.copy(), expression=hi),
+                    copy=False,
+                )
+            )
+        else:
+            samples = samples.from_(source, copy=False)
+        samples = samples.where(
+            exp.LT(this=start.copy(), expression=end.copy()),
+            exp.GTE(this=instant.copy(), expression=start.copy()),
+            exp.LT(this=instant, expression=end.copy()),
+            copy=False,
+        )
+        # Offset changes can shift the sampling grid within the final bucket.
+        # Include the last representable instant explicitly, never an exclusive
+        # end bucket. PG and DuckDB TIMESTAMPTZ coordinates have microsecond
+        # resolution. DISTINCT below matches native grouping of repeated clocks.
+        tail = exp.Sub(
+            this=end.copy(),
+            expression=exp.Interval(this=exp.Literal.number(1), unit=exp.Var(this="MICROSECOND")),
+        )
+        final_sample = (
+            exp.Select()
+            .select(exp.alias_(tail, "instant", copy=False), copy=False)
+            .where(exp.LT(this=start.copy(), expression=end.copy()), copy=False)
+        )
+        instants = exp.Union(this=samples, expression=final_sample, distinct=False)
+        return (
+            exp.Select(distinct=exp.Distinct())
+            .select(
+                exp.alias_(
+                    self.trunc(
+                        granularity, exp.column("instant", table="instants"), timezone, week_start
+                    ),
+                    bucket_alias,
+                    copy=False,
+                ),
+                copy=False,
+            )
+            .from_(
+                exp.Subquery(
+                    this=instants,
+                    alias=exp.TableAlias(this=exp.to_identifier("instants")),
+                ),
                 copy=False,
             )
         )
@@ -430,6 +610,33 @@ class BigQueryDialect(_StdSqlDialect):
 
     dialect = Dialect.BIGQUERY
 
+    def bucket(
+        self,
+        granularity: str,
+        value: exp.Expression,
+        kind: Literal["DATE", "DATETIME", "TIMESTAMP"],
+        week_start: WeekStartLiteral,
+        timezone: str | None = None,
+    ) -> exp.Expression:
+        part: exp.Expression = (
+            exp.Anonymous(this="WEEK", expressions=[exp.Var(this=week_start.upper())])
+            if granularity == "week"
+            else exp.Var(this=granularity.upper())
+        )
+        arguments = [value, part]
+        if timezone is not None:
+            arguments.append(exp.Literal.string(timezone))
+        return exp.Anonymous(this=f"{kind}_TRUNC", expressions=arguments)
+
+    def trunc(
+        self,
+        granularity: str,
+        expr: exp.Expression,
+        timezone: str | None = None,
+        week_start: WeekStartLiteral = "monday",
+    ) -> exp.Expression:
+        return self.bucket(granularity, expr, "TIMESTAMP", week_start, timezone)
+
     def emit_percentile(self, q: float, expr: exp.Expression) -> exp.Expression:
         # BigQuery has no ``PERCENTILE_CONT``. ``APPROX_QUANTILES(expr, 100)``
         # returns an ordered array of 101 quantile boundaries; ``[OFFSET(p)]``
@@ -446,42 +653,189 @@ class BigQueryDialect(_StdSqlDialect):
             expressions=[exp.Anonymous(this="OFFSET", expressions=[exp.Literal.number(offset)])],
         )
 
-    def emit_time_spine(
+    def _emit_time_spine_with_policy(
         self,
         granularity: str,
         start: exp.Expression,
         end: exp.Expression,
         bucket_alias: str,
+        *,
+        timezone: str | None = None,
+        week_start: WeekStartLiteral = "monday",
+        calendar: bool = False,
     ) -> exp.Expression:
-        # BigQuery has no ``generate_series`` — use
-        # ``UNNEST(GENERATE_DATE_ARRAY(...))`` to turn an array of dates
-        # into rows, then ``DATE_TRUNC`` each one to the requested grain.
-        # DISTINCT collapses duplicate week / month buckets.
-        one_day = exp.Interval(this=exp.Literal.number(1), unit=exp.Var(this="DAY"))
-        start_date = exp.Anonymous(this="DATE", expressions=[start.copy()])
-        end_date = exp.Anonymous(this="DATE", expressions=[end.copy()])
-        series = exp.Anonymous(
-            this="GENERATE_DATE_ARRAY",
-            expressions=[start_date, end_date, one_day.copy()],
-        )
-        bucket_col = exp.Column(this=exp.to_identifier("d"))
-        trunc_node = exp.Anonymous(
-            this="DATE_TRUNC",
-            expressions=[bucket_col, exp.Var(this=granularity.upper())],
-        )
-        inner = exp.Select(distinct=exp.Distinct())
-        inner = inner.select(exp.alias_(trunc_node, bucket_alias, copy=False), copy=False)
-        unnest = exp.Unnest(
-            expressions=[series],
-            alias=exp.TableAlias(this=exp.to_identifier("d")),
-        )
-        inner = inner.from_(unnest)
-        return inner.where(
-            exp.LT(
-                this=exp.Cast(this=trunc_node.copy(), to=exp.DataType.build("TIMESTAMP")),
-                expression=exp.Cast(this=end.copy(), to=exp.DataType.build("TIMESTAMP")),
-            ),
-            copy=False,
+        # SQLGlot's TIMESTAMPTZ is BigQuery TIMESTAMP; its TIMESTAMP is
+        # BigQuery DATETIME. Calendar DATE buckets use the latter, zone-free
+        # coordinate while timestamp axes retain actual instants.
+        endpoint_type = "TIMESTAMP" if calendar else "TIMESTAMPTZ"
+        start = exp.Cast(this=start.copy(), to=exp.DataType.build(endpoint_type))
+        end = exp.Cast(this=end.copy(), to=exp.DataType.build(endpoint_type))
+        calendar_grain = granularity in {"day", "week", "month", "quarter", "year"}
+        element = exp.column("d")
+        step = exp.Interval(this=exp.Literal.number(1), unit=exp.Var(this=granularity.upper()))
+        if calendar_grain:
+
+            def date_boundary(value: exp.Expression) -> exp.Expression:
+                if not calendar:
+                    value = exp.Anonymous(
+                        this="DATETIME",
+                        expressions=[value, exp.Literal.string(timezone or "UTC")],
+                    )
+                return self.bucket(
+                    granularity,
+                    exp.Cast(this=value, to=exp.DataType.build("DATE")),
+                    "DATE",
+                    week_start,
+                )
+
+            series = exp.Anonymous(
+                this="GENERATE_DATE_ARRAY",
+                expressions=[date_boundary(start.copy()), date_boundary(end.copy()), step],
+            )
+            bucket: exp.Expression = (
+                exp.Cast(this=element, to=exp.DataType.build("TIMESTAMP"))
+                if calendar
+                else exp.Anonymous(
+                    this="TIMESTAMP",
+                    expressions=[element, exp.Literal.string(timezone or "UTC")],
+                )
+            )
+        else:
+            # TIMESTAMP_TRUNC is not idempotent around non-hour civil offset
+            # changes. Sample real in-window instants and bucket them once,
+            # rather than sampling already-truncated output coordinates.
+            series = exp.Anonymous(
+                this="GENERATE_TIMESTAMP_ARRAY",
+                expressions=[start.copy(), end.copy(), step],
+            )
+            source = exp.Unnest(
+                expressions=[series],
+                alias=exp.TableAlias(columns=[exp.to_identifier("d")]),
+            )
+            samples = exp.Select().select(
+                exp.alias_(element.copy(), "instant", copy=False), copy=False
+            )
+            if granularity != "second" and timezone not in {None, "UTC"}:
+                intervals = _instant_spine_intervals(source, element, end)
+                lo = exp.column("lo", table="intervals")
+                hi = exp.column("hi", table="intervals")
+
+                def offset(value: exp.Expression) -> exp.Expression:
+                    return exp.Anonymous(
+                        this="DATETIME_DIFF",
+                        expressions=[
+                            exp.Anonymous(
+                                this="DATETIME",
+                                expressions=[value.copy(), exp.Literal.string(timezone or "UTC")],
+                            ),
+                            exp.Anonymous(
+                                this="DATETIME",
+                                expressions=[value, exp.Literal.string("UTC")],
+                            ),
+                            exp.Var(this="SECOND"),
+                        ],
+                    )
+
+                seconds_per_grain = {"minute": 60, "hour": 3600}[granularity]
+                refined_step = exp.Interval(
+                    this=exp.Case(
+                        ifs=[
+                            exp.If(
+                                this=exp.NEQ(this=offset(lo.copy()), expression=offset(hi.copy())),
+                                true=exp.Literal.number(1),
+                            )
+                        ],
+                        default=exp.Literal.number(seconds_per_grain),
+                    ),
+                    unit=exp.Var(this="SECOND"),
+                )
+                samples = (
+                    samples.from_(intervals, copy=False)
+                    .join(
+                        exp.Unnest(
+                            expressions=[
+                                exp.Anonymous(
+                                    this="GENERATE_TIMESTAMP_ARRAY",
+                                    expressions=[lo.copy(), hi.copy(), refined_step],
+                                )
+                            ],
+                            alias=exp.TableAlias(columns=[exp.to_identifier("d")]),
+                        ),
+                        join_type="CROSS",
+                        copy=False,
+                    )
+                    .where(
+                        exp.LT(this=lo, expression=hi.copy()),
+                        exp.LT(this=element.copy(), expression=hi),
+                        copy=False,
+                    )
+                )
+            else:
+                samples = samples.from_(source, copy=False)
+            samples = samples.where(
+                exp.LT(this=start.copy(), expression=end.copy()),
+                exp.GTE(this=element.copy(), expression=start.copy()),
+                exp.LT(this=element, expression=end.copy()),
+                copy=False,
+            )
+            final_sample = (
+                exp.Select()
+                .select(
+                    exp.alias_(
+                        exp.Anonymous(
+                            this="TIMESTAMP_SUB",
+                            expressions=[
+                                end.copy(),
+                                exp.Interval(
+                                    this=exp.Literal.number(1), unit=exp.Var(this="MICROSECOND")
+                                ),
+                            ],
+                        ),
+                        "instant",
+                        copy=False,
+                    ),
+                    copy=False,
+                )
+                .where(exp.LT(this=start.copy(), expression=end.copy()), copy=False)
+            )
+            return (
+                exp.Select(distinct=exp.Distinct())
+                .select(
+                    exp.alias_(
+                        self.trunc(
+                            granularity,
+                            exp.column("instant", table="instants"),
+                            timezone,
+                            week_start,
+                        ),
+                        bucket_alias,
+                        copy=False,
+                    ),
+                    copy=False,
+                )
+                .from_(
+                    exp.Subquery(
+                        this=exp.Union(this=samples, expression=final_sample, distinct=False),
+                        alias=exp.TableAlias(this=exp.to_identifier("instants")),
+                    ),
+                    copy=False,
+                )
+            )
+        return (
+            exp.Select(distinct=exp.Distinct())
+            .select(exp.alias_(bucket, bucket_alias, copy=False), copy=False)
+            .from_(
+                exp.Unnest(
+                    expressions=[series],
+                    alias=exp.TableAlias(columns=[exp.to_identifier("d")]),
+                ),
+                copy=False,
+            )
+            .where(
+                exp.LT(this=start.copy(), expression=end.copy()),
+                exp.LT(this=bucket.copy(), expression=end.copy()),
+                copy=False,
+            )
         )
 
 
@@ -491,37 +845,36 @@ class SnowflakeDialect(_StdSqlDialect):
 
     dialect = Dialect.SNOWFLAKE
 
-    def emit_time_spine(
+    def _emit_time_spine_with_policy(
         self,
         granularity: str,
         start: exp.Expression,
         end: exp.Expression,
         bucket_alias: str,
+        *,
+        timezone: str | None = None,
+        week_start: WeekStartLiteral = "monday",
+        calendar: bool = False,  # noqa: ARG002
     ) -> exp.Expression:
-        # Snowflake uses ``TABLE(GENERATOR(ROWCOUNT => N))`` to materialise
-        # N rows and ``SEQ4()`` for the per-row 0..N-1 counter. The
-        # ``ROWCOUNT => ...`` named-arg syntax goes through ``exp.Kwarg``.
-        to_date_start = exp.Anonymous(this="TO_DATE", expressions=[start])
-        add_days = exp.Anonymous(
+        start = exp.Cast(this=start.copy(), to=exp.DataType.build("TIMESTAMP"))
+        end = exp.Cast(this=end.copy(), to=exp.DataType.build("TIMESTAMP"))
+        first = self.trunc(granularity, start.copy(), timezone, week_start)
+        last = self.trunc(granularity, end.copy(), timezone, week_start)
+        local_end: exp.Expression = end.copy()
+        if timezone is not None:
+            local_end = exp.AtTimeZone(this=local_end, zone=exp.Literal.string(timezone))
+        bucket = exp.Anonymous(
             this="DATEADD",
             expressions=[
-                exp.Literal.string("day"),
+                exp.Var(this=granularity.upper()),
                 exp.Anonymous(this="SEQ4", expressions=[]),
-                to_date_start,
+                first.copy(),
             ],
         )
-        bucket = exp.Anonymous(
-            this="DATE_TRUNC",
-            expressions=[exp.Literal.string(granularity), add_days],
-        )
-        day_diff = exp.Add(
+        bucket_count = exp.Add(
             this=exp.Anonymous(
                 this="DATEDIFF",
-                expressions=[
-                    exp.Literal.string("day"),
-                    exp.Anonymous(this="TO_DATE", expressions=[start.copy()]),
-                    exp.Anonymous(this="TO_DATE", expressions=[end.copy()]),
-                ],
+                expressions=[exp.Var(this=granularity.upper()), first, last],
             ),
             expression=exp.Literal.number(1),
         )
@@ -530,7 +883,7 @@ class SnowflakeDialect(_StdSqlDialect):
             expressions=[
                 exp.Kwarg(
                     this=exp.Column(this=exp.to_identifier("ROWCOUNT")),
-                    expression=day_diff,
+                    expression=bucket_count,
                 ),
             ],
         )
@@ -550,7 +903,8 @@ class SnowflakeDialect(_StdSqlDialect):
                 copy=False,
             )
             .where(
-                exp.LT(this=exp.column(bucket_alias), expression=end.copy()),
+                exp.LT(this=start.copy(), expression=end.copy()),
+                exp.LT(this=exp.column(bucket_alias), expression=local_end.copy()),
                 copy=False,
             )
         )
@@ -664,6 +1018,7 @@ class SqlServerDialect(_TranspilingSqlDialect):
     before relying on it."""
 
     dialect = Dialect.SQLSERVER
+    group_by_position = False
 
 
 class MySqlDialect(_TranspilingSqlDialect):
@@ -683,6 +1038,7 @@ class OracleDialect(_TranspilingSqlDialect):
     on it."""
 
     dialect = Dialect.ORACLE
+    group_by_position = False
 
 
 class ClickHouseDialect:
@@ -692,6 +1048,7 @@ class ClickHouseDialect:
     ``positionCaseInsensitive``."""
 
     dialect = Dialect.CLICKHOUSE
+    group_by_position = True
 
     def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
         return placeholder_for(name, dim_type, Dialect.CLICKHOUSE)
@@ -750,34 +1107,85 @@ class ClickHouseDialect:
         end: exp.Expression,
         bucket_alias: str,
     ) -> exp.Expression:
-        # ClickHouse has no ``generate_series``. We expand a daily index
-        # via ``numbers(dateDiff('day', start, end))`` and truncate each
-        # day to ``toStartOf<Gran>(...)`` — DISTINCT collapses the
-        # duplicates that show up for week / month grains.
-        trunc_name = _CH_TRUNC[granularity]
-        add_days = exp.Anonymous(
-            this="addDays",
+        return self._emit_time_spine_with_policy(granularity, start, end, bucket_alias)
+
+    def _emit_time_spine_with_policy(
+        self,
+        granularity: str,
+        start: exp.Expression,
+        end: exp.Expression,
+        bucket_alias: str,
+        *,
+        timezone: str | None = None,
+        week_start: WeekStartLiteral = "monday",
+        calendar: bool = False,
+    ) -> exp.Expression:
+        timestamp_type = exp.DataType.build(
+            "DateTime64(6)" if timezone is None else f"DateTime64(6, '{timezone}')",
+            dialect="clickhouse",
+        )
+        start = exp.Cast(this=start.copy(), to=timestamp_type.copy())
+        end = exp.Cast(this=end.copy(), to=timestamp_type.copy())
+
+        def boundary(value: exp.Expression) -> exp.Expression:
+            if calendar and granularity in {"day", "week", "month", "quarter", "year"}:
+                return _clickhouse_calendar_bucket(
+                    granularity,
+                    exp.Cast(
+                        this=value,
+                        to=exp.DataType.build("Date32", dialect="clickhouse"),
+                    ),
+                    week_start,
+                )
+            return exp.Cast(
+                this=self.trunc(granularity, value, timezone, week_start),
+                to=timestamp_type.copy(),
+            )
+
+        first = boundary(start.copy())
+        last = boundary(end.copy())
+        count = exp.Anonymous(
+            this="greatest",
             expressions=[
-                exp.Anonymous(this="toDate", expressions=[start.copy()]),
-                exp.Column(this=exp.to_identifier("number")),
+                exp.Literal.number(0),
+                exp.Add(
+                    this=exp.Anonymous(
+                        this="dateDiff",
+                        expressions=[exp.Literal.string(granularity), first.copy(), last],
+                    ),
+                    expression=exp.Literal.number(1),
+                ),
             ],
         )
-        bucket = exp.Anonymous(this=trunc_name, expressions=[add_days])
-        day_diff = exp.Add(
-            this=exp.Anonymous(
-                this="dateDiff",
-                expressions=[
-                    exp.Literal.string("day"),
-                    exp.Anonymous(this="toDate", expressions=[start.copy()]),
-                    exp.Anonymous(this="toDate", expressions=[end.copy()]),
-                ],
-            ),
-            expression=exp.Literal.number(1),
+        bucket = exp.Anonymous(
+            this={
+                "second": "addSeconds",
+                "minute": "addMinutes",
+                "hour": "addHours",
+                "day": "addDays",
+                "week": "addWeeks",
+                "month": "addMonths",
+                "quarter": "addQuarters",
+                "year": "addYears",
+            }[granularity],
+            expressions=[first, exp.column("number")],
         )
-        inner = exp.Select(distinct=exp.Distinct())
-        inner = inner.select(exp.alias_(bucket, bucket_alias, copy=False), copy=False)
-        inner = inner.from_(exp.Anonymous(this="numbers", expressions=[day_diff]), copy=False)
-        return inner.where(exp.LT(this=bucket.copy(), expression=end.copy()), copy=False)
+        # The SQL AST may annotate temporal casts as Nullable even though
+        # both bound endpoints are non-NULL. numbers() requires a concrete
+        # unsigned row count, not that incidental nullable expression type.
+        count_type = exp.DataType.build("UInt64", dialect="clickhouse")
+        count_type.set("nullable", False)
+        row_count = exp.Cast(this=count, to=count_type)
+        return (
+            exp.Select()
+            .select(exp.alias_(bucket, bucket_alias, copy=False), copy=False)
+            .from_(exp.Anonymous(this="numbers", expressions=[row_count]), copy=False)
+            .where(
+                exp.LT(this=start.copy(), expression=end.copy()),
+                exp.LT(this=bucket.copy(), expression=end.copy()),
+                copy=False,
+            )
+        )
 
     def emit_null_safe_eq(
         self,
@@ -794,6 +1202,7 @@ class MetaDialect:
     (rare) cases the compiler emits one against a META cube."""
 
     dialect = Dialect.META
+    group_by_position = True
 
     def placeholder(self, name: str, dim_type: str) -> exp.Placeholder:
         return placeholder_for(name, dim_type, Dialect.META)
@@ -864,6 +1273,278 @@ class MetaDialect:
         value_type: str,  # noqa: ARG002
     ) -> exp.Expression:
         return exp.NullSafeEQ(this=left, expression=right)
+
+
+def _builtin_clickhouse_time_codec(strategy: DialectStrategy) -> bool:
+    placeholder_method = strategy.placeholder
+    return (
+        isinstance(getattr(placeholder_method, "__self__", None), ClickHouseDialect)
+        and getattr(placeholder_method, "__func__", None) is ClickHouseDialect.placeholder
+    )
+
+
+def _instant_spine_intervals(
+    source: exp.Expression, instant: exp.Expression, end: exp.Expression
+) -> exp.Subquery:
+    """Bound coarse instant intervals without overflowing a final endpoint."""
+    successor = exp.Window(
+        this=exp.Lead(this=instant.copy()),
+        order=exp.Order(expressions=[exp.Ordered(this=instant.copy())]),
+    )
+    return exp.Subquery(
+        this=(
+            exp.Select()
+            .select(
+                exp.alias_(instant.copy(), "lo", copy=False),
+                exp.alias_(
+                    exp.Anonymous(this="COALESCE", expressions=[successor, end.copy()]),
+                    "hi",
+                    copy=False,
+                ),
+                copy=False,
+            )
+            .from_(source, copy=False)
+            .where(exp.LT(this=instant.copy(), expression=end.copy()), copy=False)
+        ),
+        alias=exp.TableAlias(this=exp.to_identifier("intervals")),
+    )
+
+
+def _clickhouse_calendar_bucket(
+    granularity: str, value: exp.Expression, week_start: WeekStartLiteral
+) -> exp.Expression:
+    # DateTime64 must be the INPUT to dateTrunc: toStartOfMonth/Week/etc.
+    # can return narrow Date even for a Date32 input under default settings.
+    timestamp_type = exp.DataType.build("DateTime64(6)", dialect="clickhouse")
+    value = exp.Cast(this=value, to=timestamp_type.copy())
+    if granularity != "day":
+        if granularity == "week" and week_start == "sunday":
+            return exp.Cast(
+                this=_sunday_from_monday_week(
+                    lambda target: exp.Anonymous(
+                        this="dateTrunc",
+                        expressions=[exp.Literal.string("week"), target],
+                    ),
+                    value,
+                ),
+                to=timestamp_type,
+            )
+        value = exp.Anonymous(
+            this="dateTrunc", expressions=[exp.Literal.string(granularity), value]
+        )
+    return exp.Cast(this=value, to=timestamp_type)
+
+
+def calendar_time_bucket(
+    strategy: DialectStrategy,
+    granularity: str,
+    value: exp.Expression,
+    week_start: WeekStartLiteral,
+) -> exp.Expression:
+    """DATE buckets are calendar coordinates, not session-zoned instants."""
+    trunc_method = strategy.trunc
+    owner = getattr(trunc_method, "__self__", None)
+    if (
+        isinstance(owner, ClickHouseDialect)
+        and getattr(trunc_method, "__func__", None) is ClickHouseDialect.trunc
+    ):
+        return _clickhouse_calendar_bucket(granularity, value, week_start)
+    if (
+        isinstance(owner, BigQueryDialect)
+        and getattr(trunc_method, "__func__", None) is BigQueryDialect.trunc
+    ):
+        return owner.bucket(
+            granularity,
+            exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP")),
+            "DATETIME",
+            week_start,
+        )
+    return strategy.trunc(
+        granularity,
+        exp.Cast(this=value, to=exp.DataType.build("TIMESTAMP")),
+        week_start=week_start,
+    )
+
+
+def date_window_coordinates(
+    strategy: DialectStrategy,
+    value: exp.Expression,
+    bounds: tuple[str, str],
+    bind: ParamBinder,
+) -> tuple[exp.Expression, exp.Expression, exp.Expression]:
+    """Lower only DATE TimeWindows, leaving flat filters and custom codecs alone."""
+    if _builtin_clickhouse_time_codec(strategy):
+        endpoints: list[exp.Expression] = []
+        for endpoint in bounds:
+            try:
+                instant = parse_microsecond_instant(endpoint).astimezone(UTC)
+                delta = instant - _UTC_EPOCH
+            except (ValueError, OverflowError):
+                raise ContractError(
+                    "DATE TimeWindow requires representable UTC endpoints.",
+                    reason="time_window_unrepresentable",
+                    stage="compile",
+                ) from None
+            # Integer arithmetic preserves every microsecond and the complete
+            # Date/Date32 range. Neither DateTime's 32-bit seconds nor a floating
+            # epoch conversion can represent that contract.
+            micros = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+            placeholder = bind(micros, "time")
+            placeholder.set("kind", "Int64")
+            endpoints.append(placeholder)
+        coordinate = exp.Mul(
+            this=exp.Anonymous(this="toInt64", expressions=[value]),
+            expression=exp.Literal.number(86_400_000_000),
+        )
+        return coordinate, endpoints[0], endpoints[1]
+    return (
+        value,
+        exp.Cast(this=bind(bounds[0], "time"), to=exp.DataType.build("TIMESTAMP")),
+        exp.Cast(this=bind(bounds[1], "time"), to=exp.DataType.build("TIMESTAMP")),
+    )
+
+
+def bind_time_window_endpoint(
+    strategy: DialectStrategy, value: str, bind: ParamBinder
+) -> exp.Expression:
+    """Bind an instant without DateTime's clock, precision or parser limits.
+
+    Ordinary filters and programmer-owned codecs keep their existing contract.
+    The builtin PostgreSQL and DuckDB codecs make naive bounds explicitly UTC
+    without changing their fractional precision or column-inferred type.
+    The builtin ClickHouse codec lowers exact UTC microseconds into an explicitly
+    UTC DateTime64 expression, shared by predicates and spines.
+    """
+    placeholder_method = strategy.placeholder
+    owner = getattr(placeholder_method, "__self__", None)
+    if (
+        isinstance(owner, (PostgresDialect, DuckDBDialect))
+        and getattr(placeholder_method, "__func__", None) is _StdSqlDialect.placeholder
+    ):
+        # Bound builtin delegates retain the same codec ownership even through
+        # a structural wrapper. A custom placeholder implementation stays raw.
+        return bind(utc_naive_endpoint(value), "time")
+    if not _builtin_clickhouse_time_codec(strategy):
+        return bind(value, "time")
+    try:
+        instant = parse_microsecond_instant(value).astimezone(UTC)
+        if not 1900 <= instant.year <= 2299:
+            raise ValueError
+        delta = instant - _UTC_EPOCH
+    except (ValueError, OverflowError):
+        raise ContractError(
+            "TimeWindow exceeds ClickHouse's representable UTC timestamp range.",
+            reason="time_window_unrepresentable",
+            stage="compile",
+        ) from None
+    micros = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    placeholder = bind(micros, "time")
+    placeholder.set("kind", "Int64")
+    return exp.Anonymous(
+        this="fromUnixTimestamp64Micro",
+        expressions=[placeholder, exp.Literal.string("UTC")],
+    )
+
+
+def bind_spine_endpoint(
+    strategy: DialectStrategy, value: str, bind: ParamBinder, *, calendar: bool
+) -> exp.Expression:
+    if calendar and _builtin_clickhouse_time_codec(strategy):
+        try:
+            instant = parse_microsecond_instant(value).astimezone(UTC)
+            supported = 1900 <= instant.year <= 2299
+        except (ValueError, OverflowError):
+            supported = False
+        if not supported:
+            raise ContractError(
+                "Dense DATE filling exceeds ClickHouse's calendar timestamp range. "
+                "Use supported bounds or omit fill_nulls_with.",
+                reason="time_spine_backend_range",
+                stage="compile",
+            ) from None
+        # Bind exact text before the DateTime64 cast; a DateTime placeholder
+        # would reject fractional seconds or wrap a supported high DATE first.
+        return bind(value, "string")
+    if calendar:
+        return bind(value, "time")
+    return bind_time_window_endpoint(strategy, value, bind)
+
+
+def emit_time_spine(
+    strategy: DialectStrategy,
+    granularity: str,
+    start: exp.Expression,
+    end: exp.Expression,
+    bucket_alias: str,
+    *,
+    timezone: str | None,
+    week_start: WeekStartLiteral,
+    calendar: bool,
+) -> exp.Expression:
+    """Pass policy to built-ins without extending the structural dialect protocol.
+
+    A custom/structural four-argument emitter remains authoritative. Inherited
+    built-in emitters use the instance's trunc override as before.
+    """
+    method = strategy.emit_time_spine
+    if getattr(method, "__func__", None) in (
+        _StdSqlDialect.emit_time_spine,
+        ClickHouseDialect.emit_time_spine,
+    ):
+        # A structural wrapper can expose a builtin bound delegate without
+        # exposing its private extension. The method's owner, not the wrapper,
+        # owns that implementation; custom four-argument overrides still take
+        # the authoritative public path below.
+        owner = getattr(method, "__self__", None)
+        if (
+            not calendar
+            and timezone is None
+            and getattr(owner, "dialect", None)
+            in (Dialect.POSTGRES, Dialect.DUCKDB, Dialect.CLICKHOUSE, Dialect.SNOWFLAKE)
+        ):
+            # A timestamp's physical/session clock is not declared by the
+            # logical type. UTC bounds alone cannot establish the bucket clock;
+            # even a session-zoned match can lose an ambiguous DST hour.
+            # BigQuery's builtin timestamp clock is UTC. Custom public spine
+            # emitters retain their own policy through the separate path below.
+            raise ContractError(
+                "Dense timestamp filling requires an explicit cube timezone.",
+                reason="time_spine_clock_unproven",
+                stage="compile",
+            )
+        emit = cast(
+            Callable[..., exp.Expression],
+            getattr(owner, "_emit_time_spine_with_policy"),  # noqa: B009
+        )
+        return emit(
+            granularity,
+            start,
+            end,
+            bucket_alias,
+            timezone=timezone,
+            week_start=week_start,
+            calendar=calendar,
+        )
+    spine = method(granularity, start, end, bucket_alias)
+    # Even legacy custom generators must not add a bucket to an empty interval.
+    return (
+        exp.Select()
+        .select(exp.Star())
+        .from_(
+            exp.Subquery(
+                this=spine,
+                alias=exp.TableAlias(this=exp.to_identifier("generated")),
+            ),
+            copy=False,
+        )
+        .where(
+            exp.LT(
+                this=exp.Cast(this=start.copy(), to=exp.DataType.build("TIMESTAMP")),
+                expression=exp.Cast(this=end.copy(), to=exp.DataType.build("TIMESTAMP")),
+            ),
+            copy=False,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

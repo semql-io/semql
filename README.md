@@ -54,6 +54,7 @@ from semql import (
 orders = Cube(
     name="orders",
     dialect=Dialect.POSTGRES,
+    timezone="UTC",
     table="orders",
     alias="o",
     measures=[Measure(name="revenue", sql="{o}.amount", agg="sum", unit="currency")],
@@ -94,13 +95,22 @@ compiled = catalog.compile(
 )
 
 sql = compiled.sql       # parameterised SQL with spine + scope wrap
-params = compiled.params  # {'p0': 'EMEA-East', 'p1': '2026-01-01', ...}
+params = compiled.params  # bound scope and time-window values
 ```
 
 The emitted SQL wraps `orders` in a subquery that AND-composes the
 scope predicate inside the alias, so no outer `OR` can reach a row
 the viewer isn't authorised to see. Identity and context values
 always bind as parameters — never SQL literals.
+
+This is **returned-row containment**, not a portable database security
+barrier. Backends may flatten ordinary subqueries and reorder expression
+evaluation. SemQL does not promise evaluation-order/error isolation for
+volatile functions, unsafe casts, or other arbitrary catalog SQL. If your
+deployment requires protection from leaky expression evaluation, assess the
+backend's RLS/security-barrier facilities, execution roles and permitted
+functions. This is a deployment/threat-model distinction, not a claimed
+SemQL exploit or a new universal SQL workaround.
 
 ## Top grouped rows per partition
 
@@ -189,6 +199,29 @@ Run it against installed packages (not editable workspace imports) using the
 steps in the [0.7-to-0.8 migration guide](docs/migrations/0.7-to-0.8.md).
 For the next release's budget-admission and prompt-result changes, see the
 [0.8-to-0.9 migration guide](docs/migrations/0.8-to-0.9.md).
+
+### Aggregate input meaning
+
+Compiled analysis separates aggregate ownership (`source_ref`), qualifying
+population (`population_ref`), contribution weighting (`weighting`), and output
+grouping (`grain_refs`). A joined `AVG` weights row occurrences; it does not
+deduplicate entities. Distinct expression values are not distinct entity IDs.
+Hidden ratio operands retain their own filtered populations, and symmetric
+facts contribute independently to an observed-fact union, not the whole bridge
+universe. Population joins also distinguish native INNER membership from
+federation's lookup LEFT behavior, which can retain a NULL lookup bucket.
+These additive descriptors require the `aggregation_inputs` reader capability.
+See the [rewrite correctness contract](docs/migrations/rewrite-correctness.md)
+for compatibility, trusted premises, and authorization limits.
+
+The native DuckDB/PostgreSQL/ClickHouse conformance suite includes bounded,
+deterministic NULL-aware execution checks: original/CNF row bags, SQL
+TRUE/FALSE/UNKNOWN `UNION ALL` reconstruction, and SUM/non-NULL-COUNT average
+states, each with independent membership/arithmetic oracles. Per-backend caps
+are 32 generated predicate and 16 generated state examples (plus fixed witnesses),
+depth three and 24 rows, even under the nightly profile. This is regression
+evidence, not a SQL equivalence theorem; unsafe/volatile expressions and
+order/limit rewrites are excluded.
 
 ## The four-role prompt pipeline
 

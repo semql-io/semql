@@ -14,13 +14,25 @@ federated compiler emits one fragment per fact plus the bridge.
 
 from __future__ import annotations
 
+import json
 import re
+from collections import Counter
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 import pytest
-from semql import Cube, Dialect, Dimension, Join, Measure, SemanticQuery, compile_federated_query
+from semql import (
+    Cube,
+    Dialect,
+    Dimension,
+    Filter,
+    Join,
+    Measure,
+    SemanticQuery,
+    compile_federated_query,
+)
+from semql.errors import FederationError
 from semql.federate import FederatedPlan
 from semql_engine import AdapterResult, DuckDBAdapter, Engine
 
@@ -179,7 +191,9 @@ def test_cross_backend_symmetric_applies_having(
         catalog,
     )
     (having,) = plan.merge_spec.having
-    assert having.dimension == "activity.active_secs"
+    assert (having.op, tuple(having.values)) == ("gte", (100,))
+    assert having.dimension in {measure.output_name for measure in plan.merge_spec.measures}
+    assert all("HAVING" not in fragment.sql.upper() for fragment in plan.fragments)
 
     result = _engine(pg_con, bq_con).run(plan)
     # Ana=300 passes; Bob=50 fails; Cay has no activity (NULL fails too).
@@ -201,6 +215,170 @@ def test_cross_backend_symmetric_having_rejects_unknown_measure() -> None:
             catalog,
         )
     assert exc.value.reason == "having_unknown_measure"
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("clause", ["order", "having", "both"])
+def test_symmetric_nonemitted_alias_binds_its_selected_measure(
+    pg_con: duckdb.DuckDBPyConnection,
+    bq_con: duckdb.DuckDBPyConnection,
+    mode: Literal["distributive", "raw_rows"],
+    clause: str,
+) -> None:
+    bq_con.execute("UPDATE activity SET secs = 400 WHERE employee_id = 2")
+    catalog = {c.name: c for c in (_activity_cube(), _worklog_cube(), _employees_cube())}
+    plan = compile_federated_query(
+        SemanticQuery(
+            measures=["activity.active_secs", "worklog.hours"],
+            dimensions=["employees.name"],
+            aliases={"first": "activity.active_secs", "worklog.hours": "activity.active_secs"},
+            having=[Filter(dimension="worklog.hours", op="gte", values=[350])]
+            if clause != "order"
+            else [],
+            order=[("worklog.hours", "desc")] if clause != "having" else [],
+            limit=1,
+        ),
+        catalog,
+        mode=mode,
+    )
+    restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+    result = _engine(pg_con, bq_con).run(restored)
+    assert result.columns == ["name", "first", "hours"]
+    assert result.rows == [("Bob", 400, None)]
+    assert [meta.name for meta in result.column_meta] == result.columns
+    assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+    assert result.analysis.result is not None
+    nodes = {node.node_id: node for node in result.analysis.nodes}
+    if clause != "having":
+        ((ordered_id, direction),) = result.analysis.result.order
+        assert nodes[ordered_id].catalog_ref == "activity.active_secs"
+        assert direction == "desc"
+    if clause != "order":
+        (predicate_id,) = result.analysis.result.predicate_ids
+        assert nodes[nodes[predicate_id].operand_ids[0]].catalog_ref == "activity.active_secs"
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+def test_symmetric_having_refuses_dimension_alias_shadowing_measure(
+    mode: Literal["distributive", "raw_rows"],
+) -> None:
+    catalog = {c.name: c for c in (_activity_cube(), _worklog_cube(), _employees_cube())}
+    query = SemanticQuery(
+        dimensions=["employees.name"],
+        measures=["activity.active_secs", "worklog.hours"],
+        aliases={"area": "employees.name", "activity.active_secs": "employees.name"},
+        having=[Filter(dimension="activity.active_secs", op="gte", values=[100])],
+    )
+    with pytest.raises(FederationError) as error:
+        compile_federated_query(query, catalog, mode=mode)
+    assert error.value.reason == "having_unknown_measure"
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("selected_key", [False, True])
+@pytest.mark.parametrize("alias_style", ["default", "plain", "qualified"])
+def test_symmetric_bridge_synonyms_execute_full_fact_bags(
+    mode: Literal["distributive", "raw_rows"], selected_key: bool, alias_style: str
+) -> None:
+    activity = _activity_cube(Dialect.POSTGRES).model_copy(
+        update={
+            "measures": [
+                Measure(name="active_secs", sql="{a}.secs", agg="sum", unit="duration"),
+                Measure(name="n", sql="*", agg="count", unit="count"),
+            ]
+        }
+    )
+    worklog = _worklog_cube(Dialect.DUCKDB).model_copy(
+        update={
+            "measures": [
+                Measure(name="hours", sql="{w}.hours", agg="sum", unit="duration"),
+                Measure(name="n", sql="*", agg="count", unit="count"),
+            ]
+        }
+    )
+    employees = _employees_cube(Dialect.DUCKDB).model_copy(
+        update={
+            "dimensions": [
+                Dimension(name="id", sql="{e}.id", type="number", aliases=["badge"]),
+                Dimension(name="region", sql="{e}.region", type="string", aliases=["territory"]),
+            ]
+        }
+    )
+    dimensions = ["employees.territory"] + (["employees.badge"] if selected_key else [])
+    canonical_dimensions = ["employees.region"] + (["employees.id"] if selected_key else [])
+    dimension_names = (
+        ["region", "id"]
+        if alias_style == "default"
+        else ["area", "employee"]
+        if alias_style == "plain"
+        else ["worklog.hours", "employees.region"]
+    )[: len(dimensions)]
+    aliases = (
+        dict(zip(dimension_names, dimensions, strict=True)) if alias_style != "default" else {}
+    )
+    query = SemanticQuery(
+        dimensions=dimensions,
+        measures=["activity.active_secs", "worklog.n", "activity.n", "worklog.hours"],
+        aliases=aliases,
+    )
+    catalog = {cube.name: cube for cube in (activity, worklog, employees)}
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE employees (id INTEGER, region VARCHAR)")
+        connection.execute(
+            "INSERT INTO employees VALUES "
+            "(1,'Shared'),(2,'Shared'),(3,'Only work'),(4,'Empty'),(5,'Null activity')"
+        )
+        connection.execute("CREATE TABLE activity (id INTEGER, employee_id INTEGER, secs DOUBLE)")
+        connection.execute("INSERT INTO activity VALUES (1,1,10),(2,1,20),(3,2,7),(4,5,NULL)")
+        connection.execute("CREATE TABLE worklog (id INTEGER, employee_id INTEGER, hours DOUBLE)")
+        connection.execute("INSERT INTO worklog VALUES (1,1,4),(2,1,6),(3,1,8),(4,3,NULL)")
+        # Independently aggregate each raw fact at the requested output grain,
+        # then FULL join populations. No symmetric fragment or merge SQL is reused.
+        grain = "e.region, e.id" if selected_key else "e.region"
+        keys = "region, id" if selected_key else "region"
+        projection = (
+            "COALESCE(a.region,w.region), COALESCE(a.id,w.id)"
+            if selected_key
+            else "COALESCE(a.region,w.region)"
+        )
+        expected = connection.execute(
+            f"WITH a AS (SELECT {grain}, SUM(a.secs) total, COUNT(*) n "
+            f"FROM employees e JOIN activity a ON e.id=a.employee_id GROUP BY {grain}), "
+            f"w AS (SELECT {grain}, SUM(w.hours) total, COUNT(*) n "
+            f"FROM employees e JOIN worklog w ON e.id=w.employee_id GROUP BY {grain}) "
+            f"SELECT {projection},a.total,w.n,a.n,w.total FROM a FULL JOIN w USING ({keys})"
+        ).fetchall()
+        engine = Engine()
+        # These fragments use the shared native SQL subset, without rewriting
+        # SQL or bindings. Native provider coverage lives in conformance cells.
+        engine.register(Dialect.POSTGRES, DuckDBAdapter(connection))
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        plan = compile_federated_query(query, catalog, mode=mode)
+        restored = FederatedPlan.model_validate(json.loads(json.dumps(plan.model_dump())))
+        result = engine.run(restored)
+        control = compile_federated_query(
+            query.model_copy(
+                update={
+                    "dimensions": canonical_dimensions,
+                    "aliases": dict(zip(dimension_names, canonical_dimensions, strict=True))
+                    if aliases
+                    else {},
+                }
+            ),
+            catalog,
+            mode=mode,
+        )
+        assert Counter(result.rows) == Counter(engine.run(control).rows) == Counter(expected)
+        assert result.columns == dimension_names + [
+            "active_secs",
+            "worklog_n",
+            "activity_n",
+            "hours",
+        ]
+        assert [meta.name for meta in result.column_meta] == result.columns
+        assert [output.sql_alias for output in result.analysis.outputs] == result.columns
+        assert restored.fragments[0].columns == ["region", "id"]
+        assert all(bridge.left.column_name == "id" for bridge in restored.merge_spec.bridges)
 
 
 def test_symmetric_population_uses_fact_presence_not_nullable_measures() -> None:

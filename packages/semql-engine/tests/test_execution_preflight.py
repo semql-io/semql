@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
+import textwrap
 from dataclasses import replace
 from typing import Any
 
@@ -71,6 +74,89 @@ class _AsyncCountingAdapter:
             rows=[],
             column_types=_physical_types(columns),
         )
+
+
+@pytest.mark.parametrize("legacy_version", [3, 4])
+def test_engine_version_capability_does_not_follow_an_older_installed_compiler(
+    legacy_version: int,
+) -> None:
+    script = textwrap.dedent(
+        """
+        import asyncio
+        import sys
+        from dataclasses import replace
+        import semql.federate as producer
+        from semql import Cube, Dialect, Dimension, SemanticQuery
+        producer.FEDERATED_PLAN_VERSION = int(sys.argv[1])
+        from semql_engine import AsyncEngine, Engine, ExecutionContractError
+        cube = Cube(name="rows", table="rows", alias="r", dialect=Dialect.DUCKDB,
+                    dimensions=[Dimension(name="id", sql="{r}.id", type="number")])
+        plan = replace(producer.compile_federated_query(
+            SemanticQuery(dimensions=["rows.id"]), {"rows": cube}), version=int(sys.argv[1]))
+        def sync(name, action):
+            try:
+                action()
+            except ExecutionContractError as error:
+                print(name + ":" + error.reason)
+            else:
+                raise AssertionError("stale artifact accepted")
+        engine = Engine()
+        sync("sync", lambda: engine.run(plan))
+        sync("sync-stream", lambda: list(engine.iter_rows(plan)))
+        async def async_checks():
+            engine = AsyncEngine()
+            for name in ("async", "async-stream"):
+                try:
+                    if name == "async":
+                        await engine.run(plan)
+                    else:
+                        async for _ in engine.iter_run(plan):
+                            raise AssertionError("stale artifact yielded rows")
+                except ExecutionContractError as error:
+                    print(name + ":" + error.reason)
+                else:
+                    raise AssertionError("stale artifact accepted")
+        asyncio.run(async_checks())
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(legacy_version)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.splitlines() == [
+        f"{path}:artifact_version_unsupported"
+        for path in ("sync", "sync-stream", "async", "async-stream")
+    ]
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_legacy_compiled_version_refuses_before_all_execution_paths(version: int) -> None:
+    plan = _plan()
+    plan.fragments[0].version = version
+    adapter = _CountingAdapter(list(plan.fragments[0].columns))
+    engine = Engine(adapters={Dialect.DUCKDB: adapter})
+    for action in (lambda: engine.run(plan), lambda: list(engine.iter_rows(plan))):
+        with pytest.raises(ContractError) as error:
+            action()
+        assert error.value.reason == "artifact_version_unsupported"
+    assert adapter.calls == 0
+
+    async_adapter = _AsyncCountingAdapter(list(plan.fragments[0].columns))
+
+    async def run() -> None:
+        async_engine = AsyncEngine(adapters={Dialect.DUCKDB: async_adapter})
+        with pytest.raises(ContractError) as error:
+            await async_engine.run(plan)
+        assert error.value.reason == "artifact_version_unsupported"
+        with pytest.raises(ContractError) as error:
+            async for _row in async_engine.iter_run(plan):
+                pytest.fail("stale compiled artifact yielded rows")
+        assert error.value.reason == "artifact_version_unsupported"
+        assert async_adapter.calls == 0
+
+    asyncio.run(run())
 
 
 def test_missing_final_binding_fails_before_sync_adapter() -> None:

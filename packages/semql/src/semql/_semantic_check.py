@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from semql.analysis import SemanticAnalysis, SemanticNode
 from semql.contracts import (
@@ -16,53 +17,89 @@ from semql.contracts import (
     validate_registry,
 )
 
-_AGGREGATES = {
-    "sum",
-    "count",
-    "count_distinct",
-    "avg",
-    "min",
-    "max",
-    "ratio",
-    "median",
-    "p75",
-    "p90",
-    "p95",
-}
-_PREDICATES = {
-    "eq",
-    "neq",
-    "in",
-    "not_in",
-    "gt",
-    "lt",
-    "gte",
-    "lte",
-    "contains",
-    "is_null",
-    "not_null",
-    "and",
-    "or",
-    "not",
-    "segment",
-    "scope",
-    "half_open_range",
-}
+
+@dataclass(frozen=True)
+class _PopulationEvidence:
+    required_segments: frozenset[str] = frozenset()
+    present_segments: frozenset[str] = frozenset()
+    time_axes: frozenset[str] = frozenset()
+    common_time_axes: frozenset[str] = frozenset()
 
 
-def _known_node(node: SemanticNode) -> bool:
-    if node.kind == "aggregate":
-        return node.aggregate in _AGGREGATES
-    if node.kind == "comparison":
-        return node.aggregate in {"current", "prior", "delta", "pct_change"}
-    if node.kind == "arithmetic":
-        return node.aggregate in {"ratio", "sum", "diff"}
-    if node.kind == "predicate":
-        return node.aggregate in _PREDICATES
-    return node.kind in {"dimension", "time"} and node.aggregate is None
-
-
-_KNOWN_KINDS = {"aggregate", "comparison", "dimension", "time", "arithmetic", "predicate"}
+def _population_evidence(analysis: SemanticAnalysis) -> dict[str, _PopulationEvidence]:
+    """Keep guaranteed restrictions distinct from restrictions on any union input."""
+    nodes = {node.node_id: node for node in analysis.nodes}
+    populations = {item.population_id: item for item in analysis.populations}
+    evidence: dict[str, _PopulationEvidence] = {}
+    pending = [(ref, False) for ref in populations]
+    while pending:
+        ref, expanded = pending.pop()
+        if ref in evidence:
+            continue
+        population = populations[ref]
+        if not expanded:
+            pending.append((ref, True))
+            pending.extend((child, False) for child in population.input_population_refs)
+            continue
+        segments: set[str] = set()
+        axes: set[str] = set()
+        # Predicate roots are conjunctive. Walk Boolean descendants as well so
+        # a forbidden segment or temporal axis cannot hide below a parent root.
+        mentioned: set[str] = set()
+        predicates = list(population.predicate_ids)
+        visited: set[str] = set()
+        while predicates:
+            node_id = predicates.pop()
+            if node_id in visited:
+                continue
+            visited.add(node_id)
+            node = nodes[node_id]
+            if node.kind == "time" and node.catalog_ref is not None:
+                axes.add(node.catalog_ref)
+            if node.kind != "predicate":
+                continue
+            if node.aggregate == "segment" and node.catalog_ref is not None:
+                mentioned.add(node.catalog_ref)
+            if node.aggregate == "half_open_range" and node.catalog_ref is not None:
+                axes.add(node.catalog_ref)
+            predicates.extend(node.operand_ids)
+        # Only explicit conjuncts establish a named population restriction;
+        # mentions under OR/NOT do not establish membership in that segment.
+        conjuncts = list(population.predicate_ids)
+        visited.clear()
+        while conjuncts:
+            node_id = conjuncts.pop()
+            if node_id in visited:
+                continue
+            visited.add(node_id)
+            node = nodes[node_id]
+            if node.kind == "predicate" and node.aggregate == "and":
+                conjuncts.extend(node.operand_ids)
+            elif (
+                node.kind == "predicate"
+                and node.aggregate == "segment"
+                and node.catalog_ref is not None
+            ):
+                segments.add(node.catalog_ref)
+        children = [evidence[child] for child in population.input_population_refs]
+        required = frozenset(segments)
+        common_axes = frozenset(axes)
+        if children:
+            required |= children[0].required_segments.intersection(
+                *(child.required_segments for child in children[1:])
+            )
+            common_axes |= children[0].common_time_axes.intersection(
+                *(child.common_time_axes for child in children[1:])
+            )
+        evidence[ref] = _PopulationEvidence(
+            required_segments=required,
+            present_segments=frozenset(mentioned).union(
+                *(child.present_segments for child in children)
+            ),
+            time_axes=frozenset(axes).union(*(child.time_axes for child in children)),
+            common_time_axes=common_axes,
+        )
+    return evidence
 
 
 def _structure(analysis: SemanticAnalysis) -> ProofStatus:
@@ -141,12 +178,9 @@ def check_semantics(
         )
         return SemanticCheck(structural_validity=structural, obligations=tuple(obligations))
 
-    complete = (
-        analysis.schema_version == 1
-        and analysis.coverage.status == "complete"
-        and set(analysis.required_semantics) <= {"partition_ranking"}
-        and all(node.kind in _KNOWN_KINDS and _known_node(node) for node in analysis.nodes)
-    )
+    from semql._compare import analysis_semantics_known
+
+    complete = analysis.coverage.status == "complete" and analysis_semantics_known(analysis)
     add(
         "analysis_coverage",
         ProofStatus.PROVED if complete else ProofStatus.NOT_ESTABLISHED,
@@ -177,14 +211,13 @@ def check_semantics(
         (p for p in analysis.populations if result and p.population_id == result.population_ref),
         None,
     )
-    predicate_ids = result_population.predicate_ids if result_population is not None else ()
-    range_refs = {
-        nodes[ref].catalog_ref
-        for ref in predicate_ids
-        if nodes[ref].kind == "predicate"
-        and nodes[ref].aggregate == "half_open_range"
-        and nodes[ref].catalog_ref is not None
-    }
+    populations = _population_evidence(analysis)
+    result_evidence = (
+        populations.get(result_population.population_id) if result_population is not None else None
+    )
+    range_refs: frozenset[str] = (
+        result_evidence.time_axes if result_evidence is not None else frozenset()
+    )
     selected_time_refs = {
         nodes[ref].catalog_ref
         for ref in (result.grain_node_ids if result else ())
@@ -199,8 +232,9 @@ def check_semantics(
     result_axis = next(iter(result_time_refs)) if len(result_time_refs) == 1 else None
     result_axis_known = (
         available
+        and result_evidence is not None
         and len(result_time_refs) <= 1
-        and (bool(result_time_refs) or result_population is not None)
+        and result_time_refs <= (result_evidence.common_time_axes | selected_time_refs)
     )
     result_granularity = result.time_policy.granularity if result and result.time_policy else None
     observed_time_nodes = [
@@ -215,6 +249,7 @@ def check_semantics(
     ]
     result_granularity_known = (
         available
+        and result_axis_known
         and result is not None
         and (
             (
@@ -236,63 +271,35 @@ def check_semantics(
             )
         )
     )
-    result_segment_refs = {
-        nodes[ref].catalog_ref
-        for ref in predicate_ids
-        if nodes[ref].kind == "predicate"
-        and nodes[ref].aggregate == "segment"
-        and nodes[ref].catalog_ref is not None
-    }
     axis = result_axis
     axis_known = result_axis_known
     granularity = result_granularity
-    segment_refs = result_segment_refs
     population = result_population
 
-    def population_segments(population_ref: str | None) -> tuple[set[str], bool]:
-        matched = next(
-            (p for p in analysis.populations if p.population_id == population_ref),
-            None,
-        )
-        if matched is None:
-            return set(), False
+    def population_segments(
+        population_ref: str | None, *, forbidden: bool = False
+    ) -> tuple[frozenset[str], bool]:
+        evidence = populations.get(population_ref) if population_ref is not None else None
+        if evidence is None:
+            return frozenset(), False
         return (
-            {
-                catalog_ref
-                for ref in matched.predicate_ids
-                if nodes[ref].kind == "predicate"
-                and nodes[ref].aggregate == "segment"
-                and (catalog_ref := nodes[ref].catalog_ref) is not None
-            },
+            evidence.present_segments if forbidden else evidence.required_segments,
             True,
         )
 
     def occurrence_axis(metric: SemanticNode) -> tuple[str | None, bool]:
-        matched = next(
-            (p for p in analysis.populations if p.population_id == metric.population_ref),
-            None,
+        evidence = (
+            populations.get(metric.population_ref) if metric.population_ref is not None else None
         )
-        if matched is None:
+        if evidence is None:
             return None, False
-        refs = {
-            nodes[ref].catalog_ref
-            for ref in matched.predicate_ids
-            if nodes[ref].kind == "predicate"
-            and nodes[ref].aggregate == "half_open_range"
-            and nodes[ref].catalog_ref is not None
-        }
-        refs.update(
-            nodes[ref].catalog_ref
-            for ref in (result.grain_node_ids if result else ())
-            if nodes[ref].kind == "time" and nodes[ref].catalog_ref is not None
+        refs = evidence.time_axes | selected_time_refs
+        known = (
+            available
+            and len(refs) <= 1
+            and refs <= (evidence.common_time_axes | selected_time_refs)
         )
-        refs.update(
-            nodes[output.node_id].catalog_ref
-            for output in analysis.outputs
-            if nodes[output.node_id].kind == "time"
-            and nodes[output.node_id].catalog_ref is not None
-        )
-        return (next(iter(refs)) if len(refs) == 1 else None), available and len(refs) <= 1
+        return (next(iter(refs)) if len(refs) == 1 and known else None), known
 
     def check(
         code: str,
@@ -436,7 +443,7 @@ def check_semantics(
         if contract.forbidden_segments:
             statuses = []
             for item in matching_nodes:
-                segments, known = population_segments(item.population_ref)
+                segments, known = population_segments(item.population_ref, forbidden=True)
                 statuses.append(
                     ProofStatus.NOT_ESTABLISHED
                     if not available or not known
@@ -573,15 +580,19 @@ def check_semantics(
             compare(
                 "intent_required_segments",
                 True,
-                set(expectations.required_segments) <= segment_refs,
-                known=result_population is not None,
+                set(expectations.required_segments)
+                <= (result_evidence.required_segments if result_evidence else frozenset()),
+                known=result_evidence is not None,
             )
         if expectations.forbidden_segments is not None:
             compare(
                 "intent_forbidden_segments",
                 True,
-                not (set(expectations.forbidden_segments) & segment_refs),
-                known=result_population is not None,
+                not (
+                    set(expectations.forbidden_segments)
+                    & (result_evidence.present_segments if result_evidence else frozenset())
+                ),
+                known=result_evidence is not None,
             )
         compare("intent_calendar", expectations.calendar_ref, None, known=False)
         compare("comparison_basis", expectations.comparison_basis, None, known=False)

@@ -27,16 +27,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from semql.errors import FederationError
+from semql._resolve import resolve_field_declaration
+from semql.compile import visible_query_catalog
+from semql.errors import CompileError, FederationError, UnknownIdentifierError
 from semql.federate import (
     # ``_accepted_types`` is the single source of truth for the cross-backend
     # type-coercion rule, shared with bridge joins; reusing it keeps semi-joins
     # and joins from diverging on what counts as a safe key comparison.
     FederationMode,
     _accepted_types,  # pyright: ignore[reportPrivateUsage]
+    _require_unmasked_key,  # pyright: ignore[reportPrivateUsage]
     compile_federated_query,
 )
-from semql.refs import field_of, is_qualified, parse_qualified_ref
+from semql.model import Dimension
+from semql.refs import is_qualified
 from semql.spec import Filter, SemanticQuery
 
 if TYPE_CHECKING:
@@ -46,7 +50,7 @@ if TYPE_CHECKING:
     from semql.compile import ColumnMeta
     from semql.federate import FederatedPlan
     from semql.introspect import PolicyFn, ScopeFn
-    from semql.model import AuthContext, Cube, Dialect, Dimension, View
+    from semql.model import AuthContext, Cube, Dialect, Measure, Segment, TimeDimension, View
 
 
 SEMI_JOIN_PLAN_VERSION = 1
@@ -88,39 +92,100 @@ class SemiJoinPlan:
     version: int = SEMI_JOIN_PLAN_VERSION
 
 
-def _resolve_dimension(catalog: dict[str, Cube], ref: str, role: str) -> tuple[Cube, Dimension]:
-    """Resolve a qualified ``cube.field`` ref to its (cube, dimension)."""
+def _unavailable_key(ref: str, role: str) -> FederationError:
+    """Hidden and absent keys share a diagnostic containing only the submitted ref."""
+    return FederationError(
+        f"SemiJoin {role} reference {ref!r}: unknown or inaccessible dimension.",
+        reason="unqualified_or_unknown_reference",
+    )
+
+
+def _resolve_key_declaration(
+    catalog: dict[str, Cube],
+    ref: str,
+    role: str,
+    views: dict[str, View],
+    viewer: AuthContext | None = None,
+) -> tuple[Cube, Measure | Dimension | TimeDimension | Segment]:
+    """Resolve key declarations, never their view labels or public masks."""
     if not is_qualified(ref):
         raise FederationError(
             f"SemiJoin {role} reference {ref!r} must be qualified as ``cube.field``.",
             reason="unqualified_or_unknown_reference",
         )
-    parsed = parse_qualified_ref(ref)
-    cube_name, fld = parsed.cube, parsed.field
-    cube = catalog.get(cube_name)
-    if cube is None:
-        raise FederationError(
-            f"SemiJoin {role} reference {ref!r} names unknown cube {cube_name!r}.",
-            reason="unqualified_or_unknown_reference",
+    try:
+        cube, dimension = resolve_field_declaration(ref, catalog, views)
+    except CompileError as error:
+        if viewer is None:
+            raise FederationError(
+                f"SemiJoin {role} reference {ref!r}: {error}",
+                reason="unqualified_or_unknown_reference",
+            ) from error
+    else:
+        return cube, dimension
+    # Raise outside the handler so even exception context cannot retain the
+    # underlying identity. Match the visibility gate's hidden-view-key failure.
+    raise _unavailable_key(ref, role)
+
+
+def _visible_key_declaration(
+    catalog: dict[str, Cube],
+    ref: str,
+    role: str,
+    views: dict[str, View],
+    viewer: AuthContext | None,
+    policy: PolicyFn | None,
+) -> tuple[Cube, Measure | Dimension | TimeDimension | Segment]:
+    """Gate and resolve one key before inspecting the next submitted reference."""
+    if viewer is None:
+        return _resolve_key_declaration(catalog, ref, role, views)
+    try:
+        catalog = visible_query_catalog(
+            SemanticQuery(dimensions=[ref]), catalog, viewer, policy, views
         )
-    for d in cube.dimensions:
-        if d.name == fld:
-            return cube, d
-    raise FederationError(
-        f"SemiJoin {role} reference {ref!r}: cube {cube_name!r} has no dimension {fld!r}.",
-        reason="unqualified_or_unknown_reference",
-    )
+    except UnknownIdentifierError:
+        if ref.partition(".")[0] not in views:
+            raise
+    else:
+        return _resolve_key_declaration(catalog, ref, role, views, viewer)
+    # Normalize hidden and missing view labels to the staged key contract.
+    # Raise outside the handler so exception context cannot retain diagnostics.
+    raise _unavailable_key(ref, role)
 
 
-def _check_key_types(catalog: dict[str, Cube], dimension: str, select: str) -> None:
+def _check_key_types(
+    catalog: dict[str, Cube],
+    dimension: str,
+    select: str,
+    views: dict[str, View],
+    viewer: AuthContext | None,
+    policy: PolicyFn | None,
+) -> tuple[Cube, Dimension]:
     """Refuse a semi-join whose outer dimension and inner ``select`` key have
     incompatible declared types — the value list would be silently coerced on
     the outer backend (a uuid matched as text, a number read from a string),
     dropping or inventing matches. Same rule as a cross-backend bridge join."""
-    _, outer = _resolve_dimension(catalog, dimension, "dimension")
-    _, inner = _resolve_dimension(catalog, select, "select")
+    # Resolve each key immediately after its gate, so a missing outer view
+    # label has the same precedence as a hidden one even with an invalid inner
+    # key. Only inspect declaration kinds/masks/types once both are authorized.
+    outer_cube, outer = _visible_key_declaration(
+        catalog, dimension, "dimension", views, viewer, policy
+    )
+    inner_cube, inner = _visible_key_declaration(catalog, select, "select", views, viewer, policy)
+    if not isinstance(outer, Dimension):
+        raise FederationError(
+            f"SemiJoin dimension reference {dimension!r} must name a dimension.",
+            reason="unqualified_or_unknown_reference",
+        )
+    if not isinstance(inner, Dimension):
+        raise FederationError(
+            f"SemiJoin select reference {select!r} must name a dimension.",
+            reason="unqualified_or_unknown_reference",
+        )
+    _require_unmasked_key(outer_cube, outer, viewer)
+    _require_unmasked_key(inner_cube, inner, viewer)
     if _accepted_types(outer) & _accepted_types(inner):
-        return
+        return outer_cube, outer
     raise FederationError(
         f"Semi-join would compare {dimension} (type={outer.type!r}) against the value list "
         f"from {select} (type={inner.type!r}); the list would be silently coerced, which can "
@@ -130,20 +195,31 @@ def _check_key_types(catalog: dict[str, Cube], dimension: str, select: str) -> N
     )
 
 
-def _resolve_select_column(select: str, inner: FederatedPlan) -> str:
-    """The inner plan's output column carrying the ``select`` dimension.
-
-    Dimensions project under their bare field name (``employees.id`` ->
-    ``id``). Refuse unless that name appears exactly once in the inner
-    plan's columns."""
-    col = field_of(select)
-    if inner.columns.count(col) != 1:
+def _resolve_select_column(
+    select: str,
+    source: SemanticQuery,
+    inner: FederatedPlan,
+    catalog: dict[str, Cube],
+    views: dict[str, View],
+) -> str:
+    """Locate the selected declaration in the actual emitted dimension coordinates."""
+    cube, dimension = _resolve_key_declaration(catalog, select, "select", views)
+    matches: list[str] = []
+    for index, ref in enumerate(source.dimensions):
+        owner, field = resolve_field_declaration(ref, catalog, views)
+        if (
+            owner.name == cube.name
+            and isinstance(field, Dimension)
+            and field.name == dimension.name
+        ):
+            matches.append(inner.columns[index])
+    if len(matches) != 1:
         raise FederationError(
-            f"Semi-join inner query must project {select!r} as exactly one output column "
-            f"{col!r}; inner plan columns are {inner.columns!r}.",
+            f"Semi-join inner query must project {select!r} as exactly one output column; "
+            f"inner plan columns are {inner.columns!r}.",
             reason="semi_join_select_not_projected",
         )
-    return col
+    return matches[0]
 
 
 def compile_semi_join_query(
@@ -188,13 +264,17 @@ def compile_semi_join_query(
     inner_plans: list[FederatedPlan] = []
     bindings: list[SemiJoinBinding] = []
     for sj in q.semi_joins:
-        _check_key_types(catalog, sj.dimension, sj.select)
+        outer_cube, outer_key = _check_key_types(
+            catalog, sj.dimension, sj.select, views or {}, viewer, policy
+        )
         inner = _compile(sj.source)
         bindings.append(
             SemiJoinBinding(
-                bind_dimension=sj.dimension,
+                bind_dimension=f"{outer_cube.name}.{outer_key.name}",
                 op=sj.op,
-                select_column=_resolve_select_column(sj.select, inner),
+                select_column=_resolve_select_column(
+                    sj.select, sj.source, inner, catalog, views or {}
+                ),
             )
         )
         inner_plans.append(inner)

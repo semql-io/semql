@@ -53,6 +53,7 @@ from semql_prompt import (
 ORDERS = Cube(
     name="orders",
     dialect=Dialect.POSTGRES,
+    timezone="UTC",
     table="orders",
     alias="o",
     primary_key="id",

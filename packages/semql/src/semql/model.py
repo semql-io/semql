@@ -198,7 +198,7 @@ TenancyMode = Literal["schema", "discriminator", "none"]
 Metadata = Mapping[str, str]
 
 # ``{ctx.X}`` placeholder keys inside ``security_sql`` — must mirror the
-# ``_CTX_PLACEHOLDER_RE`` the compiler resolves with, so construction-time
+# ``CONTEXT_PLACEHOLDER_RE`` in ``semql._resolve``, so construction-time
 # validation sees exactly the keys the compiler will look up.
 _CTX_KEY_RE = re.compile(r"\{ctx\.([a-z_][a-z0-9_]*)\}")
 
@@ -932,13 +932,17 @@ class TimePartitionedSource(_HashableModel):
     are matched by the cube's :class:`TimePartition` on the routing
     time dimension.
 
-    ``column_renames`` maps a logical field name (as declared on
-    the cube) to this source's physical column. The compiler emits
-    the source as a ``SELECT <physical> AS <logical>, ... FROM
-    <table>`` subquery, so the outer query and the planner see
-    only logical names. The cube's field-level column map is the
-    source of truth; missing renames fall back to the logical name
-    verbatim.
+    ``column_renames`` maps a declared logical field name to this source's
+    physical column for that field's single local raw input. Computed SQL
+    remains above the source union: mapping ``region`` for a field with SQL
+    ``UPPER({o}.region_code)`` replaces its input ``region_code``, not UPPER.
+    A shared raw input uses its explicit mapping for every consuming field,
+    regardless of declaration order; otherwise its original SQL identifier
+    is preserved. Conflicting explicit mappings and mappings on fields with
+    zero or multiple local raw inputs are typed compile errors. To map a
+    multi-input expression, declare its raw inputs as fields and map those
+    logical field names instead. Raw column names that are not declared
+    fields are not valid mapping keys.
 
     The single-source shorthand (``Cube.table="t"``) is unaffected
     — ``physical_sources`` is a strict opt-in."""
@@ -1230,7 +1234,11 @@ class Cube(FrozenModel):
                 f"{sorted(td_names)}."
             )
 
-        field_names = self.field_names() | {td.name for td in self.time_dimensions}
+        field_names = (
+            self.field_names()
+            | {td.name for td in self.time_dimensions}
+            | {segment.name for segment in self.segments}
+        )
         seen: set[str] = set()
         for src in self.physical_sources:
             if src.name in seen:

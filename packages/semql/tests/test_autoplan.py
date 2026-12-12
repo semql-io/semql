@@ -13,6 +13,7 @@ metadata cube bridged on ``activity.employee_id = employees.id``.
 
 from __future__ import annotations
 
+import pytest
 from semql import (
     Cube,
     Dialect,
@@ -210,7 +211,7 @@ def test_broad_filter_on_large_foreign_cube_uses_bridge_merge() -> None:
     q = SemanticQuery(
         measures=["activity.active_secs"],
         dimensions=["activity.employee_id"],
-        filters=[Filter(dimension="employees.dept", op="contains", values=["Sa"])],
+        filters=[Filter(dimension="employees.dept", op="neq", values=["Ops"])],
     )
 
     result = autoplan(q, catalog)
@@ -229,7 +230,7 @@ def test_broad_filter_on_small_foreign_cube_uses_semi_join() -> None:
     catalog = {c.name: c for c in (_activity_cube(), small_emps)}
     q = SemanticQuery(
         measures=["activity.active_secs"],
-        filters=[Filter(dimension="employees.dept", op="contains", values=["Sa"])],
+        filters=[Filter(dimension="employees.dept", op="neq", values=["Ops"])],
     )
 
     result = autoplan(q, catalog)
@@ -244,7 +245,7 @@ def test_broad_filter_unknown_size_uses_semi_join() -> None:
     catalog = _catalog()  # employees has no size_hint
     q = SemanticQuery(
         measures=["activity.active_secs"],
-        filters=[Filter(dimension="employees.dept", op="contains", values=["Sa"])],
+        filters=[Filter(dimension="employees.dept", op="neq", values=["Ops"])],
     )
 
     result = autoplan(q, catalog)
@@ -260,7 +261,7 @@ def test_non_distributive_measure_forces_semi_join() -> None:
     catalog = {c.name: c for c in (_activity_cube(), _big_employees())}
     q = SemanticQuery(
         measures=["activity.distinct_emps"],
-        filters=[Filter(dimension="employees.dept", op="contains", values=["Sa"])],
+        filters=[Filter(dimension="employees.dept", op="neq", values=["Ops"])],
     )
 
     result = autoplan(q, catalog)
@@ -321,7 +322,7 @@ def test_mixed_foreign_cubes_route_independently() -> None:
         measures=["activity.active_secs"],
         filters=[
             Filter(dimension="employees.dept", op="eq", values=["Sales"]),
-            Filter(dimension="projects.tier", op="contains", values=["go"]),
+            Filter(dimension="projects.tier", op="neq", values=["silver"]),
         ],
     )
 
@@ -332,4 +333,71 @@ def test_mixed_foreign_cubes_route_independently() -> None:
     # One semi-join (employees); the projects broad filter remains on the outer.
     assert len(result.query.semi_joins) == 1
     assert result.query.semi_joins[0].select == "employees.id"
-    assert result.query.filters == [Filter(dimension="projects.tier", op="contains", values=["go"])]
+    assert result.query.filters == [Filter(dimension="projects.tier", op="neq", values=["silver"])]
+
+
+@pytest.mark.parametrize("size_hint", [None, 1, SEMI_JOIN_MAX + 1])
+@pytest.mark.parametrize("measure", ["active_secs", "distinct_emps"])
+@pytest.mark.parametrize("pattern", ["i", "İ", "_", r"a\b"])
+@pytest.mark.parametrize("safe_scope", [False, True])
+def test_unproven_postgres_contains_never_becomes_automatic_semijoin(
+    size_hint: int | None, measure: str, pattern: str, safe_scope: bool
+) -> None:
+    catalog = _catalog()
+    catalog["employees"] = catalog["employees"].model_copy(update={"size_hint": size_hint})
+    query = SemanticQuery(
+        measures=[f"activity.{measure}"],
+        filters=[
+            Filter(dimension="employees.dept", op="contains", values=[pattern]),
+            *([Filter(dimension="employees.id", op="gt", values=[0])] if safe_scope else []),
+        ],
+    )
+    result = autoplan(
+        query,
+        catalog,
+        lookups={"employees.dept": Lookup(dimension="employees.dept", values=("i", "İ"))},
+    )
+    assert result.query is query
+    assert not result.query.semi_joins
+    assert result.decisions[0].strategy == "bridge_merge"
+
+
+@pytest.mark.parametrize("size_hint", [None, 1, SEMI_JOIN_MAX + 1])
+@pytest.mark.parametrize("measure", ["active_secs", "distinct_emps"])
+def test_null_accepting_lookup_is_not_rewritten_even_for_non_distributive_measures(
+    size_hint: int | None, measure: str
+) -> None:
+    catalog = _catalog()
+    catalog["employees"] = catalog["employees"].model_copy(update={"size_hint": size_hint})
+    query = SemanticQuery(
+        measures=[f"activity.{measure}"],
+        filters=[Filter(dimension="employees.dept", op="is_null")],
+    )
+    result = autoplan(query, catalog)
+    assert result.query is query
+    assert result.decisions[0].strategy == "bridge_merge"
+    assert "NULL rejection" in result.decisions[0].reason
+
+
+@pytest.mark.parametrize("relationship", ["one_to_one", "many_to_one", "one_to_many"])
+def test_auto_semijoin_requires_a_unique_lookup_not_a_multiplying_bridge(
+    relationship: str,
+) -> None:
+    catalog = _catalog()
+    activity = catalog["activity"]
+    catalog["activity"] = activity.model_copy(
+        update={
+            "joins": [
+                activity.joins[0].model_copy(update={"relationship": relationship}),
+            ]
+        }
+    )
+    query = SemanticQuery(
+        measures=["activity.active_secs"],
+        filters=[Filter(dimension="employees.dept", op="eq", values=["Sales"])],
+    )
+    result = autoplan(query, catalog)
+    assert bool(result.query.semi_joins) == (relationship != "one_to_many")
+    if relationship == "one_to_many":
+        assert result.query is query
+        assert result.decisions[0].strategy == "bridge_merge"

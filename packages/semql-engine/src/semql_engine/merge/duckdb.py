@@ -18,6 +18,7 @@ never inlined — the same bind-never-inline invariant the fragments hold.
 from __future__ import annotations
 
 from collections.abc import Callable
+from decimal import Decimal
 
 from semql.federate import (
     DimensionOutput,
@@ -25,7 +26,7 @@ from semql.federate import (
     MeasureOutput,
     MergeSpec,
 )
-from semql.refs import field_of, local_name
+from semql.spec import DecimalLiteral
 from sqlglot import exp
 
 # Structural mirror of ``semql.federate``'s resolved cross-partition
@@ -61,7 +62,7 @@ class _Binder:
 
     def placeholder(self, value: object) -> exp.Placeholder:
         name = f"m{len(self.params)}"
-        self.params[name] = value
+        self.params[name] = Decimal(value.value) if isinstance(value, DecimalLiteral) else value
         return exp.Placeholder(this=name)
 
 
@@ -83,6 +84,8 @@ def _simple_agg(agg: str, src: FragmentColumn) -> exp.Expression:
     ref = _frag_col(src)
     if agg == "sum":
         return exp.Sum(this=ref)
+    if agg == "count_recomposed":
+        return exp.Coalesce(this=exp.Sum(this=ref), expressions=[exp.Literal.number(0)])
     if agg == "count":
         return exp.Count(this=ref)
     if agg == "count_distinct":
@@ -118,6 +121,17 @@ def _measure_expr(m: MeasureOutput) -> exp.Expression:
     if m.merge_agg == "passthrough":
         assert m.source is not None
         return _frag_col(m.source)
+    if m.merge_agg == "masked":
+        if m.mask_value is not None:
+            return exp.Literal.string(m.mask_value.strip("'\""))
+        return exp.Cast(
+            this=exp.Null(),
+            to=exp.DataType.build(
+                "double"
+                if m.column_meta.storage_type in (None, "number")
+                else m.column_meta.storage_type
+            ),
+        )
     if m.merge_agg == "avg_recomposed":
         assert m.sum_source is not None and m.count_source is not None
         return _nullif_div(
@@ -168,6 +182,10 @@ def _filter_predicate(
         return exp.Not(this=exp.Is(this=col, expression=exp.Null()))
     if op == "contains":
         return exp.ILike(this=col, expression=binder.placeholder("%" + str(vals[0]) + "%"))
+    if op == "is_true":
+        return exp.Is(this=col, expression=exp.true())
+    if op == "is_not_false":
+        return exp.Not(this=exp.Is(this=col, expression=exp.false()))
     raise ValueError(f"merge filter op {op!r} unsupported.")
 
 
@@ -200,13 +218,24 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     """Render ``spec`` into ``(duckdb_sql, params)``.
 
     Fragments are aliased ``f0``, ``f1``, …; the primary fragment is the
-    FROM target and bridges become ordered joins, each honouring its
-    ``join_kind`` (``left`` lookup, ``inner`` filter-restriction). The SELECT
-    list is
+    FROM target and bridges become ordered joins, each honouring the physical
+    ``join_kind``. Request predicates apply after those joins, before aggregation.
+    The SELECT list is
     dimensions (the time bucket among them), then measures — so the
     positional GROUP BY lines up. An all-passthrough spec (the degenerate
     single-backend plan) renders as a plain projection with no GROUP BY.
     """
+    selected_measures = {m.output_name for m in spec.measures}
+    for having_filter in spec.having:
+        if having_filter.dimension not in selected_measures:
+            raise ValueError(
+                f"HAVING references {having_filter.dimension!r}, not a selected measure."
+            )
+    selected_outputs = selected_measures | {d.output_name for d in spec.dimensions}
+    for reference, _direction in spec.order_by:
+        if reference not in selected_outputs:
+            raise ValueError(f"ORDER BY references {reference!r}, not a selected output.")
+
     binder = _Binder()
     primary = spec.primary_index
 
@@ -218,6 +247,8 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     select = exp.select(*select_list).from_(
         exp.alias_(exp.to_table(f"frag_{primary}"), f"f{primary}")
     )
+    if spec.distinct:
+        select = select.distinct()
     join_type_for = {"left": "LEFT", "inner": "INNER", "full_outer": "FULL OUTER"}
     for b in spec.bridges:
         new_idx = b.right.fragment_index
@@ -247,20 +278,20 @@ def render_merge_sql(spec: MergeSpec) -> tuple[str, dict[str, object]]:
     # all-passthrough spec is a plain projection (no GROUP BY).
     aggregating = any(m.merge_agg != "passthrough" for m in spec.measures)
     n_group = len(spec.dimensions)
-    if aggregating and n_group > 0:
-        select = select.group_by(*(exp.Literal.number(i + 1) for i in range(n_group)))
+    if aggregating:
+        if n_group > 0:
+            select = select.group_by(*(exp.Literal.number(i + 1) for i in range(n_group)))
+        elif all(m.merge_agg == "masked" for m in spec.measures):
+            # Constant-only projections still represent one aggregate group,
+            # including over an empty input. Do not emit one mask per raw row.
+            select = select.group_by(exp.Tuple())
 
-    selected = {m.output_name for m in spec.measures}
     for hf in spec.having:
-        alias = field_of(hf.dimension)
-        if alias not in selected:
-            raise ValueError(f"HAVING references {hf.dimension!r}, not a selected measure.")
-        select = select.having(_having_term(alias, hf.op, tuple(hf.values), binder))
+        select = select.having(_having_term(hf.dimension, hf.op, tuple(hf.values), binder))
 
     for ref, direction in spec.order_by:
-        alias = local_name(ref)
         select = select.order_by(
-            exp.Ordered(this=exp.column(alias, quoted=True), desc=direction == "desc")
+            exp.Ordered(this=exp.column(ref, quoted=True), desc=direction == "desc")
         )
 
     if spec.limit is not None:

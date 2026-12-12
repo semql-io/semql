@@ -44,6 +44,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from dataclasses import replace as _dc_replace
+from datetime import UTC
 from decimal import Decimal
 from itertools import chain
 from typing import Any, Literal, cast
@@ -62,13 +63,29 @@ from sqlglot.errors import ParseError
 # import graph (no top-level package import).
 import semql.logical as _logical_mod
 from semql._resolve import (
-    resolve_field as _resolve_field_raw,
+    CONTEXT_PLACEHOLDER_RE,
+    field_reference_matches,
+    find_field,
+    resolve_field_declaration,
+    resolve_query_fields,
+    resolve_sql,
+    unknown_field_error,
 )
 from semql._resolve import (
-    resolve_query_fields,
+    resolve_field as _resolve_field_raw,
 )
 from semql.analysis import CatalogContext, SemanticAnalysis, build_analysis
-from semql.backend import DialectStrategy, dialect_for
+from semql.backend import (
+    ClickHouseDialect,
+    DialectStrategy,
+    bind_spine_endpoint,
+    bind_time_window_endpoint,
+    calendar_time_bucket,
+    date_window_coordinates,
+    dialect_for,
+    emit_time_spine,
+    grouping_coordinate,
+)
 from semql.bindings import BindingRequirement, final_binding_requirements
 from semql.capabilities import require_query_capabilities
 
@@ -88,6 +105,7 @@ from semql.errors import (
     ResolveError,
     UnknownIdentifierError,
 )
+from semql.instant import InstantPrecisionError, parse_microsecond_instant
 from semql.introspect import PolicyFn, ScopeFn, viewer_sees
 from semql.logical import (
     FAN_OUT_SENSITIVE_AGGS,
@@ -115,9 +133,7 @@ from semql.model import (
     View,
 )
 from semql.partition import emit_physical_sources, select_physical_sources
-from semql.refs import field_of, is_qualified
 from semql.rollup import apply_rollup, pick_rollup
-from semql.safe import SAFE_SQL_IDENTIFIER_RE
 from semql.spec import (
     BoolExpr,
     CompareWindow,
@@ -125,15 +141,39 @@ from semql.spec import (
     Filter,
     InlineDerived,
     SemanticQuery,
+    TimeWindow,
 )
 
 MAX_UNGROUPED_ROWS = 1000
 
 
+def _date_window_endpoint(value: str) -> str:
+    """Compare DATE midnights and range instants on the same UTC clock."""
+    try:
+        instant = parse_microsecond_instant(value)
+    except InstantPrecisionError:
+        raise ContractError(
+            "DATE TimeWindow requires exact microsecond endpoints.",
+            reason="time_window_unrepresentable",
+            stage="compile",
+        ) from None
+    except ValueError:
+        # TimeWindow deliberately leaves malformed endpoints to the backend.
+        # Preserve that bound-value contract, never interpolate its contents.
+        return value
+    try:
+        instant = instant.astimezone(UTC)
+    except OverflowError as exc:
+        raise CompileError(
+            "DATE TimeWindow endpoint is outside the supported UTC calendar range."
+        ) from exc
+    return instant.replace(tzinfo=None).isoformat(sep=" ")
+
+
 ColumnKind = Literal["measure", "dimension", "time", "computed"]
 
 
-def _infer_measure_storage_type(agg: AggLiteral) -> StorageType:
+def infer_measure_storage_type(agg: AggLiteral) -> StorageType:
     """Pick the tightest storage type implied by a measure's aggregate.
 
     ``count`` / ``count_distinct`` always produce non-negative integers.
@@ -226,7 +266,9 @@ class ColumnMeta:
         )
 
 
-COMPILED_QUERY_VERSION = 1
+# v2 records which parameters were encoded from Decimal. Their dictionary
+# representation alone cannot distinguish them from host-owned STRUCT values.
+COMPILED_QUERY_VERSION = 2
 
 
 @dataclass
@@ -278,16 +320,24 @@ class CompiledQuery:
     def model_dump(self) -> dict[str, Any]:
         """JSON-safe dict view of this CompiledQuery (round-trip helper).
 
-        Stable across versions for the same query + catalog. The shape
-        matches Pydantic's ``BaseModel.model_dump`` so callers writing
+        Versioned alongside executable bindings. The shape matches
+        Pydantic's ``BaseModel.model_dump`` so callers writing
         tool-call payloads / eval-loop fixtures can swap to a plain dict
         without changing the call site.
         """
         assert self.binding_requirements is not None
-        return {
+        params = dict(self.params)
+        decimal_params: list[str] = []
+        for name, value in self.params.items():
+            if isinstance(value, Decimal):
+                if self.version != COMPILED_QUERY_VERSION:
+                    raise ValueError("Decimal encoding requires compiled query version 2.")
+                params[name] = DecimalLiteral(value=str(value)).model_dump(mode="json")
+                decimal_params.append(name)
+        payload: dict[str, Any] = {
             "dialect": self.dialect.value,
             "sql": self.sql,
-            "params": dict(self.params),
+            "params": params,
             "columns": list(self.columns),
             "column_meta": [m.model_dump() for m in self.column_meta],
             "touched_cube_names": list(self.touched_cube_names),
@@ -300,6 +350,9 @@ class CompiledQuery:
             "diagnostics": [item.model_dump(mode="json") for item in self.diagnostics],
             "warnings": list(self.warnings),
         }
+        if self.version == COMPILED_QUERY_VERSION:
+            payload["decimal_params"] = decimal_params
+        return payload
 
     @classmethod
     def model_validate(cls, data: dict[str, Any]) -> CompiledQuery:
@@ -310,9 +363,19 @@ class CompiledQuery:
         equals ``cq`` field-for-field.
         """
         dialect = data["dialect"]
-        version = int(data.get("version", 0))
-        if version not in (0, COMPILED_QUERY_VERSION):
+        version = data.get("version", 0)
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ValueError("CompiledQuery.version must be an integer.")
+        if version not in (0, 1, COMPILED_QUERY_VERSION):
             raise ValueError(f"Unsupported compiled query version {version}.")
+        if version == COMPILED_QUERY_VERSION:
+            params = _bound_params_validate(data.get("params", {}), data.get("decimal_params"))
+        else:
+            if "decimal_params" in data:
+                raise ValueError("Decimal parameter metadata requires compiled query version 2.")
+            # Legacy parameters had no SemQL-owned value codec. In particular,
+            # a host dictionary with kind='decimal' must remain a dictionary.
+            params = dict(data.get("params", {}))
         if isinstance(dialect, str):
             dialect = Dialect(dialect)
         column_meta = [ColumnMeta.model_validate(m) for m in data.get("column_meta", [])]
@@ -330,7 +393,7 @@ class CompiledQuery:
         return cls(
             dialect=dialect,
             sql=data["sql"],
-            params=dict(data.get("params", {})),
+            params=params,
             columns=list(data.get("columns", [])),
             column_meta=column_meta,
             touched_cube_names=list(data.get("touched_cube_names", [])),
@@ -345,6 +408,30 @@ class CompiledQuery:
                 Diagnostic.model_validate(item) for item in data.get("diagnostics", ())
             ),
         )
+
+
+def _bound_params_validate(raw_params: object, raw_decimal_params: object) -> dict[str, Any]:
+    if not isinstance(raw_params, dict) or not isinstance(raw_decimal_params, list):
+        raise ValueError("Compiled query requires parameter objects and decimal parameter names.")
+    params = dict(cast(dict[str, Any], raw_params))
+    names: set[str] = set()
+    for name in cast(list[object], raw_decimal_params):
+        if not isinstance(name, str) or name in names or name not in params:
+            raise ValueError("Invalid compiled query decimal parameter names.")
+        names.add(name)
+        # Decode only the parameters named by producer-owned metadata. Every
+        # other value belongs to the host, regardless of dictionary shape.
+        value: object = params[name]
+        if not isinstance(value, dict):
+            raise ValueError("Invalid bound decimal literal.")
+        payload = cast(dict[str, object], value)
+        if payload.get("kind") != "decimal":
+            raise ValueError("Invalid bound decimal literal.")
+        try:
+            params[name] = Decimal(DecimalLiteral.model_validate(payload).value)
+        except ValueError:
+            raise ValueError("Invalid bound decimal literal.") from None
+    return params
 
 
 def _collect_derived_sources(
@@ -377,18 +464,30 @@ def _collect_derived_sources(
     return out
 
 
-def _empty_source_for(cube: Cube) -> exp.Subquery:
-    """Build a zero-row subquery aliased to ``cube.alias``.
+def _empty_source_for(
+    cube: Cube,
+    resolve_sql: Callable[[str], str],
+    *,
+    resolve_dependency_sql: Callable[[str], str] | None = None,
+) -> exp.Subquery:
+    """Preserve the mapped source schema while selecting no rows.
 
-    Used as a fallback when a cube with ``physical_sources`` has
-    no source that intersects the query's time range. The
-    outer query's predicates still apply, so the result is
-    empty by construction — no rows leak across the time
-    boundary, and the cube is still queryable (the rest of the
-    pipeline continues to run)."""
+    A columnless ``SELECT 1 WHERE FALSE`` cannot satisfy outer projections,
+    joins or authorization predicates. Retain one declared source's typed
+    projection below a constant-false filter, without selecting its data.
+    """
     inner = (
         exp.Select()
-        .select(exp.Literal.number(1), copy=False)
+        .select(exp.Star(), copy=False)
+        .from_(
+            emit_physical_sources(
+                cube,
+                [cube.physical_sources[0]],
+                resolve_sql,
+                resolve_dependency_sql=resolve_dependency_sql,
+            ),
+            copy=False,
+        )
         .where(exp.Boolean(this=False), copy=False)
     )
     return exp.Subquery(
@@ -463,6 +562,20 @@ def _humanize(name: str) -> str:
     return name.replace("_", " ").title()
 
 
+def field_is_masked(field: Measure | Dimension | TimeDimension, viewer: AuthContext | None) -> bool:
+    return (
+        viewer is not None
+        and isinstance(field, (Measure, Dimension))
+        and any(role in viewer.roles for role in field.mask_roles)
+    )
+
+
+def _projection_identity(column: ColumnRef) -> tuple[str, str, str]:
+    """Catalog declaration and role, independent of exposed labels or SQL."""
+    role = column.field.kind if column.field is not None else column.kind
+    return column.cube.name, column.field_name, role
+
+
 def _apply_mask_metadata(
     column_meta: list[ColumnMeta],
     env: _CompileEnv,
@@ -485,18 +598,7 @@ def _apply_mask_metadata(
     out: list[ColumnMeta] = []
     for cm in column_meta:
         if (cm.name, cm.kind) in masked_pairs:
-            out.append(
-                ColumnMeta(
-                    name=cm.name,
-                    kind=cm.kind,
-                    display_name=cm.display_name,
-                    unit=cm.unit,
-                    display_unit=cm.display_unit,
-                    format=cm.format,
-                    storage_type=cm.storage_type,
-                    masked=True,
-                )
-            )
+            out.append(_dc_replace(cm, masked=True))
         else:
             out.append(cm)
     return out
@@ -549,7 +651,7 @@ def _build_column_meta(
 
     for (_cube, m), col_name in zip(measure_fields, measure_col_names, strict=True):
         m_label = m.display_name or _humanize(col_name)
-        m_storage = _infer_measure_storage_type(m.agg)
+        m_storage = infer_measure_storage_type(m.agg)
         m_additive = m.agg in ("sum", "count") and not m.non_additive
         by_name[col_name] = ColumnMeta(
             name=col_name,
@@ -594,80 +696,6 @@ def _build_column_meta(
     for c in columns:
         out.append(by_name.get(c) or ColumnMeta(name=c, kind="computed", display_name=_humanize(c)))
     return out
-
-
-# ---------------------------------------------------------------------------
-# Placeholder substitution — `{key}` in SQL fragments resolved from
-# `cube_aliases` (alias → alias, cube_name → alias) and `context`.
-# ---------------------------------------------------------------------------
-
-
-_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
-# ``{ctx.X}`` — caller-context placeholders inside ``security_sql``.
-# Substituted with a bound parameter so the value never appears as a
-# SQL literal.
-_CTX_PLACEHOLDER_RE = re.compile(r"\{ctx\.([a-z_][a-z0-9_]*)\}")
-# A context-sourced ``{key}`` substitution (e.g. ``{tenant_schema}``) lands
-# in an *identifier* position — a schema / table name — where SQL has no
-# bind-parameter form (you cannot parameterise an identifier). Splicing the
-# raw value is therefore an injection vector: a request-controlled
-# ``tenant_schema`` of ``public; DROP TABLE users; --`` would be emitted
-# verbatim, and under schema-tenancy it is also a cross-tenant read. Restrict
-# such values to a safe, optionally dot-qualified SQL identifier and refuse
-# anything else. Cube aliases bypass this — they are compiler-internal and
-# already validated. The regex is shared from ``semql.safe`` so the lookup
-# enricher's ``table`` template validates identically.
-_SAFE_SUBST_RE = SAFE_SQL_IDENTIFIER_RE
-
-
-def _resolve_sql(
-    sql: str,
-    cube_aliases: dict[str, str],
-    context: dict[str, str],
-) -> str:
-    """Resolve ``{key}`` placeholders in a SQL fragment.
-
-    Priority: cube aliases (both alias and cube name map to alias), then
-    caller-supplied ``context``. ClickHouse typed param placeholders like
-    ``{p0:String}`` are left untouched — the inner regex requires a plain
-    identifier (no ``:Type`` suffix). Unknown placeholders raise
-    ``PlaceholderError``.
-
-    Context values are interpolated, not bound (they name schemas / tables),
-    so each is validated against :data:`_SAFE_SUBST_RE` before substitution
-    — an unsafe value raises ``PlaceholderError`` rather than reaching the
-    driver. Cube aliases are compiler-internal and trusted."""
-    alias_lookup: dict[str, str] = {}
-    for cube_name, alias in cube_aliases.items():
-        alias_lookup[alias] = alias
-        alias_lookup[cube_name] = alias
-    known = sorted({*alias_lookup, *context})
-
-    def _repl(m: re.Match[str]) -> str:
-        name = m.group(1)
-        # Cube aliases win over context, matching the prior lookup order.
-        if name in alias_lookup:
-            return alias_lookup[name]
-        if name in context:
-            value = context[name]
-            if _SAFE_SUBST_RE.fullmatch(value) is None:
-                raise PlaceholderError(
-                    f"Context value for placeholder {{{name}}} is not a safe "
-                    f"SQL identifier: {value!r}. Interpolated (non-bound) "
-                    "placeholders must match a [A-Za-z_][A-Za-z0-9_]* "
-                    "identifier (optionally dot-qualified); refusing to "
-                    "splice it raw into the query.",
-                    placeholder=name,
-                    known=known,
-                )
-            return value
-        raise PlaceholderError(
-            f"Unknown placeholder {{{name}}} in catalog SQL. Known: {known}.",
-            placeholder=name,
-            known=known,
-        )
-
-    return _PLACEHOLDER_RE.sub(_repl, sql)
 
 
 # ---------------------------------------------------------------------------
@@ -831,6 +859,11 @@ def _agg_node(m: Measure, expr_node: exp.Expression) -> exp.Expression:
     raise CompileError(f"Unsupported aggregate: {agg!r}")  # pragma: no cover
 
 
+def uses_builtin_clickhouse_placeholder(strategy: DialectStrategy) -> bool:
+    """Do not rewrite a host strategy's parameter codec or driver kinds."""
+    return getattr(strategy.placeholder, "__func__", None) is ClickHouseDialect.placeholder
+
+
 _FILTER_BINOPS: dict[str, type[exp.Expression]] = {
     "eq": exp.EQ,
     "neq": exp.NEQ,
@@ -852,6 +885,11 @@ def _filter_node(
 
     Dialect-specific shapes (``contains``) go through the dialect. Type
     checks raise ``FilterTypeError`` with structured attrs."""
+    # A catalog field may itself be a Boolean expression. SQLGlot's binary
+    # constructors do not protect that operand's precedence: a AND b = false
+    # is not (a AND b) = false. Protect it for every filter operator/caller.
+    if isinstance(field, (exp.Connector, exp.Predicate, exp.Not)):
+        field = exp.Paren(this=field)
     op = f.op
     if op == "is_null":
         return exp.Is(this=field, expression=exp.Null())
@@ -1238,25 +1276,30 @@ def _check_field_visibility(
             return True
         return any(r in viewer.roles for r in field_required)
 
-    # Walk every ref: measures, dimensions, time_dimension, segments,
-    # filters (dimension), where-tree leaves, having (dimension), order.
+    # Walk every ref, including unused alias targets: resolution validates
+    # those declarations even when no output clause uses the alias.
     refs: list[str] = []
     refs.extend(q.measures)
     refs.extend(q.dimensions)
+    refs.extend(q.aliases.values())
     if q.time_dimension is not None:
         refs.append(q.time_dimension.dimension)
-    refs.extend(q.segments)
     for f in q.filters:
         refs.append(f.dimension)
     if q.where is not None:
         refs.extend(_walk_where_dims(q.where))
-    for hf in q.having:
-        refs.append(hf.dimension)
+    # Comparison clauses bind only completed Project outputs and their facets
+    # through _resolve_compare_outer_ref. Their selected declarations and every
+    # alias target are gated above; a qualified emitted coordinate is not a
+    # catalog/View field. Ordinary clauses can also name unselected fields.
+    if q.compare is None:
+        for hf in q.having:
+            refs.append(q.aliases.get(hf.dimension, hf.dimension))
+        for ref, _direction in q.order:
+            refs.append(q.aliases.get(ref, ref))
     if q.rank is not None:
-        refs.extend(q.rank.partition_by)
-        refs.extend(order.field for order in q.rank.order_by)
-    for ref, _direction in q.order:
-        refs.append(ref)
+        refs.extend(q.aliases.get(ref, ref) for ref in q.rank.partition_by)
+        refs.extend(q.aliases.get(order.field, order.field) for order in q.rank.order_by)
     for ir in q.derived_measures:
         # InlineDerived operands are qualified ``cube.measure`` refs
         # (or unqualified names that resolve to the touched cubes).
@@ -1267,43 +1310,69 @@ def _check_field_visibility(
             if "." in op:
                 refs.append(op)
 
-    for ref in refs:
+    for ref, is_segment in chain(
+        ((ref, False) for ref in refs), ((ref, True) for ref in q.segments)
+    ):
         cube_name, _, field_name = ref.partition(".")
         if not cube_name or not field_name:
             continue
-        # Resolve view alias to the underlying cube.field before the
-        # role check — a view ref ``view.local`` maps to an underlying
-        # ``cube.field`` that may carry required_roles.
-        if views_map and cube_name in views_map:
-            view = views_map[cube_name]
-            underlying_ref = view.fields.get(field_name)
-            if underlying_ref is None:
-                continue  # missing view field caught by resolver
-            cube_name, _, field_name = underlying_ref.partition(".")
-            if not cube_name or not field_name:
-                continue
-        cube = catalog.get(cube_name)
-        if cube is None:
-            continue
-        field = _find_field(cube, field_name)
-        if field is None:
-            continue
-        if not _sees(field.required_roles):
-            # Indistinguishable from "field doesn't exist".
-            candidates = chain(cube.measures, cube.dimensions, cube.time_dimensions)
-            hint = _closest_match(field_name, (field.name for field in candidates))
-            known = sorted(
-                field.name for field in chain(cube.measures, cube.dimensions, cube.time_dimensions)
+        # Resolve authorization against declarations, but keep the submitted
+        # view coordinates in diagnostics: canonical targets are not public.
+        view = views_map.get(cube_name) if views_map else None
+        owner_name, declaration_name = cube_name, field_name
+        if view is not None:
+            owner_name, _, declaration_name = view.fields.get(field_name, "").partition(".")
+        cube = catalog.get(owner_name)
+        if cube is None and view is None:
+            continue  # ordinary resolver reports unknown cubes
+        field = None
+        if cube is not None:
+            field = (
+                next(
+                    (segment for segment in cube.segments if segment.name == declaration_name),
+                    None,
+                )
+                if is_segment
+                else find_field(cube, declaration_name)
             )
-            suffix = f" Did you mean {hint!r}?" if hint else ""
-            raise UnknownIdentifierError(
-                f"Unknown field {field_name!r} on cube {cube_name!r}. "
-                f"Known fields: {known}.{suffix}",
-                kind="field",
-                name=field_name,
-                cube=cube_name,
-                hint=hint,
+        if field is not None and _sees(field.required_roles):
+            continue
+
+        # A diagnostic needs only names, not a replacement catalog declaration.
+        # Removing fields from a Cube would invalidate dependent rollups,
+        # required filters, drill paths, and physical-source mappings.
+        visible_names: set[str] = set()
+        if view is not None:
+            for local_name, target in view.fields.items():
+                target_cube, _, target_name = target.partition(".")
+                owner = catalog.get(target_cube)
+                target_field = find_field(owner, target_name) if owner is not None else None
+                if target_field is not None and _sees(target_field.required_roles):
+                    visible_names.add(local_name)
+        elif cube is not None:
+            visible_names.update(
+                declaration.name
+                for declaration in chain(cube.measures, cube.dimensions, cube.time_dimensions)
+                if _sees(declaration.required_roles)
             )
+        raise unknown_field_error(cube_name, field_name, visible_names)
+
+
+def visible_query_catalog(
+    q: SemanticQuery,
+    catalog: dict[str, Cube],
+    viewer: AuthContext | None,
+    policy: PolicyFn | None,
+    views: dict[str, View] | None,
+) -> dict[str, Cube]:
+    """Gate visibility before a resolver can disclose field/value diagnostics."""
+    visible = (
+        {name: cube for name, cube in catalog.items() if viewer_sees(cube, viewer, policy)}
+        if viewer is not None
+        else catalog
+    )
+    _check_field_visibility(q, visible, viewer, views)
+    return visible
 
 
 def _walk_where_dims(node: BoolExpr | Filter) -> list[str]:
@@ -1315,38 +1384,6 @@ def _walk_where_dims(node: BoolExpr | Filter) -> list[str]:
         for c in node.children:
             out.extend(_walk_where_dims(c))
     return out
-
-
-def _find_field(
-    cube: Cube, field_name: str
-) -> Measure | Dimension | TimeDimension | Segment | None:
-    """Return the field on ``cube`` matching ``field_name``, or None."""
-    for m in cube.measures:
-        if m.name == field_name:
-            return m
-    for d in cube.dimensions:
-        if d.name == field_name:
-            return d
-    for td in cube.time_dimensions:
-        if td.name == field_name:
-            return td
-    for s in cube.segments:
-        if s.name == field_name:
-            return s
-    return None
-
-
-def _closest_match(name: str, candidates: Iterable[str]) -> str | None:
-    """Tiny typo-tolerance for the field-hide gate (no info leak — we
-    only suggest names from the visible set)."""
-    first: str | None = None
-    name_lower = name.lower()
-    for candidate in candidates:
-        if first is None:
-            first = candidate
-        if candidate.lower().startswith(name_lower[:3]):
-            return candidate
-    return first
 
 
 def _check_lifecycle(touched: list[Cube]) -> None:
@@ -1371,9 +1408,11 @@ def _check_lifecycle(touched: list[Cube]) -> None:
 
 
 def _check_required_filters(touched: list[Cube], q: SemanticQuery) -> None:
-    """Every ``Cube.required_filters`` must be referenced by a Filter
-    on the query — refuse early so the compiler doesn't have to emit
-    a query the cube author marked as unsafe-without-scope."""
+    """Require flat filters enforced by this query's owning backend.
+
+    A merge residual or a WHERE-tree reference is not a substitute for the
+    cube author's flat-filter scope contract.
+    """
     filter_dims = {f.dimension for f in q.filters}
     for cube in touched:
         for req in cube.required_filters:
@@ -1530,6 +1569,7 @@ class _CompileEnv:
         allow_unbounded_ungrouped: bool,
         plan: LogicalPlan | None = None,
         catalog_context: CatalogContext | None = None,
+        discovery_catalog: dict[str, Cube] | None = None,
     ) -> None:
         # ``plan`` — a prebuilt :class:`LogicalPlan` the env must *trust*
         # verbatim instead of re-lowering ``q`` itself.  ``compile_plan``
@@ -1545,8 +1585,25 @@ class _CompileEnv:
         # reconstructs it from the plan to guarantee that.
         self._prebuilt_plan = plan
         self.catalog_context = catalog_context
+        # Federation's private scalar projections retain predicate truth and
+        # owning-backend time buckets, never protected raw field values.
+        # These are compiler-owned synthetic dimensions, not user SQL inputs.
+        self.predicate_projections: dict[
+            str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+        ] = {}
+        # Physical scans use the declared source vocabulary, not synthetic
+        # fields introduced by federation above the source/UNION boundary.
+        self.physical_scan_catalog: dict[str, Cube] = {}
+        # Retain the trusted namespace only to recognize inactive qualifiers in
+        # discarded dependency SQL. Routing, resolution, and emission below use
+        # the authorized catalog, never this discovery-only reference.
+        self.discovery_catalog = catalog if discovery_catalog is None else discovery_catalog
         _validate_query_invariants(q, allow_unbounded_ungrouped=allow_unbounded_ungrouped)
         require_query_capabilities(q)
+
+        # Gate the original declarations before routing or resolution can expose
+        # protected names through a validation/type error or a view target.
+        catalog = visible_query_catalog(q, catalog, viewer, policy, views)
 
         # Rollup routing — check before resolution. When a rollup
         # covers the query, the plan→plan transform rewrites the
@@ -1558,7 +1615,8 @@ class _CompileEnv:
         # ``self.plan.scans``.  The picked name is surfaced on
         # ``CompiledQuery.applied_rollup``.
         self.applied_rollup: str | None = None
-        picked = None if plan is not None else pick_rollup(q, catalog)
+        logical_catalog = catalog
+        picked = None if plan is not None else pick_rollup(q, catalog, dialects=dialects)
         if picked is not None:
             rollup_cube, rollup = picked
             catalog = apply_rollup(catalog, rollup_cube, rollup)
@@ -1577,11 +1635,7 @@ class _CompileEnv:
         # Viewer-filtered view of the catalog: META reflection cubes must only
         # expose cubes the current viewer can see (SEMQL-META-REFLECTION-AUTH-BYPASS).
         # For an unauthed viewer (None) this equals the full catalog.
-        self.visible_catalog: dict[str, Cube] = (
-            {k: v for k, v in catalog.items() if viewer_sees(v, viewer, policy)}
-            if viewer is not None
-            else catalog
-        )
+        self.visible_catalog: dict[str, Cube] = catalog
         self.group_by_alias = group_by_alias
         self.having_alias = having_alias
         self.dialects = dialects
@@ -1610,6 +1664,13 @@ class _CompileEnv:
         # cubes the viewer can't access (SEMQL-RESOLVER-DIAGNOSTIC-HIDDEN-CATALOG-ENUMERATION).
         resolved = resolve_query_fields(q, self.visible_catalog, self.views_map)
         self.resolved_fields = resolved
+        # Rollup fields contain stored-column SQL, not logical input semantics
+        # (notably COUNT(*)). Keep their original declarations for analysis.
+        self.analysis_fields = (
+            resolve_query_fields(q, logical_catalog, self.views_map)
+            if picked is not None
+            else resolved
+        )
         self.measure_fields = resolved.measure_fields
         self.dim_fields = resolved.dim_fields
         self.time_cube = resolved.time_cube
@@ -1639,7 +1700,6 @@ class _CompileEnv:
 
         _check_lifecycle(self.touched)
         _check_viewer_authorization(self.touched, viewer, policy)
-        _check_field_visibility(q, catalog, viewer, self.views_map)
         _check_required_filters(self.touched, q)
         _check_alias_uniqueness(self.touched)
 
@@ -1720,15 +1780,14 @@ class _CompileEnv:
                 self.applied_rollup = rollup.name
                 self.plan = rollup_plan
 
-        # Time-partitioned source routing (#48). For each cube in the
-        # join graph that declares ``physical_sources``, intersect
-        # the plan's ``time_window.range`` with each source's range
-        # and stash the matched names. ``_from_clause_stage`` reads
-        # this to dispatch the partitioned emit path.
+        # Route the canonical owning axis through every effective period.
+        # CompareSplit supplies both ranges; each inner SELECT still applies
+        # its own ordinary time bounds above the retained source union.
+        # ``_from_clause_stage`` dispatches from these matched names.
         for s in self.plan.scans:
             c = s.cube
             if c.physical_sources:
-                matched = select_physical_sources(c, self.plan.time_window)
+                matched = _logical_mod.physical_sources_for_plan(self.plan, c)
                 self.physical_sources_matched[c.name] = tuple(s.name for s in matched)
 
         # Derive the join-graph view from the plan. The plan's
@@ -1771,13 +1830,17 @@ class _CompileEnv:
         self.cube_aliases: dict[str, str] = {c.name: c.alias for c in self.cubes_in_from}
         self.strategy = dialect_for(self.dialect, dialects)
         self.sqlglot_dialect = sqlglot_dialect_for(self.dialect)
+        self._exact_clickhouse_integers = (
+            self.dialect is Dialect.CLICKHOUSE
+            and uses_builtin_clickhouse_placeholder(self.strategy)
+        )
 
-        # Param binder state. Memoise ``(value, dim_type) → placeholder``
+        # Param binder state. Memoise ``(value, dim_type, type) → placeholder``
         # so a filter value referenced in both compare-mode CTEs binds
         # once — the database round-trip stays cheap and the planner's
         # intent (one filter, one bound value) is preserved.
         self.params: dict[str, Any] = {}
-        self._binds: dict[tuple[Any, str], str] = {}
+        self._binds: dict[tuple[Any, str, type[Any]], str] = {}
         self._logical_binding_types: dict[str, str] = {}
 
         # Output-column allocation. Collision-prefix any name that
@@ -1789,30 +1852,69 @@ class _CompileEnv:
             [d.name for _, d in self.dim_fields],
             [m.name for _, m in self.measure_fields],
         )
-        self.dim_col_names: list[str] = [self._col_name(c, d.name) for c, d in self.dim_fields]
+        self.dim_col_names: list[str] = [
+            self.base_column_name(c, d.name) for c, d in self.dim_fields
+        ]
         self.measure_col_names: list[str] = [
-            self._col_name(c, m.name) for c, m in self.measure_fields
+            self.base_column_name(c, m.name) for c, m in self.measure_fields
         ]
         # Alias placeholder — populated after the time-block below,
         # once ``self.time_col_name`` is set.
         self.alias_map: dict[str, str] = {}
+        self.resolved_output_order: tuple[tuple[str, str], ...] | None = None
+        self.resolved_rank_outputs: dict[str, str] | None = None
+        self.resolved_having_outputs: dict[str, str] | None = None
 
         # Time-block: read granularity from the plan, not the spec tree.
         # The plan's ``time_window`` is the lowered representation of
         # ``q.time_dimension`` — same value, single source of truth.
         plan_time_window = self.plan.time_window
         self.has_time_breakdown: bool = (
-            self.time_cube is not None
-            and self.time_dim is not None
-            and plan_time_window is not None
-            and plan_time_window.granularity is not None
+            self.plan.aggregate is not None and self.plan.aggregate.time is not None
         )
         self.time_col_name: str | None = None
         if self.has_time_breakdown:
             assert self.time_dim is not None and plan_time_window is not None
             granularity = plan_time_window.granularity
             assert granularity is not None
-            self.time_col_name = f"{self.time_dim.name}_{granularity}"
+            self.time_col_name = next(
+                col.alias for col in self.plan.project.columns if col.kind == "time"
+            )
+
+        # Declaration references and output coordinates are different axes:
+        # a view may expose users.id as public.name without selecting users.name.
+        self.selected_output_columns: dict[str, str] = {}
+        self.selected_declaration_columns: dict[tuple[str, str, str], str] = {}
+        selected_fields: Iterable[tuple[Cube, Dimension | Measure]] = chain(
+            self.dim_fields, self.measure_fields
+        )
+        for ref, pair, col_name in zip(
+            [*q.dimensions, *q.measures],
+            selected_fields,
+            [*self.dim_col_names, *self.measure_col_names],
+            strict=True,
+        ):
+            declaration_cube, declaration = resolved.view_declarations.get(ref, pair)
+            self.selected_declaration_columns[
+                (declaration_cube.name, declaration.name, declaration.kind)
+            ] = col_name
+            self.selected_output_columns[f"{declaration_cube.name}.{declaration.name}"] = col_name
+            self.selected_output_columns[ref] = col_name
+            if isinstance(declaration, Dimension):
+                for synonym in declaration.aliases:
+                    if field_reference_matches(synonym, declaration_cube, declaration):
+                        self.selected_output_columns[f"{declaration_cube.name}.{synonym}"] = (
+                            col_name
+                        )
+        if self.time_col_name is not None and q.time_dimension is not None:
+            assert self.time_cube is not None and self.time_dim is not None
+            self.selected_output_columns[f"{self.time_cube.name}.{self.time_dim.name}"] = (
+                self.time_col_name
+            )
+            self.selected_output_columns[q.time_dimension.dimension] = self.time_col_name
+        self.explicit_alias_columns: dict[str, str] = {}
+        self.explicit_alias_declarations: dict[str, tuple[str, str, str]] = {}
+        self.projection_aliases: dict[tuple[str, str, str], str] = {}
 
         # Output column aliases. Validate every alias (resolves
         # to a declared field; key doesn't collide with an existing
@@ -1827,44 +1929,99 @@ class _CompileEnv:
             for alias_key, alias_ref in q.aliases.items():
                 # Resolve the alias target; reject unknown fields.
                 try:
-                    ref_cube, ref_field = _resolve_field(alias_ref, catalog)
+                    ref_cube, ref_field = resolve_field_declaration(
+                        alias_ref, catalog, self.views_map
+                    )
                 except CompileError:
                     raise CompileError(
                         f"aliases[{alias_key!r}] = {alias_ref!r}: "
                         f"field does not exist on any touched cube."
                     ) from None
+                except ResolveError as exc:
+                    raise CompileError(f"aliases[{alias_key!r}] = {alias_ref!r}: {exc}") from None
                 # Reject collisions with existing output column names.
                 if alias_key in existing_cols:
                     raise CompileError(
                         f"aliases[{alias_key!r}]: alias key collides with "
                         f"an existing output column. Pick a distinct name."
                     )
-                # The original col_name for this field is what
-                # projection emits; we substitute the alias key in
-                # its place. ``_col_name`` returns either the bare
-                # name or ``{cube}_{name}`` for collisions.
-                original_col = self._col_name(ref_cube, ref_field.name)
+                # Bind the declaration to its selected coordinate, not to a
+                # same-spelled local view label or another cube's output.
+                declaration_identity = (ref_cube.name, ref_field.name, ref_field.kind)
+                original_col = (
+                    self.selected_declaration_columns.get(declaration_identity)
+                    if isinstance(ref_field, (Measure, Dimension))
+                    else None
+                )
                 # If the alias target is a measure / dim that's
                 # already in the query, replace its column name with
                 # the alias key. If the target is a measure / dim
                 # NOT in the query, we'd need to add it — out of
                 # scope (keep the contract simple: aliases
                 # only re-label already-selected fields).
-                if original_col not in existing_cols:
+                if original_col is None:
                     raise CompileError(
                         f"aliases[{alias_key!r}] = {alias_ref!r}: target "
                         "field is not selected in this query. Aliases "
                         "re-label existing outputs only."
                     )
+                self.explicit_alias_columns[alias_key] = original_col
+                self.explicit_alias_declarations[alias_key] = declaration_identity
+                self.projection_aliases[declaration_identity] = alias_key
                 self.alias_map[original_col] = alias_key
                 existing_cols.add(alias_key)
+
+            # Bind the native Project to the same last-alias-wins coordinates
+            # used by emission. Canonical ColumnRef identities stay unchanged;
+            # a prebuilt plan is copied, never mutated.
+            if q.compare is not None:
+                # Comparison coordinates bind declarations and roles, never
+                # a shared public base label. Already-transformed host aliases
+                # remain Project-authoritative.
+                comparison_columns: list[ColumnRef] = []
+                for col in self.plan.project.columns:
+                    column_identity = _projection_identity(col)
+                    project_alias = self.projection_aliases.get(column_identity)
+                    if (
+                        project_alias is not None
+                        and project_alias != col.alias
+                        and col.alias == self.selected_declaration_columns.get(column_identity)
+                    ):
+                        col = _dc_replace(col, alias=project_alias)
+                    comparison_columns.append(col)
+                self.plan = _dc_replace(
+                    self.plan,
+                    project=_dc_replace(self.plan.project, columns=comparison_columns),
+                )
+            elif any(col.alias in self.alias_map for col in self.plan.project.columns):
+                self.plan = _dc_replace(
+                    self.plan,
+                    project=_dc_replace(
+                        self.plan.project,
+                        columns=[
+                            _dc_replace(col, alias=self.alias_map[col.alias])
+                            if col.alias in self.alias_map
+                            else col
+                            for col in self.plan.project.columns
+                        ],
+                    ),
+                )
 
     # ------------------------------------------------------------------
     # Helpers — were inline closures inside ``compile_query`` before.
     # ------------------------------------------------------------------
 
-    def _col_name(self, cube: Cube, field_name: str) -> str:
+    def base_column_name(self, cube: Cube, field_name: str) -> str:
         return output_alias(cube.name, field_name, self._collisions)
+
+    def output_coordinate(self, ref: str) -> str:
+        """Resolve selected declarations and explicit aliases to actual outputs."""
+        original = (
+            self.explicit_alias_columns[ref]
+            if ref in self.q.aliases
+            else self.selected_output_columns.get(ref, ref)
+        )
+        return self.alias_map.get(original, original)
 
     def field_is_masked(self, field: Measure | Dimension | TimeDimension) -> bool:
         """Mask gate — viewer has any role in ``field.mask_roles``.
@@ -1874,17 +2031,7 @@ class _CompileEnv:
         If we got here, the viewer has the required role; we just
         check whether they also have a mask role.
         """
-        if self.viewer is None:
-            return False
-        # ``TimeDimension`` doesn't carry ``mask_roles`` — only
-        # ``Measure`` and ``Dimension`` do.  Return early for the
-        # time-dim case (the projection's ``kind="time"`` branch
-        # passes the source ``TimeDimension`` through here so the
-        # bucketed column participates in the same mask check).
-        mask_roles = getattr(field, "mask_roles", None)
-        if not mask_roles:
-            return False
-        return any(r in self.viewer.roles for r in mask_roles)
+        return field_is_masked(field, self.viewer)
 
     def masked_field_expr(
         self,
@@ -1914,34 +2061,79 @@ class _CompileEnv:
         from sqlglot import exp
 
         if isinstance(field, Measure):
-            storage = _infer_measure_storage_type(field.agg)
+            storage = infer_measure_storage_type(field.agg)
         else:
             storage = field.type
-        return exp.Cast(this=exp.Null(), to=exp.DataType.build(storage))
+        # Logical ``number`` is intentionally broad. A generated NULL has no
+        # source precision to preserve, so give drivers a concrete physical
+        # type rather than unconstrained numeric with no materializable schema.
+        physical_type = "double" if storage == "number" else storage
+        return exp.Cast(this=exp.Null(), to=exp.DataType.build(physical_type))
 
     def bind(self, value: Any, dim_type: str) -> exp.Placeholder:  # noqa: ANN401
-        """Allocate (or reuse) a parameter placeholder for ``value``."""
-        key = (value, dim_type)
-        if key in self._binds:
-            return self.strategy.placeholder(self._binds[key], dim_type)
-        name = f"p{len(self.params)}"
-        self.params[name] = value
-        self._binds[key] = name
-        self._logical_binding_types[name] = dim_type
-        return self.strategy.placeholder(name, dim_type)
+        """Allocate (or reuse) a parameter, preserving exact CH integers."""
+        if (
+            self._exact_clickhouse_integers
+            and dim_type == "number"
+            and isinstance(value, Decimal)
+            and value == value.to_integral_value()
+        ):
+            # Compare compact Decimal exponents before expanding an integer.
+            # A finite value such as 1e1000000000 must refuse without allocating
+            # an enormous Python int merely to discover that it is out of range.
+            if not -(1 << 255) <= value < (1 << 256):
+                raise CompileError(
+                    "Numeric filter integer exceeds ClickHouse's exact Int256/UInt256 "
+                    "parameter range."
+                )
+            value = int(value)
+        # Python equates int/float values, but their driver types need not
+        # have the same comparison semantics against an integer source.
+        key = (value, dim_type, type(cast(object, value)))
+        name = self._binds.get(key)
+        if name is None:
+            name = f"p{len(self.params)}"
+            self.params[name] = value
+            self._binds[key] = name
+            self._logical_binding_types[name] = dim_type
+        placeholder = self.strategy.placeholder(name, dim_type)
+        bound = self.params[name]
+        if (
+            self._exact_clickhouse_integers
+            and dim_type == "number"
+            and isinstance(bound, int)
+            and not isinstance(bound, bool)
+        ):
+            # Float64 cannot carry every integer beyond 2**53. The physical
+            # field can be Int64/UInt64 (or wider), so choose an exact driver
+            # type from the value, not the logical field's generic "number".
+            # Reused binds retain one driver type at every SQL occurrence.
+            if -(1 << 63) <= bound < (1 << 63):
+                driver_type = "Int64"
+            elif 0 <= bound < (1 << 64):
+                driver_type = "UInt64"
+            elif -(1 << 255) <= bound < (1 << 255):
+                driver_type = "Int256"
+            elif 0 <= bound < (1 << 256):
+                driver_type = "UInt256"
+            else:
+                raise CompileError(
+                    "Numeric filter integer exceeds ClickHouse's exact Int256/UInt256 "
+                    "parameter range."
+                )
+            placeholder.set("kind", driver_type)
+        return placeholder
 
     def resolve_in_ctx(self, sql: str) -> str:
         """Apply ``{alias}`` / ``{ctx.X}`` substitution to a raw SQL fragment."""
-        return _resolve_sql(sql, self.cube_aliases, self.ctx)
+        return resolve_sql(sql, self.cube_aliases, self.ctx)
 
     def parse(self, sql: str) -> exp.Expression:
         """Resolve + parse a SQL fragment in the env's dialect."""
         return _parse_fragment(self.resolve_in_ctx(sql), self.sqlglot_dialect)
 
     def _resolve_security_sql(self, cube: Cube, raw: str) -> str:
-        """Substitute ``{alias}`` and ``{ctx.X}`` in a ``security_sql``
-        fragment; ``{ctx.X}`` values bind as parameters so they never
-        appear as SQL literals."""
+        """Resolve aliases and bind security/scope context values."""
         resolved = self.resolve_in_ctx(raw)
 
         def _ctx_repl(m: re.Match[str]) -> str:
@@ -1956,7 +2148,7 @@ class _CompileEnv:
                 dialect=self.sqlglot_dialect, normalize_functions=False
             )
 
-        return _CTX_PLACEHOLDER_RE.sub(_ctx_repl, resolved)
+        return CONTEXT_PLACEHOLDER_RE.sub(_ctx_repl, resolved)
 
     def _resolve_tenant_value(self, cube: Cube, col: str) -> str:
         """Resolve the bind value for a discriminator tenancy column.
@@ -1983,9 +2175,10 @@ class _CompileEnv:
     def wrap_for_tenancy(self, cube: Cube, source: exp.Expression) -> exp.Expression:
         """Wrap a cube's FROM source in an isolation subquery.
 
-        Tenancy + ``security_sql`` + ScopeFn-injected predicates AND
-        compose *inside* the alias the outer query sees so a malformed
-        outer ``OR`` can't smuggle in rows the policy excludes."""
+        Tenancy + ``security_sql`` + ScopeFn predicates AND-compose inside
+        the alias: outer OR cannot add excluded rows to the returned bag.
+        This ordinary subquery is not a portable security barrier against
+        backend expression evaluation/reordering; catalog SQL is trusted."""
         predicates: list[exp.Expression] = []
 
         if cube.tenancy == "discriminator":
@@ -2039,7 +2232,8 @@ class _CompileEnv:
                     )
                     predicates.append(
                         _parse_fragment(
-                            self._resolve_security_sql(cube, pred.sql), self.sqlglot_dialect
+                            self._resolve_security_sql(cube, pred.sql),
+                            self.sqlglot_dialect,
                         )
                     )
 
@@ -2118,38 +2312,71 @@ class _CompileEnv:
             agg: exp.Expression = self.strategy.emit_percentile(q_val, inner)
         else:
             agg = (
-                exp.Sum(this=inner)
+                exp.Coalesce(
+                    this=exp.Sum(this=inner),
+                    expressions=[exp.Literal.number(0)],
+                )
                 if self.applied_rollup is not None and m.agg == "count"
                 else _agg_node(m, inner)
             )
-        if m.filter:
+        # A rollup stores the already-filtered aggregate state. Its catalog
+        # measure predicate must not be applied again to stored output columns.
+        if m.filter and self.applied_rollup is None:
             agg = exp.Filter(
                 this=agg,
                 expression=exp.Where(this=self.parse(m.filter)),
             )
         return agg
 
-    def build_inner(self, time_range: tuple[str, str], *, apply_aliases: bool = True) -> exp.Select:
+    def projected_measure_expr(self, cube: Cube, measure: Measure, col_name: str) -> exp.Expression:
+        """Keep the grouping operator even when its only output is masked.
+
+        MAX over a typed NULL is an input-free aggregate carrier: it preserves
+        global and grouped cardinality without reading the protected expression.
+        Custom constants are applied after that carrier, including on empty
+        input; aggregating the custom constant itself would lose that identity.
+        """
+        if not self.field_is_masked(measure):
+            return self.build_measure_expr(cube, measure)
+        mask = self.masked_field_expr(measure, exp.Null(), col_name)
+        if self.plan.aggregate is None:
+            return mask
+        if measure.mask_value is None:
+            return exp.Max(this=mask)
+        null = exp.Cast(this=exp.Null(), to=exp.DataType.build("text"))
+        return exp.Coalesce(this=exp.Max(this=null), expressions=[mask])
+
+    def effective_time_range(self, time_range: tuple[str, str]) -> tuple[str, str]:
+        """Normalize one effective DATE window for every emission consumer."""
+        if self.time_dim is None or self.time_dim.type != "date":
+            return time_range
+        return (_date_window_endpoint(time_range[0]), _date_window_endpoint(time_range[1]))
+
+    def build_inner(
+        self,
+        time_range: tuple[str, str],
+        *,
+        private_columns: tuple[str, ...] | None = None,
+    ) -> exp.Select:
         """Build the inner aggregating Select.
 
         Filter values bind via ``self.bind`` so they dedupe across the
         current / prior compare-mode CTEs; only the per-CTE time-window
-        binds differ.
+        binds differ. ``time_range`` is the effective range normalized once
+        by the caller, shared with any outer time-spine emission.
 
-        ``apply_aliases`` projects output columns under the user's SELECT
-        alias (``SUM(amount) AS rev``). Compare mode passes ``False``: its
-        CTEs must project the *canonical* column names because the outer
-        FULL OUTER JOIN references them as ``<measure>_current`` etc. —
-        aliasing the CTE column would leave the outer refs dangling.
+        Comparison periods supply a private coordinate for every Project
+        column. Their grouping keys remain unmasked until period matching;
+        public aliases and masks are applied only by the outer projection.
 
         Orchestrates four named stages so each emission concern is a
         named method a reader can navigate to: FROM clause →
         projection → WHERE predicates → GROUP BY."""
         sel = exp.Select()
         sel = self._from_clause_stage(sel)
-        sel = self._projection_stage(sel, apply_aliases=apply_aliases)
+        sel = self._projection_stage(sel, private_columns=private_columns)
         sel = self._predicate_stage(sel, time_range)
-        sel = self._group_by_stage(sel)
+        sel = self._group_by_stage(sel, use_aliases=self.group_by_alias and private_columns is None)
         return sel
 
     # ------------------------------------------------------------------
@@ -2182,14 +2409,7 @@ class _CompileEnv:
         root = plan_scans[0].cube
 
         if root.physical_sources:
-            matched = self._matched_physical_sources_for(root)
-            # Query range outside every source — emit a
-            # zero-row subquery aliased to the cube's alias.
-            # The outer query's predicates still apply, so the
-            # result is empty by construction.
-            source: exp.Expression = (
-                emit_physical_sources(root, matched) if matched else _empty_source_for(root)
-            )
+            source: exp.Expression = self._physical_source_for(root)
         else:
             source = self.strategy.emit_source(root, self.visible_catalog, self.resolve_in_ctx)
         sel = sel.from_(self.wrap_for_tenancy(root, source), copy=False)
@@ -2198,10 +2418,7 @@ class _CompileEnv:
             j = plan_join.model
             tgt_dialect = dialect_for(tgt.dialect, self.dialects)
             if tgt.physical_sources:
-                matched_t = self._matched_physical_sources_for(tgt)
-                target_source: exp.Expression = (
-                    emit_physical_sources(tgt, matched_t) if matched_t else _empty_source_for(tgt)
-                )
+                target_source: exp.Expression = self._physical_source_for(tgt)
             else:
                 target_source = tgt_dialect.emit_source(
                     tgt, self.visible_catalog, self.resolve_in_ctx
@@ -2213,6 +2430,60 @@ class _CompileEnv:
                 copy=False,
             )
         return sel
+
+    def _physical_source_for(self, cube: Cube) -> exp.Subquery:
+        """Resolve source dependencies without changing active join resolution."""
+        physical_cube = self.physical_scan_catalog.get(cube.name, cube)
+        matched = self._matched_physical_sources_for(cube)
+        # Inactive cubes may share aliases with this source. Give their names
+        # nonlocal discovery-only qualifiers instead of impersonating a local
+        # column. Active aliases and identifier context keep normal precedence.
+        # A fragment's execution catalog omits other backends. Native catalog
+        # authorization also removes denied cubes. Only discarded dependency
+        # discovery may recognize those names; no fields or scopes are resolved.
+        discovery_catalog = self.discovery_catalog
+        precedence = {*self.cube_aliases, *self.cube_aliases.values(), *self.ctx}
+        reserved = {
+            key.casefold()
+            for key in chain(
+                precedence, discovery_catalog, (known.alias for known in discovery_catalog.values())
+            )
+        }
+        aliases: dict[str, str] = {}
+        for index, (name, known) in enumerate(discovery_catalog.items()):
+            if name in self.cube_aliases:
+                continue
+            qualifier = f"_semql_foreign_{index}"
+            while qualifier.casefold() in reserved:
+                qualifier += "_"
+            reserved.add(qualifier.casefold())
+            for key in (name, known.alias):
+                if key not in precedence:
+                    aliases[key] = qualifier
+        aliases.update(self.cube_aliases)
+
+        def resolve_dependency_sql(sql: str) -> str:
+            return resolve_sql(sql, aliases, self.ctx, diagnostic_aliases=self.cube_aliases)
+
+        def resolve_table_sql(sql: str) -> str:
+            # Physical table templates contain identifier-context slots, not
+            # semantic cube references. Even active aliases cannot supply or
+            # override the tenant schema.
+            return resolve_sql(sql, {}, self.ctx)
+
+        if matched:
+            return emit_physical_sources(
+                physical_cube,
+                matched,
+                resolve_table_sql,
+                resolve_dependency_sql=resolve_dependency_sql,
+            )
+        # Retain the mapped schema even when routing admits no source rows.
+        return _empty_source_for(
+            physical_cube,
+            resolve_table_sql,
+            resolve_dependency_sql=resolve_dependency_sql,
+        )
 
     def _matched_physical_sources_for(self, cube: Cube) -> list[TimePartitionedSource]:
         """Return the list of ``TimePartitionedSource`` objects that
@@ -2235,38 +2506,54 @@ class _CompileEnv:
                 out.extend(self.physical_sources_matched.get(cube.name, ()))
         return tuple(out)
 
-    def _projection_stage(self, sel: exp.Select, *, apply_aliases: bool = True) -> exp.Select:
+    def _time_bucket_expr(
+        self, cube: Cube, field: TimeDimension, granularity: str
+    ) -> exp.Expression:
+        value = self.parse(field.sql)
+        if field.type == "date":
+            return calendar_time_bucket(self.strategy, granularity, value, cube.week_start)
+        return self.strategy.trunc(
+            granularity,
+            value,
+            cube.timezone,
+            week_start=cube.week_start,
+        )
+
+    def dimension_expr(self, cube: Cube, field: Dimension) -> exp.Expression:
+        projection = self.predicate_projections.get(f"{cube.name}.{field.name}")
+        if projection is not None:
+            predicate, source = projection
+            if isinstance(predicate, TimeWindow):
+                assert isinstance(source, TimeDimension)
+                assert predicate.granularity is not None
+                return self._time_bucket_expr(cube, source, predicate.granularity)
+            return self.filter_term(predicate, source)
+        return self.parse(field.sql)
+
+    def _projection_stage(
+        self,
+        sel: exp.Select,
+        *,
+        private_columns: tuple[str, ...] | None = None,
+    ) -> exp.Select:
         """Emit the SELECT list. Source: ``self.plan.project.columns`` —
         one ``ColumnRef`` per output column, carrying the resolved
         field object (``Measure`` / ``Dimension`` / ``TimeDimension``)
         and the alias.
 
-        ``apply_aliases=False`` (compare mode) projects canonical column
-        names, ignoring the user's SELECT alias — see ``build_inner``.
-
-        The legacy projection-derived slots on the env survive for
-        callers (e.g. ``_apply_mask_metadata``) but emission here
-        never reads them — the plan is the single source of truth
-        for the projection.
+        Comparison CTEs use their allocated private columns; ordinary
+        projections use Project aliases. Project remains authoritative for
+        both field expressions and their restored authorization policy.
         """
-        # Cache the lookup so we don't re-walk the ColumnRef list
-        # per column.  The same dim/measure field list still drives
-        # the collision-prefix table populated at env-init.
-        col_by_name: dict[str, str] = {}
-        for col_name in self.dim_col_names:
-            col_by_name[col_name] = "dimension"
-        for col_name in self.measure_col_names:
-            col_by_name[col_name] = "measure"
-        if self.time_col_name is not None:
-            col_by_name[self.time_col_name] = "time"
-
         measure_count = 0
-        for col in self.plan.project.columns:
+        for index, col in enumerate(self.plan.project.columns):
             col_name = col.alias
-            out_name = self.alias_map.get(col_name, col_name) if apply_aliases else col_name
+            out_name = private_columns[index] if private_columns is not None else col_name
             if col.kind == "dimension":
                 assert col.field is not None and isinstance(col.field, Dimension)
-                expr = self.masked_field_expr(col.field, self.parse(col.field.sql), col_name)
+                expr = self.dimension_expr(col.cube, col.field)
+                if private_columns is None:
+                    expr = self.masked_field_expr(col.field, expr, col_name)
             elif col.kind == "time":
                 assert col.field is not None and isinstance(col.field, TimeDimension)
                 assert self.plan.aggregate is not None
@@ -2275,27 +2562,13 @@ class _CompileEnv:
                 assert granularity is not None
                 expr = self.masked_field_expr(
                     col.field,
-                    self.strategy.trunc(
-                        granularity,
-                        self.parse(col.field.sql),
-                        # A date has no zone to shift into; only timestamps
-                        # get the cube's timezone applied.
-                        self.plan.aggregate.time.cube.timezone
-                        if col.field.type != "date"
-                        else None,
-                        week_start=self.plan.aggregate.time.cube.week_start,
-                    ),
+                    self._time_bucket_expr(self.plan.aggregate.time.cube, col.field, granularity),
                     col_name,
                 )
-            elif col.kind == "measure":
-                assert col.field is not None and isinstance(col.field, Measure)
+            elif isinstance(col.field, Measure):
                 measure_count += 1
-                # ``build_measure_expr`` needs (cube, measure) — both
-                # are on the ColumnRef.
-                expr = self.masked_field_expr(
-                    col.field, self.build_measure_expr(col.cube, col.field), col_name
-                )
-            else:  # "computed" — derived / inline measure, deferred to ``_emit_simple_query``
+                expr = self.projected_measure_expr(col.cube, col.field, col_name)
+            else:  # Synthetic inline output, deferred to ``_emit_simple_query``.
                 continue
             sel = sel.select(exp.alias_(expr, out_name, copy=False), copy=False)
 
@@ -2314,10 +2587,12 @@ class _CompileEnv:
         and ``q.where``), named segments, and the time-window range
         bounds.
 
-        The plan's ``Predicate`` nodes are the single source of truth
-        for the user-supplied predicates — read from there so any
-        plan-level transform (CNF, pushdown) is reflected in
-        emission without a separate code path.
+        Request predicates stay at post-join, pre-aggregation WHERE, even
+        when CNF exposes independent conjuncts. A nullable right-side WHERE
+        predicate must not be absorbed into LEFT JOIN ON or its source:
+        either changes which unmatched rows survive. HAVING remains after
+        aggregation; authorization stays inside each owning cube source.
+        Read transformed predicates from the plan, not a second spec path.
         """
         where_terms: list[exp.Expression] = []
 
@@ -2332,18 +2607,16 @@ class _CompileEnv:
             where_terms.append(self.parse(segment.sql))
 
         if self.time_dim is not None:
-            where_terms.append(
-                exp.GTE(
-                    this=self.parse(self.time_dim.sql),
-                    expression=self.bind(time_range[0], "time"),
+            coordinate = self.parse(self.time_dim.sql)
+            if self.time_dim.type == "date":
+                coordinate, start_bound, end_bound = date_window_coordinates(
+                    self.strategy, coordinate, time_range, self.bind
                 )
-            )
-            where_terms.append(
-                exp.LT(
-                    this=self.parse(self.time_dim.sql),
-                    expression=self.bind(time_range[1], "time"),
-                )
-            )
+            else:
+                start_bound = bind_time_window_endpoint(self.strategy, time_range[0], self.bind)
+                end_bound = bind_time_window_endpoint(self.strategy, time_range[1], self.bind)
+            where_terms.append(exp.GTE(this=coordinate.copy(), expression=start_bound))
+            where_terms.append(exp.LT(this=coordinate, expression=end_bound))
 
         if where_terms:
             sel = sel.where(*where_terms, copy=False)
@@ -2411,7 +2684,7 @@ class _CompileEnv:
             fld_type = "string"
         return _filter_node(f, fld_node, fld_type, self.strategy, self.bind)
 
-    def _group_by_stage(self, sel: exp.Select) -> exp.Select:
+    def _group_by_stage(self, sel: exp.Select, *, use_aliases: bool) -> exp.Select:
         """Emit GROUP BY from the plan's ``Aggregate`` node.
 
         ``plan.aggregate is None`` is the row-listing case (no
@@ -2435,18 +2708,32 @@ class _CompileEnv:
         dim_idx = 0
         for col in self.plan.project.columns:
             if col.kind == "dimension":
-                if self.group_by_alias:
+                assert isinstance(col.field, Dimension)
+                if (
+                    use_aliases
+                    and col.input_ref is None
+                    and col.alias == self.dim_col_names[dim_idx]
+                    and not self.field_is_masked(col.field)
+                ):
                     sel = sel.group_by(exp.column(self.dim_col_names[dim_idx]), copy=False)
                 else:
-                    assert col.field is not None
-                    sel = sel.group_by(self.parse(col.field.sql), copy=False)
+                    # View labels can shadow source names. Repeat the raw
+                    # expression, disambiguating only literal ordinal keys.
+                    sel = sel.group_by(
+                        grouping_coordinate(
+                            self.strategy,
+                            dim_idx + 1,
+                            self.dimension_expr(col.cube, col.field),
+                        ),
+                        copy=False,
+                    )
                 dim_idx += 1
 
         if aggregate.time is not None and self.time_col_name is not None:
             assert self.plan.time_window is not None
             granularity = self.plan.time_window.granularity
             assert granularity is not None
-            if self.group_by_alias:
+            if use_aliases:
                 sel = sel.group_by(exp.column(self.time_col_name), copy=False)
             else:
                 # Find the time-dim field for the trunc source.
@@ -2459,20 +2746,9 @@ class _CompileEnv:
                     None,
                 )
                 if td is not None:
-                    # A date has no zone to shift into; only timestamps get
-                    # the cube's timezone applied.
-                    tz = (
-                        None
-                        if isinstance(td, TimeDimension) and td.type == "date"
-                        else aggregate.time.cube.timezone
-                    )
+                    assert isinstance(td, TimeDimension)
                     sel = sel.group_by(
-                        self.strategy.trunc(
-                            granularity,
-                            self.parse(td.sql),
-                            tz,
-                            week_start=aggregate.time.cube.week_start,
-                        ),
+                        self._time_bucket_expr(aggregate.time.cube, td, granularity),
                         copy=False,
                     )
         return sel
@@ -2506,13 +2782,19 @@ class _CompileEnv:
             analysis=build_analysis(
                 self.q,
                 self.plan,
-                self.resolved_fields,
+                self.analysis_fields,
                 self.catalog_context,
                 viewer_roles=frozenset(self.viewer.roles) if self.viewer else frozenset(),
                 effective_scope_refs=tuple(sorted(self.effective_scope_refs)),
                 evaluated_scopes=tuple(sorted(self.evaluated_scopes)),
                 applied_rollup=result.applied_rollup,
                 physical_sources_hit=result.physical_sources_hit,
+                _resolved_output_order=self.resolved_output_order,
+                _resolved_rank_outputs=self.resolved_rank_outputs,
+                _resolved_having_outputs=self.resolved_having_outputs,
+                _resolved_project_aliases={
+                    _projection_identity(col): col.alias for col in self.plan.project.columns
+                },
                 scope_coverage=(
                     "not_established"
                     if self.viewer is not None
@@ -2573,10 +2855,22 @@ def _resolve_compare_outer_ref(
     *,
     what: str,
     measure_aliases: dict[str, str] | None = None,
+    dimension_refs: dict[str, set[str]] | None = None,
+    dimension_aliases: dict[str, str] | None = None,
 ) -> str:
     """Resolve canonical or aliased compare output references."""
+    if dimension_aliases is not None and ref in dimension_aliases:
+        return dimension_aliases[ref]
     if ref in outer_columns:
         return ref
+    candidates = dimension_refs.get(ref) if dimension_refs is not None else None
+    if candidates:
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        raise CompileError(
+            f"{what} {ref!r}: ambiguous comparison dimension reference. "
+            f"Use a qualified field or an output alias from {sorted(candidates)}."
+        )
     if ref.startswith("compare.") and ref.count(".") == 2:
         _, measure_name, facet = ref.split(".", 2)
         if facet not in _COMPARE_FACETS:
@@ -2585,7 +2879,11 @@ def _resolve_compare_outer_ref(
                 f"Supported: {', '.join(_COMPARE_FACETS)}."
             )
         aliases = measure_aliases or {}
-        if measure_name not in measure_col_names and measure_name not in aliases.values():
+        if (
+            measure_name not in measure_col_names
+            and measure_name not in aliases
+            and measure_name not in aliases.values()
+        ):
             raise CompileError(
                 f"{what} {ref!r}: measure {measure_name!r} is not in this "
                 f"query's measures. Add it to ``measures`` or pick from "
@@ -2600,90 +2898,199 @@ def _resolve_compare_outer_ref(
 
 
 def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
-    """Compose the current/prior FULL OUTER JOIN compare-mode output.
-
-    Two CTEs (``current`` / ``prior``) wrap the same inner select with
-    different time ranges; the outer SELECT COALESCEs the dim columns,
-    projects per-measure ``<col>_current`` / ``<col>_prior`` /
-    ``<col>_delta`` / ``<col>_pct_change``, and joins on every
-    grouping column. ``pct_change`` guards divide-by-zero via
-    ``CASE WHEN prior > 0 THEN ... END``.
-    """
+    """Match period populations privately, then expose Project-owned outputs."""
     q = env.q
-    dim_col_names = env.dim_col_names
-    measure_col_names = env.measure_col_names
-    time_col_name = env.time_col_name
-
-    # Ranges come from the plan's CompareSplit — the single place the
-    # prior-range math runs (``to_logical_plan``). The emitter trusts the
-    # plan rather than recomputing from ``q.compare``: the math
-    # used to be computed twice and the plan node was write-only.
     assert env.plan.compare is not None
-    current_range = env.plan.compare.current_range
-    prior_range = env.plan.compare.prior_range
 
-    # CTEs project canonical column names — the outer query references them
-    # as ``<measure>_current`` / ``<measure>_prior`` / …, so a user SELECT
-    # alias on the inner column would leave those outer refs dangling.
-    current_inner = env.build_inner(current_range, apply_aliases=False)
-    prior_inner = env.build_inner(prior_range, apply_aliases=False)
+    # Project is authoritative for declaration, role, physical expression and
+    # public alias. Every period column also gets an independent private name.
+    used_names = {
+        *env.selected_declaration_columns.values(),
+        *(projection.alias for projection in env.plan.project.columns),
+    }
+    private_columns = tuple(
+        _unique_sql_alias(f"_semql_compare_column_{index}", used_names)
+        for index, _projection in enumerate(env.plan.project.columns)
+    )
+    coordinates: dict[tuple[str, str, str], tuple[ColumnRef, str]] = {}
+    dimension_coordinates: list[tuple[ColumnRef, str]] = []
+    measure_coordinates: list[tuple[ColumnRef, str]] = []
+    time_coordinate: tuple[ColumnRef, str] | None = None
+    for projection, private_name in zip(env.plan.project.columns, private_columns, strict=True):
+        identity = _projection_identity(projection)
+        if identity in coordinates:
+            raise CompileError(
+                f"Duplicate semantic projection for {projection.cube.name}.{projection.field_name}."
+            )
+        binding = (projection, private_name)
+        coordinates[identity] = binding
+        if isinstance(projection.field, Dimension):
+            dimension_coordinates.append(binding)
+        elif isinstance(projection.field, Measure):
+            # Catalog-computed measures still have the measure declaration role.
+            # Synthetic inline expressions have no catalog field and stay out.
+            measure_coordinates.append(binding)
+        elif projection.kind == "time":
+            time_coordinate = binding
 
-    outer = exp.Select()
-    outer = outer.with_("current", current_inner, copy=False)
+    current_inner = env.build_inner(
+        env.effective_time_range(env.plan.compare.current_range), private_columns=private_columns
+    )
+    prior_inner = env.build_inner(
+        env.effective_time_range(env.plan.compare.prior_range), private_columns=private_columns
+    )
+    outer = exp.Select().with_("current", current_inner, copy=False)
     outer = outer.with_("prior", prior_inner, copy=False)
 
-    outer_columns: list[str] = []
-    for col_name in dim_col_names:
-        outer = outer.select(
-            exp.alias_(
-                exp.Anonymous(
-                    this="COALESCE",
-                    expressions=[
-                        exp.column(col_name, table="current"),
-                        exp.column(col_name, table="prior"),
-                    ],
-                ),
-                col_name,
-                copy=False,
-            ),
-            copy=False,
-        )
-        outer_columns.append(col_name)
-    if env.has_time_breakdown:
-        assert time_col_name is not None
-        outer = outer.select(
-            exp.alias_(
-                exp.Anonymous(
-                    this="COALESCE",
-                    expressions=[
-                        exp.column(time_col_name, table="current"),
-                        exp.column(time_col_name, table="prior"),
-                    ],
-                ),
-                time_col_name,
-                copy=False,
-            ),
-            copy=False,
-        )
-        outer_columns.append(time_col_name)
+    # Input names are accepted spellings, not physical coordinates. Resolve
+    # every spelling through its canonical declaration and role; Aggregate
+    # ordering and colliding view labels cannot change its Project binding.
+    dimension_refs: dict[str, set[str]] = {}
+    measure_refs: dict[str, set[str]] = {}
+    resolved_inputs: Iterable[tuple[str, tuple[Cube, Dimension | Measure]]] = chain(
+        zip(q.dimensions, env.dim_fields, strict=True),
+        zip(q.measures, env.measure_fields, strict=True),
+    )
+    for requested, pair in resolved_inputs:
+        declaration_cube, declaration = env.resolved_fields.view_declarations.get(requested, pair)
+        identity = (declaration_cube.name, declaration.name, declaration.kind)
+        coordinate = coordinates.get(identity)
+        if coordinate is None:
+            raise CompileError(
+                f"Selected declaration {declaration_cube.name}.{declaration.name} "
+                "does not match Project. Recompile the original query."
+            )
+        projection = coordinate[0]
+        refs = {
+            requested,
+            f"{declaration_cube.name}.{declaration.name}",
+            declaration.name,
+            pair[1].name,
+            env.selected_declaration_columns[identity],
+            projection.alias,
+        }
+        if isinstance(declaration, Dimension):
+            for synonym in declaration.aliases:
+                if field_reference_matches(synonym, declaration_cube, declaration):
+                    refs.update((synonym, f"{declaration_cube.name}.{synonym}"))
+            target_refs = dimension_refs
+        else:
+            target_refs = measure_refs
+        for ref in refs:
+            target_refs.setdefault(ref, set()).add(projection.alias)
 
     measure_aliases = {
-        col_name: env.alias_map.get(col_name, col_name) for col_name in measure_col_names
+        ref: next(iter(candidates))
+        for ref, candidates in measure_refs.items()
+        if len(candidates) == 1
     }
-    for col_name in measure_col_names:
-        output_name = measure_aliases[col_name]
-        cur_ref = exp.column(col_name, table="current")
-        pri_ref = exp.column(col_name, table="prior")
+    dimension_aliases: dict[str, str] = {}
+    for alias, identity in env.explicit_alias_declarations.items():
+        projection = coordinates[identity][0]
+        if isinstance(projection.field, Dimension):
+            dimension_aliases[alias] = projection.alias
+            measure_aliases.pop(alias, None)
+        else:
+            measure_aliases[alias] = projection.alias
+            dimension_refs.pop(alias, None)
+    measure_col_names = [projection.alias for projection, _key in measure_coordinates]
+
+    outer_columns: list[str] = []
+    cm: list[ColumnMeta] = []
+    join_keys: list[tuple[str, str]] = []
+    for projection, private_name in dimension_coordinates:
+        dimension = projection.field
+        assert isinstance(dimension, Dimension)
+        coordinate_expr = exp.Anonymous(
+            this="COALESCE",
+            expressions=[
+                exp.column(private_name, table="current"),
+                exp.column(private_name, table="prior"),
+            ],
+        )
+        outer = outer.select(
+            exp.alias_(
+                env.masked_field_expr(dimension, coordinate_expr, projection.alias),
+                projection.alias,
+                copy=False,
+            ),
+            copy=False,
+        )
+        outer_columns.append(projection.alias)
+        join_keys.append((private_name, dimension.type))
+        # Keep the existing default presentation label, but bind its policy and
+        # final coordinate to this exact Project declaration, not a name lookup.
+        label = env.selected_declaration_columns[_projection_identity(projection)]
+        meta = _build_column_meta(
+            [label],
+            [(projection.cube, dimension)],
+            [label],
+            [],
+            [],
+            None,
+            None,
+            is_compare=False,
+        )[0]
+        meta.name = projection.alias
+        meta.masked = env.field_is_masked(dimension)
+        cm.append(meta)
+
+    if time_coordinate is not None:
+        time_projection, time_key = time_coordinate
+        time_field = time_projection.field
+        assert isinstance(time_field, TimeDimension)
+        outer = outer.select(
+            exp.alias_(
+                exp.Anonymous(
+                    this="COALESCE",
+                    expressions=[
+                        exp.column(time_key, table="current"),
+                        exp.column(time_key, table="prior"),
+                    ],
+                ),
+                time_projection.alias,
+                copy=False,
+            ),
+            copy=False,
+        )
+        outer_columns.append(time_projection.alias)
+        join_keys.append((time_key, time_field.type))
+        cm.extend(
+            _build_column_meta(
+                [time_projection.alias],
+                [],
+                [],
+                [],
+                [],
+                time_field,
+                time_projection.alias,
+                is_compare=False,
+            )
+        )
+
+    for projection, private_name in measure_coordinates:
+        measure = projection.field
+        assert isinstance(measure, Measure)
+        cur_ref = exp.column(private_name, table="current")
+        pri_ref = exp.column(private_name, table="prior")
+        output_name = projection.alias
         cur_col = f"{output_name}_current"
         pri_col = f"{output_name}_prior"
         delta_col = f"{output_name}_delta"
         pct_col = f"{output_name}_pct_change"
+        outer = outer.select(
+            exp.alias_(
+                env.masked_field_expr(measure, cur_ref.copy(), cur_col), cur_col, copy=False
+            ),
+            copy=False,
+        )
+        outer = outer.select(
+            exp.alias_(
+                env.masked_field_expr(measure, pri_ref.copy(), pri_col), pri_col, copy=False
+            ),
+            copy=False,
+        )
 
-        outer = outer.select(exp.alias_(cur_ref.copy(), cur_col, copy=False), copy=False)
-        outer = outer.select(exp.alias_(pri_ref.copy(), pri_col, copy=False), copy=False)
-
-        # delta: COALESCE both to 0 so the diff is meaningful when one
-        # period is missing the entity.
         coalesced_cur = exp.Anonymous(
             this="COALESCE", expressions=[cur_ref.copy(), exp.Literal.number(0)]
         )
@@ -2692,17 +3099,16 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         )
         outer = outer.select(
             exp.alias_(
-                exp.Sub(this=coalesced_cur, expression=coalesced_pri),
+                env.masked_field_expr(
+                    measure, exp.Sub(this=coalesced_cur, expression=coalesced_pri), delta_col
+                ),
                 delta_col,
                 copy=False,
             ),
             copy=False,
         )
-
-        # pct_change: divide-by-zero guard. ``exp.Paren`` around the
-        # Sub is load-bearing — sqlglot's renderer doesn't infer
-        # precedence for binary ops, so ``Mul(Sub(a, b), 100)`` would
-        # render as ``a - b * 100`` without the explicit paren.
+        # Missing operands remain NULL for percentage change. Explicit
+        # parentheses preserve subtraction precedence before scaling.
         pct_expr = exp.Case(
             ifs=[
                 exp.If(
@@ -2723,32 +3129,53 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
             ],
             default=exp.Null(),
         )
-        outer = outer.select(exp.alias_(pct_expr, pct_col, copy=False), copy=False)
+        outer = outer.select(
+            exp.alias_(env.masked_field_expr(measure, pct_expr, pct_col), pct_col, copy=False),
+            copy=False,
+        )
+        facet_columns = [cur_col, pri_col, delta_col, pct_col]
+        outer_columns.extend(facet_columns)
 
-        outer_columns.extend([cur_col, pri_col, delta_col, pct_col])
+        label = env.selected_declaration_columns[_projection_identity(projection)]
+        facet_meta = _build_column_meta(
+            [f"{label}_{facet}" for facet in _COMPARE_FACETS],
+            [],
+            [],
+            [(projection.cube, measure)],
+            [label],
+            None,
+            None,
+            is_compare=True,
+        )
+        for meta, output_column in zip(facet_meta, facet_columns, strict=True):
+            meta.name = output_column
+            meta.masked = env.field_is_masked(measure)
+        cm.extend(facet_meta)
+
+    seen_columns: set[str] = set()
+    for name in outer_columns:
+        if name in seen_columns:
+            raise CompileError(
+                f"Comparison output column {name!r} is duplicated. "
+                "Choose distinct dimension aliases and measure aliases, including "
+                "their generated _current, _prior, _delta and _pct_change columns."
+            )
+        seen_columns.add(name)
 
     outer = outer.from_(exp.to_table("current"), copy=False)
-    join_dims = dim_col_names + ([time_col_name] if time_col_name else [])
-    if join_dims:
-        value_types = {
-            col_name: dimension.type
-            for (_cube, dimension), col_name in zip(env.dim_fields, dim_col_names, strict=True)
-        }
-        if time_col_name is not None and env.time_dim is not None:
-            value_types[time_col_name] = env.time_dim.type
+    if join_keys:
         on_expr: exp.Expression | None = None
-        for jd in join_dims:
+        for key, value_type in join_keys:
             eq = env.strategy.emit_null_safe_eq(
-                exp.column(jd, table="current"),
-                exp.column(jd, table="prior"),
-                value_types[jd],
+                exp.column(key, table="current"),
+                exp.column(key, table="prior"),
+                value_type,
             )
             on_expr = (
                 eq if on_expr is None else cast(exp.Expression, exp.and_(on_expr, eq, copy=False))
             )
         outer = outer.join(exp.to_table("prior"), on=on_expr, join_type="full outer", copy=False)
     else:
-        # No dims, no time bucket — cross product of single rows.
         outer = outer.join(
             exp.to_table("prior"),
             on=exp.Boolean(this=True),
@@ -2756,45 +3183,60 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
             copy=False,
         )
 
-    # Apply predicates against the completed comparison output relation;
-    # HAVING has no aggregate/grouping stage in this outer query.
-    compared = outer
+    # Only completed public outputs cross this boundary; private keys cannot
+    # become a metric or escape through SELECT * in the clause wrapper.
     outer = (
         exp.Select()
         .select("*", copy=False)
         .from_(
             exp.Subquery(
-                this=compared,
+                this=outer,
                 alias=exp.TableAlias(this=exp.to_identifier("compared")),
             ),
             copy=False,
         )
     )
+    env.resolved_having_outputs = {}
     for hf in q.having:
-        col = _resolve_compare_outer_ref(
+        output_column = _resolve_compare_outer_ref(
             hf.dimension,
             outer_columns,
             measure_col_names,
             what="HAVING",
             measure_aliases=measure_aliases,
         )
+        env.resolved_having_outputs[hf.dimension] = output_column
         outer = outer.where(
-            _filter_node(hf, exp.column(col, table="compared"), "number", env.strategy, env.bind),
+            _filter_node(
+                hf,
+                exp.column(output_column, table="compared"),
+                "number",
+                env.strategy,
+                env.bind,
+            ),
             copy=False,
         )
 
+    resolved_order: list[tuple[str, str]] = []
     for ref, direction in env.plan.order.keys:
-        col = _resolve_compare_outer_ref(
+        output_column = _resolve_compare_outer_ref(
             ref,
             outer_columns,
             measure_col_names,
             what="ORDER BY",
             measure_aliases=measure_aliases,
+            dimension_refs=dimension_refs,
+            dimension_aliases=dimension_aliases,
         )
+        resolved_order.append((output_column, direction))
         outer = outer.order_by(
-            exp.Ordered(this=exp.column(col, table="compared"), desc=(direction == "desc")),
+            exp.Ordered(
+                this=exp.column(output_column, table="compared"),
+                desc=(direction == "desc"),
+            ),
             copy=False,
         )
+    env.resolved_output_order = tuple(resolved_order)
     if env.plan.limit.limit is not None:
         outer = outer.limit(int(env.plan.limit.limit), copy=False)
     if env.plan.limit.offset is not None and env.plan.limit.offset > 0:
@@ -2803,38 +3245,13 @@ def _emit_compare_query(env: _CompileEnv) -> CompiledQuery:
         outer, _collect_hoisted_ctes(env.touched, env.resolve_in_ctx), env.dialect
     )
     sql = outer.sql(dialect=env.sqlglot_dialect, pretty=False, normalize_functions=False)
-
-    canonical_output_columns = [
-        next(
-            (
-                f"{canonical}{name[len(alias) :]}"
-                for canonical, alias in measure_aliases.items()
-                if name.startswith(f"{alias}_")
-            ),
-            name,
-        )
-        for name in outer_columns
-    ]
-    cm = _build_column_meta(
-        canonical_output_columns,
-        env.dim_fields,
-        dim_col_names,
-        env.measure_fields,
-        measure_col_names,
-        env.time_dim,
-        time_col_name,
-        is_compare=True,
-    )
-    cm = _apply_mask_metadata(cm, env)
-    for meta, output_name in zip(cm, outer_columns, strict=True):
-        meta.name = output_name
     return CompiledQuery(
         dialect=env.dialect,
         sql=sql,
         params=env.params,
         columns=outer_columns,
         column_meta=cm,
-        touched_cube_names=[c.name for c in env.touched],
+        touched_cube_names=[cube.name for cube in env.touched],
         derived_sources=_collect_derived_sources(env.touched, env.resolve_in_ctx),
         applied_rollup=env.applied_rollup,
         physical_sources_hit=env.all_matched_physical_source_names(),
@@ -2917,8 +3334,11 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
     identity are counted independently instead of cross-multiplied (the
     chasm trap). Fact-cube filters land inside the owning subquery (they
     must constrain rows *before* aggregation); bridge-cube filters land
-    on the outer query. ``sum`` / ``count`` measures only — the detector
-    refuses every other shape, so this path never sees one."""
+    on the outer query. The joined partials are SUMmed at the requested
+    bridge grain (a single global group when no dimensions are selected),
+    then output masks and tail operations are applied. Missing fact
+    partials stay NULL, including COUNT. ``sum`` / ``count`` only — the
+    detector refuses every other shape."""
     sym = env.plan.symmetric
     assert sym is not None
 
@@ -2953,10 +3373,12 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
         sub = sub.from_(src, copy=False)
         sub = sub.select(exp.alias_(env.parse(fa.key_sql), _SYM_KEY, copy=False), copy=False)
         for m, col in measures_by_fact.get(cube.name, []):
-            # Mask inside the subquery so a masked measure emits its mask
-            # constant per group, never the real aggregate.
-            expr = env.masked_field_expr(m, env.build_measure_expr(cube, m), col)
-            sub = sub.select(exp.alias_(expr, col, copy=False), copy=False)
+            # A masked output needs population keys, not protected measure
+            # inputs. Its constant is projected only after final grouping.
+            if not env.field_is_masked(m):
+                sub = sub.select(
+                    exp.alias_(env.build_measure_expr(cube, m), col, copy=False), copy=False
+                )
         where_terms: list[exp.Expression] = []
         if cube.base_predicate and cube.dialect is not Dialect.META:
             where_terms.append(env.parse(cube.base_predicate))
@@ -2964,7 +3386,7 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
             where_terms.append(env.filter_term(f, fld))
         if where_terms:
             sub = sub.where(*where_terms, copy=False)
-        sub = sub.group_by(exp.column(_SYM_KEY), copy=False)
+        sub = sub.group_by(grouping_coordinate(env.strategy, 1, env.parse(fa.key_sql)), copy=False)
         fact_selects.append((alias, sub))
 
     # Outer: FROM f0 FULL OUTER JOIN f1 ON f1.key = COALESCE(prior keys) ...
@@ -3001,20 +3423,27 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
         copy=False,
     )
 
-    # Projection: bridge dimensions, then measures (env column order).
-    columns: list[str] = []
+    # Project the admitted identity rows before grouping. Qualified coordinates
+    # in this relation cannot collide with source names or turn a literal
+    # bridge dimension (e.g. 0) into a GROUP BY select-list ordinal.
+    canonical_columns = [*env.dim_col_names, *env.measure_col_names]
+    columns = [env.alias_map.get(col, col) for col in canonical_columns]
+    if not columns:
+        raise CompileError("Compiled query has no SELECT projections.")
     for (_cube, d), col in zip(env.dim_fields, env.dim_col_names, strict=True):
-        expr = env.masked_field_expr(d, env.parse(d.sql), col)
-        outer = outer.select(exp.alias_(expr, col, copy=False), copy=False)
-        columns.append(col)
-    for (cube, _m), col in zip(env.measure_fields, env.measure_col_names, strict=True):
+        outer = outer.select(exp.alias_(env.parse(d.sql), col, copy=False), copy=False)
+    visible_measures = 0
+    for (cube, m), col in zip(env.measure_fields, env.measure_col_names, strict=True):
+        if env.field_is_masked(m):
+            continue
+        visible_measures += 1
         outer = outer.select(
             exp.alias_(exp.column(col, table=fact_aliases[cube.name]), col, copy=False),
             copy=False,
         )
-        columns.append(col)
-    if not columns:
-        raise CompileError("Compiled query has no SELECT projections.")
+    if not env.dim_fields and not visible_measures:
+        # A population witness needs no protected metric input.
+        outer = outer.select(exp.alias_(exp.Literal.number(1), "_semql_population"), copy=False)
 
     # Bridge-cube predicates → outer WHERE.
     outer_where: list[exp.Expression] = []
@@ -3025,26 +3454,51 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
     if outer_where:
         outer = outer.where(*outer_where, copy=False)
 
+    input_alias = "_semql_symmetric_input"
+    admitted = outer
+    outer = exp.Select().from_(
+        exp.Subquery(this=admitted, alias=exp.TableAlias(this=exp.to_identifier(input_alias))),
+        copy=False,
+    )
+    # Identity is an intermediate grain, not necessarily the requested grain.
+    # SUM preserves absent/all-NULL partials, including missing fact COUNTs.
+    for position, col in enumerate(env.dim_col_names, start=1):
+        coordinate = exp.column(col, table=input_alias)
+        outer = outer.select(exp.alias_(coordinate, col, copy=False), copy=False)
+        outer = outer.group_by(
+            grouping_coordinate(env.strategy, position, coordinate.copy()), copy=False
+        )
+    for (_cube, m), col in zip(env.measure_fields, env.measure_col_names, strict=True):
+        if not env.field_is_masked(m):
+            outer = outer.select(
+                exp.alias_(exp.Sum(this=exp.column(col, table=input_alias)), col, copy=False),
+                copy=False,
+            )
+    if not env.dim_fields and not visible_measures:
+        # All-masked global queries still aggregate to one row on empty input.
+        outer = outer.select(
+            exp.alias_(exp.Count(this=exp.Star()), "_semql_population", copy=False), copy=False
+        )
+
+    grouped_alias = "_semql_symmetric_grouped"
+    grouped = outer
+    outer = exp.Select().from_(
+        exp.Subquery(this=grouped, alias=exp.TableAlias(this=exp.to_identifier(grouped_alias))),
+        copy=False,
+    )
+    output_fields: Iterable[tuple[Cube, Dimension | Measure]] = chain(
+        env.dim_fields, env.measure_fields
+    )
+    for (_cube, field), col in zip(output_fields, canonical_columns, strict=True):
+        output = env.alias_map.get(col, col)
+        value = env.masked_field_expr(field, exp.column(col, table=grouped_alias), col)
+        outer = outer.select(exp.alias_(value, output, copy=False), copy=False)
+
     if env.q.rank is not None:
         rank = env.q.rank
-        selected = {
-            f"{cube.name}.{field.name}": col
-            for (cube, field), col in zip(env.dim_fields, env.dim_col_names, strict=True)
-        }
-        selected.update(
-            {
-                f"{cube.name}.{field.name}": col
-                for (cube, field), col in zip(
-                    env.measure_fields, env.measure_col_names, strict=True
-                )
-            }
-        )
-        selected.update(zip(env.q.dimensions, env.dim_col_names, strict=True))
-        selected.update(zip(env.q.measures, env.measure_col_names, strict=True))
 
         def resolve_rank_name(ref: str) -> str:
-            canonical = env.q.aliases.get(ref, ref)
-            name = selected.get(canonical, ref)
+            name = env.output_coordinate(ref)
             if name not in columns:
                 raise CompileError(
                     f"Ranking reference {ref!r} must name a selected grouped output."
@@ -3052,7 +3506,7 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
             return name
 
         partition_names = [resolve_rank_name(ref) for ref in rank.partition_by]
-        grouping_names = set(env.dim_col_names)
+        grouping_names = {env.alias_map.get(col, col) for col in env.dim_col_names}
         for ref, name in zip(rank.partition_by, partition_names, strict=True):
             if name not in grouping_names:
                 raise CompileError(f"Ranking partition {ref!r} must be a grouping key.")
@@ -3063,10 +3517,11 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
         ranked_fields: Iterable[tuple[Cube, Measure | Dimension]] = chain(
             env.dim_fields, env.measure_fields
         )
-        for cube, field in ranked_fields:
-            ref = f"{cube.name}.{field.name}"
-            if selected[ref] in ranked_names and env.field_is_masked(field):
-                raise CompileError(f"Ranking on masked field {ref!r} is not allowed.")
+        for (cube, field), col in zip(ranked_fields, canonical_columns, strict=True):
+            if env.alias_map.get(col, col) in ranked_names and env.field_is_masked(field):
+                raise CompileError(
+                    f"Ranking on masked field {cube.name}.{field.name!r} is not allowed."
+                )
         order_specs = [
             (resolve_rank_name(item.field), item.direction, item.nulls) for item in rank.order_by
         ]
@@ -3075,14 +3530,16 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
             raise CompileError("Ranking order must not repeat the same selected output.")
         if rank.ties == "exact":
             partition_set = set(partition_names)
-            tie_refs = sorted(
-                (
-                    (f"{cube.name}.{field.name}", col, field)
-                    for (cube, field), col in zip(env.dim_fields, env.dim_col_names, strict=True)
-                    if col not in partition_set
-                ),
-                key=lambda item: item[0],
-            )
+            tie_refs: list[tuple[str, str, Dimension]] = []
+            for ref, pair, col in zip(
+                env.q.dimensions, env.dim_fields, env.dim_col_names, strict=True
+            ):
+                output = env.alias_map.get(col, col)
+                if output in partition_set:
+                    continue
+                declaration_cube, declaration = env.resolved_fields.view_declarations.get(ref, pair)
+                tie_refs.append((f"{declaration_cube.name}.{declaration.name}", output, pair[1]))
+            tie_refs.sort(key=lambda item: item[0])
             for ref, _col, field in tie_refs:
                 if env.field_is_masked(field):
                     raise CompileError(
@@ -3097,6 +3554,10 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
             )
             for name, direction, nulls in order_specs
         ]
+        env.resolved_rank_outputs = {
+            ref: resolve_rank_name(ref)
+            for ref in [*rank.partition_by, *(item.field for item in rank.order_by)]
+        }
         rank_alias = _unique_sql_alias("_semql_partition_rank", set(columns))
         outer = _apply_partition_rank(
             outer,
@@ -3110,25 +3571,20 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
         )
     # ORDER BY references an output column (the detector forbids the
     # shapes that would need an unprojected expression).
-    qualified_to_output: dict[str, str] = {}
-    for (cube, d), col in zip(env.dim_fields, env.dim_col_names, strict=True):
-        qualified_to_output[f"{cube.name}.{d.name}"] = col
-    for (cube, m), col in zip(env.measure_fields, env.measure_col_names, strict=True):
-        qualified_to_output[f"{cube.name}.{m.name}"] = col
+    resolved_order: list[tuple[str, str]] = []
     for ref, direction in env.plan.order.keys:
-        if ref in qualified_to_output:
-            target = qualified_to_output[ref]
-        elif ref in columns:
-            target = ref
-        else:
+        target = env.output_coordinate(ref)
+        if target not in columns:
             raise CompileError(
                 f"ORDER BY {ref!r}: in a multi-fact symmetric-aggregation "
                 f"query, order keys must reference an output column "
                 f"({columns})."
             )
+        resolved_order.append((target, direction))
         outer = outer.order_by(
             exp.Ordered(this=exp.column(target), desc=(direction == "desc")), copy=False
         )
+    env.resolved_output_order = tuple(resolved_order)
 
     if env.plan.limit.limit is not None:
         outer = outer.limit(int(env.plan.limit.limit), copy=False)
@@ -3140,7 +3596,7 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
     )
     sql = outer.sql(dialect=env.sqlglot_dialect, pretty=False, normalize_functions=False)
     cm = _build_column_meta(
-        columns,
+        canonical_columns,
         env.dim_fields,
         env.dim_col_names,
         env.measure_fields,
@@ -3150,6 +3606,8 @@ def _emit_symmetric_query(env: _CompileEnv) -> CompiledQuery:
         is_compare=False,
     )
     cm = _apply_mask_metadata(cm, env)
+    for meta, output_name in zip(cm, columns, strict=True):
+        meta.name = output_name
     return CompiledQuery(
         dialect=env.dialect,
         sql=sql,
@@ -3178,7 +3636,9 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
 
     assert env.plan.time_window is None or env.time_dim is not None
     time_range_for_query: tuple[str, str] | None = (
-        env.plan.time_window.range if env.plan.time_window is not None else None
+        env.effective_time_range(env.plan.time_window.range)
+        if env.plan.time_window is not None
+        else None
     )
     select_node = env.build_inner(time_range_for_query or ("", ""))
 
@@ -3198,12 +3658,28 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
 
     # Map every measure ref (bare and qualified) to its agg expression so
     # HAVING / ORDER BY can address them without re-resolving.
-    measure_alias_map: dict[str, exp.Expression] = {}
+    measure_alias_map: dict[str, tuple[exp.Expression, str]] = {}
+    measures_by_column: dict[str, tuple[exp.Expression, str]] = {}
     for (cube_owner, m), col_name in zip(env.measure_fields, measure_col_names, strict=True):
-        agg_node = env.build_measure_expr(cube_owner, m)
-        measure_alias_map[m.name] = agg_node
-        if col_name != m.name:
-            measure_alias_map[col_name] = agg_node
+        binding = (
+            env.projected_measure_expr(cube_owner, m, col_name),
+            env.alias_map.get(col_name, col_name),
+        )
+        measures_by_column[col_name] = binding
+        for ref in (m.name, col_name, binding[1]):
+            measure_alias_map[ref] = binding
+    for ref, col_name in env.selected_output_columns.items():
+        selected_binding = measures_by_column.get(col_name)
+        if selected_binding is not None:
+            measure_alias_map[ref] = selected_binding
+    for ref, col_name in env.explicit_alias_columns.items():
+        selected_binding = measures_by_column.get(col_name)
+        if selected_binding is not None:
+            measure_alias_map[ref] = selected_binding
+        else:
+            # An explicit dimension alias can shadow a measure reference.
+            # HAVING must not silently reinterpret it as that measure.
+            measure_alias_map.pop(ref, None)
 
     # Inline derived measures — ad-hoc ratios / sums / diffs composed
     # at query time over existing catalog measures. Each gets a fresh
@@ -3213,17 +3689,9 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
         node = _build_inline_derived_expr(ir, env, columns)
         select_node = select_node.select(exp.alias_(node, ir.name, copy=False), copy=False)
         columns.append(ir.name)
-        measure_alias_map[ir.name] = node
+        measure_alias_map[ir.name] = (node, ir.name)
 
-    # HAVING may reference an alias key (e.g. ``net``) instead
-    # of the underlying measure name. Build a reverse map so we can
-    # substitute the canonical measure name before lookup.
-    alias_to_measure: dict[str, str] = {}
-    for alias_key, alias_ref in q.aliases.items():
-        # ``alias_ref`` is ``cube.field`` — extract the field name.
-        if is_qualified(alias_ref):
-            alias_to_measure[alias_key] = field_of(alias_ref)
-
+    env.resolved_having_outputs = {}
     for hf in q.having:
         if hf.dimension.startswith("compare."):
             raise CompileError(
@@ -3232,20 +3700,14 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
                 "``compare=CompareWindow(...)``."
             )
         lookup_name = hf.dimension
-        # Alias key → underlying measure name.
-        if lookup_name in alias_to_measure:
-            lookup_name = alias_to_measure[lookup_name]
-        if lookup_name not in measure_alias_map and is_qualified(lookup_name):
-            lookup_name = field_of(lookup_name)
-        if lookup_name not in measure_alias_map:
+        having_binding = measure_alias_map.get(lookup_name)
+        if having_binding is None:
             raise CompileError(
                 f"HAVING references {hf.dimension!r}, which is not a measure in this query."
             )
-        target_node: exp.Expression
-        if env.having_alias:
-            target_node = exp.column(lookup_name)
-        else:
-            target_node = measure_alias_map[lookup_name].copy()
+        target_expression, target_column = having_binding
+        env.resolved_having_outputs[hf.dimension] = target_column
+        target_node = exp.column(target_column) if env.having_alias else target_expression.copy()
         select_node = select_node.having(
             _filter_node(hf, target_node, "number", env.strategy, env.bind), copy=False
         )
@@ -3253,33 +3715,18 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
     rank_order_hidden: dict[str, str] = {}
     ranked_output_refs: dict[str, str] = {}
     if q.rank is not None:
-        selected: dict[str, str] = {}
-        for (cube, field), name in zip(env.dim_fields, env.dim_col_names, strict=True):
-            selected[f"{cube.name}.{field.name}"] = env.alias_map.get(name, name)
-        for (cube, measure), name in zip(env.measure_fields, measure_col_names, strict=True):
-            selected[f"{cube.name}.{measure.name}"] = env.alias_map.get(name, name)
-        for ref, name in zip(q.dimensions, env.dim_col_names, strict=True):
-            selected[ref] = env.alias_map.get(name, name)
-        for ref, name in zip(q.measures, measure_col_names, strict=True):
-            selected[ref] = env.alias_map.get(name, name)
-        if env.time_cube is not None and env.time_dim is not None and time_col_name is not None:
-            selected[f"{env.time_cube.name}.{env.time_dim.name}"] = env.alias_map.get(
-                time_col_name, time_col_name
-            )
-            if q.time_dimension is not None:
-                selected[q.time_dimension.dimension] = env.alias_map.get(
-                    time_col_name, time_col_name
-                )
+        selected = {
+            ref: env.alias_map.get(col, col) for ref, col in env.selected_output_columns.items()
+        }
         selected.update({item.name: item.name for item in q.derived_measures})
         ranked_output_refs.update(selected)
         window_columns = list(columns)
         used_rank_names = set(window_columns)
         for ref, _direction in env.plan.order.keys:
-            canonical = q.aliases.get(ref, ref)
-            if selected.get(canonical, selected.get(ref, ref)) in columns:
+            if ref in q.aliases or selected.get(ref, ref) in columns:
                 continue
             try:
-                owner_cube, ordered_field = _resolve_field(canonical, env.catalog)
+                owner_cube, ordered_field = _resolve_field(ref, env.catalog)
             except CompileError:
                 continue
             if isinstance(ordered_field, Measure):
@@ -3294,11 +3741,9 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
                 )
                 window_columns.append(hidden_name)
                 rank_order_hidden[ref] = hidden_name
-                rank_order_hidden[canonical] = hidden_name
 
         def rank_output(ref: str) -> str:
-            canonical = q.aliases.get(ref, ref)
-            name = selected.get(canonical, selected.get(ref, ref))
+            name = env.output_coordinate(ref)
             if name not in columns:
                 raise CompileError(
                     f"Ranking reference {ref!r} must name a selected grouped output."
@@ -3307,13 +3752,17 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
 
         ranked_output_refs.update(
             {
-                ref: selected.get(q.aliases.get(ref, ref), selected.get(ref, ref))
+                ref: env.output_coordinate(ref) if ref in q.aliases else selected.get(ref, ref)
                 for ref in (*q.dimensions, *q.measures)
             }
         )
 
         partition_names = [rank_output(ref) for ref in q.rank.partition_by]
-        grouping_refs = {f"{cube.name}.{field.name}" for cube, field in env.dim_fields}
+        dim_by_ref: dict[str, Dimension] = {}
+        for ref, pair in zip(q.dimensions, env.dim_fields, strict=True):
+            declaration_cube, declaration = env.resolved_fields.view_declarations.get(ref, pair)
+            dim_by_ref[f"{declaration_cube.name}.{declaration.name}"] = pair[1]
+        grouping_refs = set(dim_by_ref)
         if env.has_time_breakdown and env.time_cube is not None and env.time_dim is not None:
             grouping_refs.add(f"{env.time_cube.name}.{env.time_dim.name}")
         grouping_names = {selected[ref] for ref in grouping_refs if ref in selected}
@@ -3385,7 +3834,6 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
         if q.rank.ties == "exact":
             group_refs_for_ties = sorted(grouping_refs)
             tie_names: list[str] = []
-            dim_by_ref = {f"{cube.name}.{field.name}": field for cube, field in env.dim_fields}
             for ref in sorted(group_refs_for_ties):
                 name = selected[ref]
                 if name in partition_names:
@@ -3414,6 +3862,10 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
             )
             for name in score_names
         ]
+        env.resolved_rank_outputs = {
+            ref: rank_output(ref)
+            for ref in [*q.rank.partition_by, *(item.field for item in q.rank.order_by)]
+        }
         rank_alias = _unique_sql_alias("_semql_partition_rank", set(window_columns))
         select_node = _apply_partition_rank(
             select_node,
@@ -3459,25 +3911,41 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
             env.plan.time_window.granularity if env.plan.time_window is not None else None
         )
         assert granularity_val is not None
-        start_ph = env.bind(time_range_for_query[0], "time")
-        end_ph = env.bind(time_range_for_query[1], "time")
-        spine_inner = env.strategy.emit_time_spine(granularity_val, start_ph, end_ph, time_col_name)
+        assert env.time_cube is not None and env.time_dim is not None
+        calendar = env.time_dim.type == "date"
+        start_ph = bind_spine_endpoint(
+            env.strategy, time_range_for_query[0], env.bind, calendar=calendar
+        )
+        end_ph = bind_spine_endpoint(
+            env.strategy, time_range_for_query[1], env.bind, calendar=calendar
+        )
+        spine_inner = emit_time_spine(
+            env.strategy,
+            granularity_val,
+            start_ph,
+            end_ph,
+            time_col_name,
+            timezone=None if calendar else env.time_cube.timezone,
+            week_start=env.time_cube.week_start,
+            calendar=calendar,
+        )
 
         outer = exp.Select()
         outer = outer.with_("agg", select_node, copy=False)
         outer = outer.with_("spine", spine_inner, copy=False)
         outer = outer.select(exp.column(time_col_name, table="spine"), copy=False)
-        for col_name in measure_col_names:
+        for (_cube, measure), col_name in zip(env.measure_fields, measure_col_names, strict=True):
             output_name = env.alias_map.get(col_name, col_name)
+            filled = exp.Anonymous(
+                this="COALESCE",
+                expressions=[
+                    exp.column(output_name, table="agg"),
+                    exp.Literal.number(fill_value),
+                ],
+            )
             outer = outer.select(
                 exp.alias_(
-                    exp.Anonymous(
-                        this="COALESCE",
-                        expressions=[
-                            exp.column(output_name, table="agg"),
-                            exp.Literal.number(fill_value),
-                        ],
-                    ),
+                    env.masked_field_expr(measure, filled, output_name),
                     output_name,
                     copy=False,
                 ),
@@ -3514,44 +3982,33 @@ def _emit_simple_query(env: _CompileEnv) -> CompiledQuery:
     # NOT_AN_AGGREGATE-class error on every backend. Only projected fields
     # go in the map; ordering by an *unprojected* ``cube.field`` keeps its
     # resolve-and-emit fallthrough.
-    qualified_to_output: dict[str, str] = {}
-    for (dim_cube, d), col_name in zip(env.dim_fields, env.dim_col_names, strict=True):
-        qualified_to_output[f"{dim_cube.name}.{d.name}"] = env.alias_map.get(col_name, col_name)
-        for synonym in d.aliases:
-            qualified_to_output[f"{dim_cube.name}.{synonym}"] = env.alias_map.get(
-                col_name, col_name
-            )
-    for ref, col_name in zip(q.dimensions, env.dim_col_names, strict=True):
-        qualified_to_output[ref] = env.alias_map.get(col_name, col_name)
-    for ref, col_name in zip(q.measures, measure_col_names, strict=True):
-        qualified_to_output[ref] = env.alias_map.get(col_name, col_name)
-    for (m_cube, m), col_name in zip(env.measure_fields, measure_col_names, strict=True):
-        qualified_to_output[f"{m_cube.name}.{m.name}"] = env.alias_map.get(col_name, col_name)
-    if env.time_cube is not None and env.time_dim is not None and time_col_name is not None:
-        qualified_to_output[f"{env.time_cube.name}.{env.time_dim.name}"] = env.alias_map.get(
-            time_col_name, time_col_name
-        )
-        if q.time_dimension is not None:
-            qualified_to_output[q.time_dimension.dimension] = env.alias_map.get(
-                time_col_name, time_col_name
-            )
+    qualified_to_output = {
+        ref: env.alias_map.get(col, col) for ref, col in env.selected_output_columns.items()
+    }
 
     for ref, direction in env.plan.order.keys:
-        if ref.startswith("compare."):
+        if ref.startswith("compare.") and ref not in q.aliases:
             raise CompileError(
                 f"ORDER BY {ref!r}: ``compare.<measure>.<facet>`` "
                 "references are only valid when the query sets "
                 "``compare=CompareWindow(...)``."
             )
         hidden_order_name = rank_order_hidden.get(ref) if q.rank is not None else None
-        if hidden_order_name is not None:
-            order_target: exp.Expression = exp.column(hidden_order_name, table="_semql_ranked")
+        order_target: exp.Expression
+        if ref in q.aliases:
+            # Dereference once to the validated logical target, then bind its
+            # actual projected coordinate. Several accepted aliases may target
+            # one field; only the last alias is physically emitted.
+            order_target = exp.column(
+                env.output_coordinate(ref),
+                table="_semql_ranked" if q.rank is not None else None,
+            )
+        elif hidden_order_name is not None:
+            order_target = exp.column(hidden_order_name, table="_semql_ranked")
         elif q.rank is not None:
             ranked_name = ranked_output_refs.get(ref)
             if ranked_name is None:
                 ranked_name = qualified_to_output.get(ref)
-            if ranked_name is None:
-                ranked_name = ranked_output_refs.get(q.aliases.get(ref, ref))
             if ranked_name is None:
                 try:
                     ranked_cube, ranked_field = _resolve_field(ref, env.catalog)
@@ -3689,10 +4146,8 @@ def compile_plan(
     Plan-driven entry point — the plan is the single source of truth for
     emission.  Used by:
 
-    - The federation split-point
-      (:func:`semql.federate.compile_federated_query` calls
-      :func:`partition_scans` to derive per-backend plans, then this
-      function compiles each).
+    - Privileged host plan transformations, including original-tree versus
+      normalized-predicate execution without a second lowering pass.
     - Callers that want the MCP ``explain``-then-emit flow
       (build a plan, inspect it, then compile to SQL).
     - Round-trip tests that precompute a plan and assert the
@@ -3718,14 +4173,41 @@ def compile_plan(
     caller-supplied plans. Host provenance is trusted; existing authorization
     and consistency checks are retained, not relaxed.
     """
+    # A stored view spelling may resolve differently under a changed catalog.
+    # Check declaration identity before using it to reconstruct authorization,
+    # masks, grouping, or ordering. Physical SQL/source rewrites remain trusted.
+    for col in plan.project.columns:
+        if col.input_ref is None:
+            continue
+        try:
+            declaration_cube, declaration = resolve_field_declaration(
+                col.input_ref, catalog, views or {}
+            )
+        except ResolveError:
+            raise CompileError(
+                f"Stored projection reference {col.input_ref!r} no longer resolves. "
+                "Recompile the original query against the current catalog and views."
+            ) from None
+        expected_kind = "measure" if col.kind == "computed" else col.kind
+        if (
+            declaration_cube.name != col.cube.name
+            or declaration.name != col.field_name
+            or declaration.kind != expected_kind
+        ):
+            raise CompileError(
+                f"Stored projection reference {col.input_ref!r} no longer identifies "
+                f"{col.cube.name}.{col.field_name}. "
+                "Recompile the original query against the current catalog and views."
+            )
+
     # Re-derive the SemanticQuery from the plan.  The plan is
     # frozen and the schema is small; a structural rebuild keeps
     # the round-trip lossless and avoids a side channel for
     # "the spec was X but the plan lowered to Y" mismatches.
-    #
-    # Every field that flows query -> plan must be reconstructed here,
-    # because ``_CompileEnv`` re-plans this query: anything not copied
-    # back is silently dropped from the emitted SQL.  Measures /
+    # Every field that flows query -> plan must be reconstructed here for
+    # resolution and pre-flight checks. The supplied plan itself is emitted:
+    # its predicates are NOT normalized again, permitting an original-tree
+    # versus CNF execution comparison through this boundary. Measures /
     # dimensions come from the ``Aggregate``
     # node verbatim (``group_by`` / ``measures`` are ``list(q.*)``);
     # an ungrouped row-listing has no aggregate, so its dimensions are
@@ -3739,18 +4221,16 @@ def compile_plan(
         ]
     else:
         dim_refs = [
-            f"{col.cube.name}.{col.field.name}"
+            col.input_ref or f"{col.cube.name}.{col.field_name}"
             for col in plan.project.columns
             if col.kind == "dimension" and col.field is not None
         ]
         measure_refs = []
         derived_measures = []
 
-    # Predicates: ``plan.filters`` merged ``q.filters`` (flat ``Filter``
-    # leaves) and ``q.where`` (a ``BoolExpr`` tree, always last) through
-    # the CNF pre-pass.  Split them back by type — ``to_cnf`` is
-    # idempotent on CNF input, so re-planning rebuilds an identical
-    # ``plan.filters`` list and the WHERE clause is byte-identical.
+    # Recover request predicates for resolution/pre-flight only. Preserve the
+    # actual plan.filters tree for emission, including non-CNF host input;
+    # rebuilding a query here must not silently run the transform under test.
     flat_filters: list[Filter] = []
     where_terms: list[BoolExpr | Filter] = []
     for pred in plan.filters:
@@ -3775,11 +4255,16 @@ def compile_plan(
     # we surface them as a fresh ``CompareWindow`` so the
     # emit path's compare-mode shape checks match.
     compare_window: CompareWindow | None = None
+    time_window = plan.time_window
     if plan.compare is not None:
         compare_window = CompareWindow(
-            mode="explicit",
+            mode=plan.compare.mode,
             range=plan.compare.prior_range,
         )
+        if time_window is not None:
+            time_window = time_window.model_copy(update={"range": plan.compare.current_range})
+        # Mode is analysis provenance only here. The supplied CompareSplit
+        # remains authoritative for both emitted periods; do not re-lower it.
 
     q = SemanticQuery(
         measures=measure_refs,
@@ -3792,7 +4277,7 @@ def compile_plan(
         left_joins=left_joins,
         aliases=dict(plan.aliases),
         ungrouped=ungrouped,
-        time_dimension=plan.time_window,
+        time_dimension=time_window,
         compare=compare_window,
         order=list(plan.order.keys),
         limit=plan.limit.limit,
@@ -3805,7 +4290,15 @@ def compile_plan(
     # tenancy=None to bypass scope predicates. We preserve physical table
     # changes (legitimate rollup/partition rewrites change .table) but
     # overwrite the fields that gate authorization and row-level security.
-    _SECURITY_FIELDS = ("tenancy", "tenancy_columns", "security_sql", "scope", "required_roles")
+    _SECURITY_FIELDS = (
+        "tenancy",
+        "tenancy_columns",
+        "security_sql",
+        "security_ctx_keys",
+        "scope",
+        "required_roles",
+        "base_predicate",
+    )
 
     def _restore_security(cube: Cube) -> Cube:
         trusted = catalog.get(cube.name)
@@ -3927,6 +4420,121 @@ def compile_plan(
         plan=plan,
         catalog_context=catalog_context,
     )
+    # The reconstructed grouping must identify the same declarations that
+    # Project emits. Compare identities, not SQL: physical host rewrites of a
+    # declaration remain supported, while metadata and grouping cannot retarget.
+    if env.plan.aggregate is not None:
+        resolved_groups: list[tuple[str, str]] = []
+        for ref, pair in zip(q.dimensions, env.dim_fields, strict=True):
+            declaration_cube, declaration = env.resolved_fields.view_declarations.get(ref, pair)
+            resolved_groups.append((declaration_cube.name, declaration.name))
+        projected_groups = [
+            (col.cube.name, col.field_name)
+            for col in env.plan.project.columns
+            if col.kind == "dimension"
+        ]
+        if resolved_groups != projected_groups:
+            raise CompileError(
+                "Stored Aggregate grouping declarations do not match Project. "
+                "Recompile the original query against the current catalog and views."
+            )
+
+    if env.plan.compare is not None:
+        resolved_measures: list[tuple[str, str, str]] = []
+        for ref, measure_pair in zip(q.measures, env.measure_fields, strict=True):
+            declaration_cube, declaration = env.resolved_fields.view_declarations.get(
+                ref, measure_pair
+            )
+            resolved_measures.append((declaration_cube.name, declaration.name, declaration.kind))
+        projected_measures = [
+            _projection_identity(col)
+            for col in env.plan.project.columns
+            if isinstance(col.field, Measure)
+        ]
+        if len(resolved_measures) != len(projected_measures) or set(resolved_measures) != set(
+            projected_measures
+        ):
+            raise CompileError(
+                "Stored Aggregate measure declarations do not match Project. "
+                "Recompile the original query against the current catalog and views."
+            )
+
+    # A projection reference binds the selected declaration, not the clause
+    # namespace where an explicit qualified-looking alias takes precedence.
+    for col in env.plan.project.columns:
+        original = env.selected_output_columns.get(col.input_ref) if col.input_ref else None
+        if env.plan.compare is not None:
+            identity = _projection_identity(col)
+            expected_alias = env.projection_aliases.get(
+                identity, env.selected_declaration_columns.get(identity)
+            )
+        else:
+            expected_alias = env.alias_map.get(original, original) if original is not None else None
+        if col.input_ref is not None and (original is None or expected_alias != col.alias):
+            raise CompileError(
+                f"Stored projection reference {col.input_ref!r} has an inconsistent "
+                f"output coordinate {col.alias!r}. "
+                "Recompile the original query against the current catalog and views."
+            )
+    return env.emit()
+
+
+def compile_federated_fragment(
+    q: SemanticQuery,
+    catalog: dict[str, Cube],
+    predicate_projections: dict[
+        str, tuple[Filter | TimeWindow, Dimension | Measure | TimeDimension | Segment]
+    ],
+    *,
+    context: dict[str, str] | None,
+    group_by_alias: bool,
+    having_alias: bool,
+    dialects: dict[Dialect, DialectStrategy] | None,
+    viewer: AuthContext | None,
+    policy: PolicyFn | None,
+    scope_fns: dict[str, ScopeFn] | None,
+    catalog_context: CatalogContext | None,
+    source_catalog: dict[str, Cube],
+    source_time_window: TimeWindow | None,
+    discovery_catalog: dict[str, Cube],
+    _allow_unbounded_ungrouped: bool = False,
+) -> CompiledQuery:
+    """Compile private scalar projections with ordinary typed value binds.
+
+    Predicate truth and owning-backend time buckets share the ordinary scalar
+    lowering in projection and GROUP BY. No raw masked value crosses the
+    backend boundary, and no value is interpolated into catalog SQL.
+    Authorization still runs on the owning source.
+
+    The source catalog predates synthetic truth/time/raw-row dimensions.
+    Keep those computations above each physical-source union; the declared
+    fields below it retain their original column mappings and dependencies.
+    """
+    env = _CompileEnv(
+        q,
+        catalog,
+        context=context,
+        group_by_alias=group_by_alias,
+        having_alias=having_alias,
+        dialects=dialects,
+        views=None,
+        viewer=viewer,
+        policy=policy,
+        scope_fns=scope_fns,
+        allow_unbounded_ungrouped=_allow_unbounded_ungrouped,
+        catalog_context=catalog_context,
+        discovery_catalog=discovery_catalog,
+    )
+    env.predicate_projections = predicate_projections
+    env.physical_scan_catalog = source_catalog
+    for scan in env.plan.scans:
+        source_cube = source_catalog.get(scan.cube.name, scan.cube)
+        if source_cube.physical_sources:
+            # Fragment windows are filter-only; routing still uses the original
+            # window's owning declaration and physical-source axis.
+            env.physical_sources_matched[source_cube.name] = tuple(
+                source.name for source in select_physical_sources(source_cube, source_time_window)
+            )
     return env.emit()
 
 
@@ -3944,6 +4552,7 @@ def compile_query(
     scope_fns: dict[str, ScopeFn] | None = None,
     _allow_unbounded_ungrouped: bool = False,
     catalog_context: CatalogContext | None = None,
+    _discovery_catalog: dict[str, Cube] | None = None,
 ) -> CompiledQuery:
     """Compile a SemanticQuery to a CompiledQuery bundle.
 
@@ -3990,6 +4599,7 @@ def compile_query(
         scope_fns=scope_fns,
         allow_unbounded_ungrouped=_allow_unbounded_ungrouped,
         catalog_context=catalog_context,
+        discovery_catalog=_discovery_catalog,
     )
     return env.emit()
 
