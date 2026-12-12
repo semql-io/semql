@@ -36,7 +36,11 @@ settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "dev"))
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Refuse required conformance runs without both external providers."""
+    """Require provider configuration before collecting mandatory conformance.
+
+    URL-only runs must not silently skip missing providers. With containers
+    enabled, fixtures instead enforce availability through import/startup errors.
+    """
     if os.environ.get("SEMQL_CONFORMANCE_REQUIRED") != "1":
         return
     if os.environ.get("SEMQL_CONFORMANCE_TESTCONTAINERS") == "1":

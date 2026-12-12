@@ -256,7 +256,6 @@ def build_analysis(
     outputs: list[SemanticOutput] = []
     ids: dict[str, str] = {}
     fields: dict[str, tuple[Cube, BaseField]] = {}
-    measure_populations: dict[str, str] = {}
 
     def register_field(ref: str, pair: tuple[Cube, BaseField]) -> None:
         fields[ref] = pair
@@ -301,7 +300,6 @@ def build_analysis(
         node_id = allocate_node()
         ids[canonical_ref] = node_id
         ids[ref] = node_id
-        population_ref = measure_populations.get(canonical_ref, "p1")
         operands: tuple[str, ...] = ()
         if isinstance(field, Measure) and field.agg == "ratio":
             refs = tuple(
@@ -332,7 +330,7 @@ def build_analysis(
                     else "group_by"
                 ),
                 operand_ids=operands,
-                population_ref=population_ref,
+                population_ref="p1",
                 unit=getattr(field, "unit", None),
                 unit_state="declared" if getattr(field, "unit", None) is not None else "unproven",
                 quantile_method=(
@@ -687,6 +685,7 @@ def build_analysis(
             }
         )
 
+    measure_populations: dict[str, str] = {}
     for node in nodes:
         if node.kind != "aggregate" or node.catalog_ref is None:
             continue
