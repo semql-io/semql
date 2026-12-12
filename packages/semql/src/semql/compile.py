@@ -1269,11 +1269,12 @@ def _check_field_visibility(
             return True
         return any(r in viewer.roles for r in field_required)
 
-    # Walk every ref: measures, dimensions, time_dimension, segments,
-    # filters (dimension), where-tree leaves, having (dimension), order.
+    # Walk every ref, including unused alias targets: resolution validates
+    # those declarations even when no output clause uses the alias.
     refs: list[str] = []
     refs.extend(q.measures)
     refs.extend(q.dimensions)
+    refs.extend(q.aliases.values())
     if q.time_dimension is not None:
         refs.append(q.time_dimension.dimension)
     for f in q.filters:
@@ -1305,37 +1306,46 @@ def _check_field_visibility(
         cube_name, _, field_name = ref.partition(".")
         if not cube_name or not field_name:
             continue
-        # Resolve view alias to the underlying cube.field before the
-        # role check — a view ref ``view.local`` maps to an underlying
-        # ``cube.field`` that may carry required_roles.
-        if views_map and cube_name in views_map:
-            view = views_map[cube_name]
-            underlying_ref = view.fields.get(field_name)
-            if underlying_ref is None:
-                continue  # missing view field caught by resolver
-            cube_name, _, field_name = underlying_ref.partition(".")
-            if not cube_name or not field_name:
-                continue
-        cube = catalog.get(cube_name)
-        if cube is None:
-            continue
-        field = (
-            next((segment for segment in cube.segments if segment.name == field_name), None)
-            if is_segment
-            else find_field(cube, field_name)
-        )
-        if field is None or not _sees(field.required_roles):
-            # Use the ordinary resolver's unknown-field diagnostic, but never
-            # let its hints or alternatives enumerate role-hidden fields.
-            visible_cube = cube.model_copy(
-                update={
-                    "measures": [f for f in cube.measures if _sees(f.required_roles)],
-                    "dimensions": [f for f in cube.dimensions if _sees(f.required_roles)],
-                    "time_dimensions": [f for f in cube.time_dimensions if _sees(f.required_roles)],
-                    "segments": [f for f in cube.segments if _sees(f.required_roles)],
-                }
+        # Resolve authorization against declarations, but keep the submitted
+        # view coordinates in diagnostics: canonical targets are not public.
+        view = views_map.get(cube_name) if views_map else None
+        owner_name, declaration_name = cube_name, field_name
+        if view is not None:
+            owner_name, _, declaration_name = view.fields.get(field_name, "").partition(".")
+        cube = catalog.get(owner_name)
+        if cube is None and view is None:
+            continue  # ordinary resolver reports unknown cubes
+        field = None
+        if cube is not None:
+            field = (
+                next(
+                    (segment for segment in cube.segments if segment.name == declaration_name),
+                    None,
+                )
+                if is_segment
+                else find_field(cube, declaration_name)
             )
-            raise unknown_field_error(visible_cube, field_name)
+        if field is not None and _sees(field.required_roles):
+            continue
+
+        # A diagnostic needs only names, not a replacement catalog declaration.
+        # Removing fields from a Cube would invalidate dependent rollups,
+        # required filters, drill paths, and physical-source mappings.
+        visible_names: set[str] = set()
+        if view is not None:
+            for local_name, target in view.fields.items():
+                target_cube, _, target_name = target.partition(".")
+                owner = catalog.get(target_cube)
+                target_field = find_field(owner, target_name) if owner is not None else None
+                if target_field is not None and _sees(target_field.required_roles):
+                    visible_names.add(local_name)
+        elif cube is not None:
+            visible_names.update(
+                declaration.name
+                for declaration in chain(cube.measures, cube.dimensions, cube.time_dimensions)
+                if _sees(declaration.required_roles)
+            )
+        raise unknown_field_error(cube_name, field_name, visible_names)
 
 
 def visible_query_catalog(
@@ -1549,6 +1559,7 @@ class _CompileEnv:
         allow_unbounded_ungrouped: bool,
         plan: LogicalPlan | None = None,
         catalog_context: CatalogContext | None = None,
+        discovery_catalog: dict[str, Cube] | None = None,
     ) -> None:
         # ``plan`` — a prebuilt :class:`LogicalPlan` the env must *trust*
         # verbatim instead of re-lowering ``q`` itself.  ``compile_plan``
@@ -1573,8 +1584,16 @@ class _CompileEnv:
         # Physical scans use the declared source vocabulary, not synthetic
         # fields introduced by federation above the source/UNION boundary.
         self.physical_scan_catalog: dict[str, Cube] = {}
+        # Retain the trusted namespace only to recognize inactive qualifiers in
+        # discarded dependency SQL. Routing, resolution, and emission below use
+        # the authorized catalog, never this discovery-only reference.
+        self.discovery_catalog = catalog if discovery_catalog is None else discovery_catalog
         _validate_query_invariants(q, allow_unbounded_ungrouped=allow_unbounded_ungrouped)
         require_query_capabilities(q)
+
+        # Gate the original declarations before routing or resolution can expose
+        # protected names through a validation/type error or a view target.
+        catalog = visible_query_catalog(q, catalog, viewer, policy, views)
 
         # Rollup routing — check before resolution. When a rollup
         # covers the query, the plan→plan transform rewrites the
@@ -1606,11 +1625,7 @@ class _CompileEnv:
         # Viewer-filtered view of the catalog: META reflection cubes must only
         # expose cubes the current viewer can see (SEMQL-META-REFLECTION-AUTH-BYPASS).
         # For an unauthed viewer (None) this equals the full catalog.
-        self.visible_catalog: dict[str, Cube] = (
-            {k: v for k, v in catalog.items() if viewer_sees(v, viewer, policy)}
-            if viewer is not None
-            else catalog
-        )
+        self.visible_catalog: dict[str, Cube] = catalog
         self.group_by_alias = group_by_alias
         self.having_alias = having_alias
         self.dialects = dialects
@@ -1675,7 +1690,6 @@ class _CompileEnv:
 
         _check_lifecycle(self.touched)
         _check_viewer_authorization(self.touched, viewer, policy)
-        _check_field_visibility(q, catalog, viewer, self.views_map)
         _check_required_filters(self.touched, q)
         _check_alias_uniqueness(self.touched)
 
@@ -2414,9 +2428,10 @@ class _CompileEnv:
         # Inactive cubes may share aliases with this source. Give their names
         # nonlocal discovery-only qualifiers instead of impersonating a local
         # column. Active aliases and identifier context keep normal precedence.
-        # A fragment's execution catalog omits other backends; only discovery
-        # may recognize their original, authorized declarations.
-        discovery_catalog = self.physical_scan_catalog or self.catalog
+        # A fragment's execution catalog omits other backends. Native catalog
+        # authorization also removes denied cubes. Only discarded dependency
+        # discovery may recognize those names; no fields or scopes are resolved.
+        discovery_catalog = self.discovery_catalog
         precedence = {*self.cube_aliases, *self.cube_aliases.values(), *self.ctx}
         reserved = {
             key.casefold()
@@ -2438,7 +2453,7 @@ class _CompileEnv:
         aliases.update(self.cube_aliases)
 
         def resolve_dependency_sql(sql: str) -> str:
-            return resolve_sql(sql, aliases, self.ctx)
+            return resolve_sql(sql, aliases, self.ctx, diagnostic_aliases=self.cube_aliases)
 
         def resolve_table_sql(sql: str) -> str:
             # Physical table templates contain identifier-context slots, not
@@ -4471,6 +4486,7 @@ def compile_federated_fragment(
     catalog_context: CatalogContext | None,
     source_catalog: dict[str, Cube],
     source_time_window: TimeWindow | None,
+    discovery_catalog: dict[str, Cube],
     _allow_unbounded_ungrouped: bool = False,
 ) -> CompiledQuery:
     """Compile private scalar projections with ordinary typed value binds.
@@ -4497,6 +4513,7 @@ def compile_federated_fragment(
         scope_fns=scope_fns,
         allow_unbounded_ungrouped=_allow_unbounded_ungrouped,
         catalog_context=catalog_context,
+        discovery_catalog=discovery_catalog,
     )
     env.predicate_projections = predicate_projections
     env.physical_scan_catalog = source_catalog
@@ -4525,6 +4542,7 @@ def compile_query(
     scope_fns: dict[str, ScopeFn] | None = None,
     _allow_unbounded_ungrouped: bool = False,
     catalog_context: CatalogContext | None = None,
+    _discovery_catalog: dict[str, Cube] | None = None,
 ) -> CompiledQuery:
     """Compile a SemanticQuery to a CompiledQuery bundle.
 
@@ -4571,6 +4589,7 @@ def compile_query(
         scope_fns=scope_fns,
         allow_unbounded_ungrouped=_allow_unbounded_ungrouped,
         catalog_context=catalog_context,
+        discovery_catalog=_discovery_catalog,
     )
     return env.emit()
 

@@ -156,6 +156,13 @@ non-additive symmetric aggregation or change existing AVG fallback behavior.
 
 ## Predicate and authorization contracts
 
+Viewer-bound diagnostics use visible submitted names, including view-local
+labels and every alias target. Hidden and unknown declarations retain the same
+error classification without exposing private hints or catalog-validation
+details. Denied cubes cannot enter native rollup routing. Trusted inactive SQL
+qualifiers remain recognizable during physical-source discovery, including
+through federation, without authorizing those cubes or expanding their context.
+
 Automatic semi-join planning now requires the same predicate-equivalence and
 NULL-extension premises as ordinary federation, plus a nonmultiplying lookup.
 Source-size hints cannot select a different qualifying population.

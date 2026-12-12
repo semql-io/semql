@@ -31,6 +31,10 @@ packages version in lockstep. Format loosely follows
   fragment version before the first database call.
 - Apply field authorization consistently to dimension input aliases, retain
   canonical identity through residual dependencies, and preserve output aliases.
+- Keep denied and unknown declarations indistinguishable in view, alias, rollup
+  and staged-key diagnostics. Build suggestions from visible names without
+  reconstructing catalog models; inactive private qualifiers remain recognizable
+  without authorizing their resolution or execution.
 - Preserve final measure masks and masking metadata in raw-row federation,
   including empty aggregates and custom constants, without fetching inputs
   needed only for masked outputs.

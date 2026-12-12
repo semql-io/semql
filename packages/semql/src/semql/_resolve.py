@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from typing import TYPE_CHECKING, Any
@@ -50,18 +50,23 @@ def resolve_sql(
     sql: str,
     cube_aliases: dict[str, str],
     context: dict[str, str],
+    *,
+    diagnostic_aliases: dict[str, str] | None = None,
 ) -> str:
     """Resolve catalog aliases and safe identifier-context substitutions.
 
     Cube names and aliases take precedence over context. Typed ClickHouse
     parameters and ``{ctx.X}`` value placeholders are left untouched; their
     owners handle them separately rather than interpolating values as SQL.
+    Discovery may recognize additional inactive qualifiers; ``diagnostic_aliases``
+    limits the vocabulary reported by that discovery-only call.
     """
     alias_lookup: dict[str, str] = {}
     for cube_name, alias in cube_aliases.items():
         alias_lookup[alias] = alias
         alias_lookup[cube_name] = alias
-    known = sorted({*alias_lookup, *context})
+    reported_aliases = cube_aliases if diagnostic_aliases is None else diagnostic_aliases
+    known = sorted({*reported_aliases, *reported_aliases.values(), *context})
 
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
@@ -124,7 +129,7 @@ def resolve_field(
     field = find_field(cube, field_name)
     if field is not None:
         return cube, field
-    raise unknown_field_error(cube, field_name)
+    raise unknown_field_error(cube.name, field_name, cube.field_names())
 
 
 def find_field(cube: Cube, field_name: str) -> Measure | Dimension | TimeDimension | Segment | None:
@@ -162,12 +167,14 @@ def field_reference_matches(
     return resolved is not None and type(resolved) is type(field) and resolved.name == field.name
 
 
-def unknown_field_error(cube: Cube, field_name: str) -> UnknownIdentifierError:
-    """Build an unknown-field diagnostic without attempting another resolution."""
-    cube_name = cube.name
-    hint = closest_match(field_name, cube.field_names())
-    alternatives = difflib.get_close_matches(field_name, list(cube.field_names()), n=3, cutoff=0.4)
-    known = ", ".join(sorted(cube.field_names()))
+def unknown_field_error(
+    cube_name: str, field_name: str, field_names: Collection[str]
+) -> UnknownIdentifierError:
+    """Build a diagnostic from the caller's authorized name vocabulary."""
+    names = sorted(field_names)
+    hint = closest_match(field_name, names)
+    alternatives = difflib.get_close_matches(field_name, names, n=3, cutoff=0.4)
+    known = ", ".join(names)
     suffix = f" Did you mean {hint!r}?" if hint else ""
     return UnknownIdentifierError(
         f"Unknown field {field_name!r} on cube {cube_name!r}. Known fields: {known}.{suffix}",

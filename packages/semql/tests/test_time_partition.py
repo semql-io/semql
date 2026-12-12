@@ -10,6 +10,7 @@ plus the model-level validation guards.
 from __future__ import annotations
 
 from collections import Counter
+from typing import Literal
 
 import duckdb
 import pytest
@@ -35,6 +36,7 @@ from semql import (
     TimeWindow,
     View,
     compare_analysis,
+    compile_federated_query,
     compile_query,
 )
 from semql.compile import CompiledQuery, compile_plan, explain_plan
@@ -2059,6 +2061,167 @@ def test_partitioned_emitted_security_still_requires_context(outside_sources: bo
                 ),
             )
         )
+
+
+@pytest.mark.parametrize("entry", ["native", "distributive", "raw_rows"])
+@pytest.mark.parametrize("gate", ["roles", "policy"])
+@pytest.mark.parametrize("foreign_alias", ["r", "o"])
+@pytest.mark.parametrize("outside_sources", [False, True])
+def test_partitioned_unused_private_segment_does_not_authorize_or_expand_its_cube(
+    gate: str,
+    foreign_alias: str,
+    outside_sources: bool,
+    entry: Literal["native", "distributive", "raw_rows"],
+) -> None:
+    orders = _execution_orders(
+        dimensions=[],
+        measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")],
+        segments=[
+            Segment(
+                name="rate_priority",
+                sql="{orders}.priority = {rates}.required_priority + {ctx.unavailable_priority}",
+            )
+        ],
+    )
+    rates = Cube(
+        name="rates",
+        alias=foreign_alias,
+        dialect=Dialect.DUCKDB,
+        table="private_rates",
+        required_roles=["admin"] if gate == "roles" else [],
+        security_sql="{rates}.owner = {ctx.private_owner}",
+        security_ctx_keys=["private_owner"],
+        dimensions=[
+            Dimension(
+                name="required_priority",
+                sql=f"{{{foreign_alias}}}.required_priority",
+                type="number",
+            )
+        ],
+    )
+
+    def policy(candidate: Cube, _viewer: AuthContext) -> bool:
+        return candidate.name != "rates"
+
+    catalog = Catalog([orders, rates], policy=policy if gate == "policy" else None)
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+    query = SemanticQuery(
+        measures=["orders.revenue"],
+        time_dimension=(
+            TimeWindow(
+                dimension="orders.placed_at",
+                granularity="month",
+                range=("2010-01-01", "2011-01-01"),
+            )
+            if outside_sources
+            else None
+        ),
+    )
+
+    def compile_request(request: SemanticQuery, owner: Catalog) -> CompiledQuery:
+        if entry == "native":
+            return owner.compile(request, viewer=viewer)
+        return compile_federated_query(
+            request,
+            owner.as_dict(),
+            viewer=viewer,
+            policy=policy if gate == "policy" else None,
+            mode=entry,
+        ).fragments[0]
+
+    compiled = compile_request(query, catalog)
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE orders_archive(amount INTEGER, placed_at TIMESTAMP, priority INTEGER);"
+            "INSERT INTO orders_archive VALUES (5, '2023-01-01', 1);"
+            "CREATE TABLE orders_live(amount INTEGER, placed_at TIMESTAMP, priority INTEGER);"
+            "INSERT INTO orders_live VALUES (7, '2025-01-01', 2)"
+        )
+        actual = connection.execute(compiled.sql, compiled.params).fetchall()
+    assert actual == ([] if outside_sources else [(12,)])
+    for inactive in ("private_rates", "required_priority", "private_owner", "unavailable_priority"):
+        assert inactive not in compiled.sql
+    if not outside_sources:
+        assert not compiled.params
+
+    # Recognition is not execution authorization. Remove the unrelated missing
+    # value from this active declaration so the refusal tests the foreign cube.
+    active_orders = orders.model_copy(
+        update={
+            "segments": [
+                Segment(name="rate_priority", sql="{orders}.priority = {rates}.required_priority")
+            ]
+        }
+    )
+    with pytest.raises(PlaceholderError) as selected:
+        compile_request(
+            SemanticQuery(measures=["orders.revenue"], segments=["orders.rate_priority"]),
+            Catalog([active_orders, rates], policy=policy if gate == "policy" else None),
+        )
+    assert selected.value.placeholder == "rates"
+    assert "rates" not in selected.value.known
+    public = str(selected.value.to_public_payload())
+    assert "rates" not in public
+    assert "private_owner" not in public
+    with pytest.raises(CompileError) as denied:
+        compile_request(SemanticQuery(dimensions=["rates.required_priority"]), catalog)
+    denied_payloads = str((denied.value.to_payload(), denied.value.to_public_payload()))
+    assert "required_priority" not in denied_payloads
+    assert "private_rates" not in denied_payloads
+    assert "private_owner" not in denied_payloads
+
+
+@pytest.mark.parametrize("entry", ["native", "distributive", "raw_rows"])
+@pytest.mark.parametrize("gate", ["roles", "policy"])
+def test_partition_discovery_unknown_placeholder_hints_exclude_denied_namespace(
+    gate: str, entry: Literal["native", "distributive", "raw_rows"]
+) -> None:
+    orders = _execution_orders(
+        dimensions=[],
+        measures=[Measure(name="revenue", sql="{o}.amount", agg="sum")],
+        segments=[
+            Segment(
+                name="unused",
+                sql="{orders}.priority = {unknown_rates}.required_priority + {rates}.secret",
+            )
+        ],
+    )
+    rates = Cube(
+        name="rates",
+        alias="private_alias",
+        dialect=Dialect.DUCKDB,
+        table="private_rates",
+        required_roles=["admin"] if gate == "roles" else [],
+        dimensions=[Dimension(name="secret", sql="{private_alias}.secret", type="number")],
+    )
+
+    def policy(candidate: Cube, _viewer: AuthContext) -> bool:
+        return candidate.name != "rates"
+
+    with pytest.raises(PlaceholderError) as error:
+        if entry == "native":
+            Catalog([orders, rates], policy=policy if gate == "policy" else None).compile(
+                SemanticQuery(measures=["orders.revenue"]),
+                viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+            )
+        else:
+            compile_federated_query(
+                SemanticQuery(measures=["orders.revenue"]),
+                {"orders": orders, "rates": rates},
+                viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+                policy=policy if gate == "policy" else None,
+                mode=entry,
+            )
+    assert error.value.placeholder == "unknown_rates"
+    assert "orders" in error.value.known
+    assert "o" in error.value.known
+    for protected in ("rates", "private_alias", "private_rates", "secret"):
+        assert protected not in error.value.known
+    payloads = str((error.value.to_payload(), error.value.to_public_payload()))
+    for protected in ("private_alias", "private_rates", "secret"):
+        assert protected not in payloads
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
 
 
 @pytest.mark.parametrize("foreign_alias", ["r", "o"])

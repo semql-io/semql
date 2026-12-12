@@ -2079,6 +2079,7 @@ def _compile_raw_rows(
     policy: PolicyFn | None,
     scope_fns: dict[str, ScopeFn] | None,
     catalog_context: CatalogContext | None,
+    discovery_catalog: dict[str, Cube],
 ) -> FederatedPlan:
     partitions = [
         _build_partition_sub_query_raw_rows(
@@ -2109,6 +2110,7 @@ def _compile_raw_rows(
             catalog_context=catalog_context,
             source_catalog=catalog,
             source_time_window=q.time_dimension,
+            discovery_catalog=discovery_catalog,
         )
         for p in partitions
     ]
@@ -2317,6 +2319,7 @@ def _compile_cross_backend_symmetric(
     policy: PolicyFn | None,
     scope_fns: dict[str, ScopeFn] | None,
     catalog_context: CatalogContext | None,
+    discovery_catalog: dict[str, Cube],
 ) -> FederatedPlan:
     """Emit bridge-primary fact aggregates with observed-fact membership.
 
@@ -2342,6 +2345,7 @@ def _compile_cross_backend_symmetric(
             policy=policy,
             scope_fns=scope_fns,
             catalog_context=catalog_context,
+            _discovery_catalog=discovery_catalog,
         )
 
     # Fragment 0 (primary): the bridge, projecting requested dims + the
@@ -2750,6 +2754,9 @@ def compile_federated_query(
             "Federated compare-mode is not supported in v1.",
             reason="compare_in_federated",
         )
+    # Keep recognition of discarded foreign qualifiers separate from every
+    # authorized catalog used for resolution, routing, and fragment execution.
+    discovery_catalog = catalog
     catalog = visible_query_catalog(q, catalog, viewer, policy, views)
     resolved = resolve_query_fields(q, catalog, views or {})
     touched = list(resolved.touched)
@@ -3103,6 +3110,7 @@ def compile_federated_query(
             policy=policy,
             scope_fns=scope_fns,
             catalog_context=catalog_context,
+            _discovery_catalog=discovery_catalog,
         )
         analysis = c.analysis
         return FederatedPlan(
@@ -3168,6 +3176,7 @@ def compile_federated_query(
                     policy=policy,
                     scope_fns=scope_fns,
                     catalog_context=catalog_context,
+                    discovery_catalog=discovery_catalog,
                 )
                 analysis = build_query_analysis(plan.fragments, plan.merge_spec, symmetric=sym)
                 return dc_replace(
@@ -3203,6 +3212,7 @@ def compile_federated_query(
             policy=policy,
             scope_fns=scope_fns,
             catalog_context=catalog_context,
+            discovery_catalog=discovery_catalog,
         )
         analysis = build_query_analysis(plan.fragments, plan.merge_spec)
         return dc_replace(
@@ -3238,6 +3248,7 @@ def compile_federated_query(
             catalog_context=catalog_context,
             source_catalog=catalog,
             source_time_window=q.time_dimension,
+            discovery_catalog=discovery_catalog,
             _allow_unbounded_ungrouped=True,
         )
         for p in partitions

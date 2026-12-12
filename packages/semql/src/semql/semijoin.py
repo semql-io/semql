@@ -148,8 +148,8 @@ def _visible_key_declaration(
             raise
     else:
         return _resolve_key_declaration(catalog, ref, role, views, viewer)
-    # The field gate reports a view's canonical target. Raise outside its
-    # handler so neither diagnostics nor exception context retain that identity.
+    # Normalize hidden and missing view labels to the staged key contract.
+    # Raise outside the handler so exception context cannot retain diagnostics.
     raise _unavailable_key(ref, role)
 
 

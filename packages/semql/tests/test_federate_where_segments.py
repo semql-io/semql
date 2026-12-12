@@ -29,10 +29,13 @@ from semql import (
     Measure,
     Segment,
     SemanticQuery,
+    TimeDimension,
+    TimePartition,
+    TimePartitionedSource,
     compile_federated_query,
 )
-from semql.errors import UnknownIdentifierError
-from semql.federate import FederationMode
+from semql.errors import PlaceholderError, UnknownIdentifierError
+from semql.federate import FederatedPlan, FederationMode
 from semql.spec import BoolExpr
 from semql_engine import AdapterResult, Engine
 
@@ -83,6 +86,217 @@ def _customers(dialect: Dialect = Dialect.BIGQUERY) -> Cube:
 
 def _catalog() -> dict[str, Cube]:
     return {c.name: c for c in (_orders(), _customers())}
+
+
+def _private_partition_catalog(gate: str, foreign_alias: str) -> dict[str, Cube]:
+    cubes = [
+        _orders(Dialect.DUCKDB),
+        _customers(Dialect.POSTGRES),
+    ]
+    catalog: dict[str, Cube] = {}
+    for cube in cubes:
+        sources = (
+            [
+                TimePartitionedSource(
+                    name="archive", table="orders_archive", range_end="2024-01-01"
+                ),
+                TimePartitionedSource(name="live", table="orders_live", range_start="2024-01-01"),
+            ]
+            if cube.name == "orders"
+            else [TimePartitionedSource(name="all_customers", table="customers_all")]
+        )
+        catalog[cube.name] = cube.model_copy(
+            update={
+                "table": "",
+                "time_dimensions": [TimeDimension(name="started", sql=f"{{{cube.alias}}}.started")],
+                "time_partition": TimePartition(time_dimension="started"),
+                "physical_sources": sources,
+                "segments": [
+                    Segment(
+                        name="private_rate",
+                        sql=(
+                            f"{{{cube.name}}}.priority = {{rates}}.required_priority "
+                            "+ {ctx.unavailable_priority}"
+                        ),
+                    )
+                ],
+            }
+        )
+    catalog["rates"] = Cube(
+        name="rates",
+        alias=foreign_alias,
+        dialect=Dialect.BIGQUERY,
+        table="private_rates",
+        required_roles=["admin"] if gate == "roles" else [],
+        security_sql="{rates}.owner = {ctx.private_owner}",
+        security_ctx_keys=["private_owner"],
+        dimensions=[
+            Dimension(
+                name="required_priority",
+                sql=f"{{{foreign_alias}}}.required_priority",
+                type="number",
+            )
+        ],
+    )
+    return catalog
+
+
+def _run_private_partition_plan(plan: FederatedPlan) -> list[tuple[object, ...]]:
+    # Both are isolated local SQL sources. This exercises fragment discovery
+    # and merge behavior, not native PostgreSQL provider conformance.
+    with duckdb.connect(":memory:") as orders, duckdb.connect(":memory:") as customers:
+        orders.execute(
+            "CREATE TABLE orders_archive("
+            "id INTEGER, customer_id INTEGER, status VARCHAR, amount INTEGER, "
+            "started TIMESTAMP, priority INTEGER);"
+            "INSERT INTO orders_archive VALUES "
+            "(1,10,'paid',5,'2023-01-01',1),(3,11,'paid',100,'2023-01-01',2);"
+            "CREATE TABLE orders_live("
+            "id INTEGER, customer_id INTEGER, status VARCHAR, amount INTEGER, "
+            "started TIMESTAMP, priority INTEGER);"
+            "INSERT INTO orders_live VALUES (2,10,'paid',7,'2025-01-01',3)"
+        )
+        customers.execute(
+            "CREATE TABLE customers_all("
+            "id INTEGER, region VARCHAR, tier VARCHAR, started TIMESTAMP, priority INTEGER);"
+            "INSERT INTO customers_all VALUES "
+            "(10,'EU','gold','2025-01-01',1),(11,'US','silver','2025-01-01',2);"
+            "CREATE TABLE reviews(customer_id INTEGER, points INTEGER);"
+            "INSERT INTO reviews VALUES (10,2),(10,3),(11,4)"
+        )
+
+        class _Adapter:
+            def __init__(self, connection: duckdb.DuckDBPyConnection) -> None:
+                self.connection = connection
+
+            def execute(self, sql: str, params: Mapping[str, object]) -> AdapterResult:
+                cursor = self.connection.execute(sql, params)
+                return AdapterResult(
+                    columns=[column[0] for column in cursor.description],
+                    rows=cursor.fetchall(),
+                )
+
+        engine = Engine()
+        engine.register(Dialect.DUCKDB, _Adapter(orders))
+        engine.register(Dialect.POSTGRES, _Adapter(customers))
+        return engine.run(plan).rows
+
+
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("gate", ["roles", "policy"])
+@pytest.mark.parametrize("foreign_alias", ["r", "o", "c"])
+def test_partitioned_federated_fragments_recognize_only_discarded_private_qualifiers(
+    mode: str, gate: str, foreign_alias: str
+) -> None:
+    catalog = _private_partition_catalog(gate, foreign_alias)
+    query = SemanticQuery(measures=["orders.revenue"], dimensions=["customers.region"])
+    viewer = AuthContext(viewer_id="reader", roles=["reader"])
+
+    def policy(cube: Cube, _viewer: AuthContext) -> bool:
+        return cube.name != "rates"
+
+    plan = compile_federated_query(
+        query,
+        catalog,
+        viewer=viewer,
+        policy=policy if gate == "policy" else None,
+        mode=cast(FederationMode, mode),
+    )
+    assert sorted(_run_private_partition_plan(plan)) == [("EU", 12), ("US", 100)]
+    for fragment in plan.fragments:
+        assert "rates" not in fragment.touched_cube_names
+        assert not fragment.params
+        for private in (
+            "private_rates",
+            "required_priority",
+            "private_owner",
+            "unavailable_priority",
+        ):
+            assert private not in fragment.sql
+
+    with pytest.raises(UnknownIdentifierError) as denied:
+        compile_federated_query(
+            query.model_copy(update={"dimensions": ["rates.required_priority"]}),
+            catalog,
+            viewer=viewer,
+            policy=policy if gate == "policy" else None,
+            mode=cast(FederationMode, mode),
+        )
+    assert denied.value.kind == "cube"
+    assert denied.value.name == "rates"
+    payloads = json.dumps([denied.value.to_payload(), denied.value.to_public_payload()])
+    for private in ("private_rates", "required_priority", "private_owner"):
+        assert private not in payloads
+
+    broken = catalog["orders"].model_copy(
+        update={
+            "segments": [
+                Segment(
+                    name="unused",
+                    sql="{orders}.priority = {missing_dependency}.code + {rates}.required_priority",
+                )
+            ]
+        }
+    )
+    with pytest.raises(PlaceholderError) as unknown:
+        compile_federated_query(
+            query,
+            {**catalog, "orders": broken},
+            viewer=viewer,
+            policy=policy if gate == "policy" else None,
+            mode=cast(FederationMode, mode),
+        )
+    assert unknown.value.placeholder == "missing_dependency"
+    assert "rates" not in unknown.value.known
+    payloads = json.dumps([unknown.value.to_payload(), unknown.value.to_public_payload()])
+    for private in ("private_rates", "required_priority", "private_owner"):
+        assert private not in payloads
+
+
+@pytest.mark.parametrize("gate", ["roles", "policy"])
+@pytest.mark.parametrize("foreign_alias", ["r", "o", "c"])
+def test_symmetric_federation_keeps_the_discovery_namespace_out_of_execution(
+    gate: str, foreign_alias: str
+) -> None:
+    catalog = _private_partition_catalog(gate, foreign_alias)
+    catalog["reviews"] = Cube(
+        name="reviews",
+        alias="v",
+        dialect=Dialect.POSTGRES,
+        table="reviews",
+        dimensions=[Dimension(name="customer_id", sql="{v}.customer_id", type="number")],
+        measures=[Measure(name="points", sql="{v}.points", agg="sum")],
+        joins=[
+            Join(
+                to="customers",
+                relationship="many_to_one",
+                on="{v}.customer_id = {c}.id",
+            )
+        ],
+    )
+
+    def policy(cube: Cube, _viewer: AuthContext) -> bool:
+        return cube.name != "rates"
+
+    plan = compile_federated_query(
+        SemanticQuery(
+            measures=["orders.revenue", "reviews.points"], dimensions=["customers.region"]
+        ),
+        catalog,
+        viewer=AuthContext(viewer_id="reader", roles=["reader"]),
+        policy=policy if gate == "policy" else None,
+    )
+    assert sorted(_run_private_partition_plan(plan)) == [("EU", 12, 5), ("US", 100, 4)]
+    for fragment in plan.fragments:
+        assert "rates" not in fragment.touched_cube_names
+        assert not fragment.params
+        for private in (
+            "private_rates",
+            "required_priority",
+            "private_owner",
+            "unavailable_priority",
+        ):
+            assert private not in fragment.sql
 
 
 @pytest.mark.parametrize("mode", ["distributive", "raw_rows"])

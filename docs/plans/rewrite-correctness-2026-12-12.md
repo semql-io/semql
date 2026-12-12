@@ -601,3 +601,25 @@ passed its own static checks). API comparison found no breaking Python API
 changes. Scoped Large source review reported no remaining P1/P2 findings.
 Full integrated proof and final whole-tree review remain required before
 publication.
+
+### Post-closure visibility and discovery
+
+The complete eight-package source review found a diagnostic reconstruction
+failure: pruning hidden fields from a valid Cube could invalidate its rollups,
+required filters, drill paths or physical mappings, leaking private declaration
+names through validation errors. Diagnostics now consume visible-name
+collections without constructing replacement Cube/View models. Viewer-bound
+views retain submitted local names; every alias target is visibility-gated
+before resolution, and denied cubes cannot enter native rollup routing.
+
+Inactive qualifier recognition remains separate from authorized execution and
+diagnostic vocabularies. The original recognition namespace reaches native,
+single-backend, distributive, raw-row and symmetric delegates without allowing
+denied cube resolution, joins, context expansion or hint disclosure. Public
+positive controls execute independent revenue/bag oracles.
+
+Final scoped checks passed 1,229 compiler/caller tests; Ruff, mypy and Pyright
+passed for seven affected files, and Python API comparison found no breaks.
+Direct Large source review cleared the visibility/discovery closure and its
+direct callers. Symmetric bridge-coordinate and native ClickHouse normalized
+time-binding findings still require closure before integrated publication.
