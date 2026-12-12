@@ -17,11 +17,14 @@ import urllib.request
 import uuid
 from collections import Counter
 from decimal import Decimal
-from typing import Any, LiteralString, cast
+from fractions import Fraction
+from typing import Any, Literal, LiteralString, cast
 
 import duckdb
 import psycopg
 import pytest
+from hypothesis import Phase, example, given, settings
+from hypothesis import strategies as st
 from semql import (
     AuthContext,
     BoolExpr,
@@ -53,14 +56,18 @@ from semql.cohort import (
     compile_cohort_query,
 )
 from semql.compile import CompiledQuery, CompileError, compile_plan
+from semql.dialect import dialect_for
 from semql.logical import Predicate, to_logical_plan
 from semql.model import DimTypeLiteral
 from semql.parse import parse_sql_statement
-from semql.spec import DecimalLiteral, PartitionRank, RankOrder
+from semql.spec import DecimalLiteral, FilterOp, PartitionRank, RankOrder
 from semql.unparse import query_to_sql
 from semql_engine import AdapterResult, DBAPIAdapter, DuckDBAdapter, DuckDBMergeEngine, Engine
 from semql_engine.adapter import Adapter
 from semql_engine.cohort import run_cohort
+from sqlglot import parse_one
+from sqlglot.expressions.core import Expression, Is, Not, Null, Paren, Star
+from sqlglot.expressions.query import Select, Union, Where
 from testcontainers.core.container import DockerContainer
 from testcontainers.core.wait_strategies import ExecWaitStrategy, HttpWaitStrategy
 
@@ -3548,3 +3555,502 @@ def test_partition_raw_dependencies_preserve_identifier_case(
         {cube.name: cube},
     )
     assert backend.rows(compiled) == [expected]
+
+
+# Bounded native-backend metamorphic evidence, independent of the nightly profile.
+# Three Boolean layers, binary branching: <=15 nodes, <=8 leaves, <=24 rows.
+# No ordering/limit rewrite, unsafe expressions, casts or volatile catalog SQL.
+@dataclasses.dataclass(frozen=True)
+class _MetamorphicRow:
+    tenant: str
+    x: int | None
+    y: int | None
+    value: int | None
+
+    def projection(self) -> tuple[int | None, int | None, int | None]:
+        return self.x, self.y, self.value
+
+
+_AUTHORIZED_WITNESSES = (
+    _MetamorphicRow("visible", 1, None, 2),
+    _MetamorphicRow("visible", 1, None, 2),
+    _MetamorphicRow("visible", None, 1, None),
+    _MetamorphicRow("visible", -1, 0, 8),
+    _MetamorphicRow("visible", None, None, 5),
+    _MetamorphicRow("visible", 0, 1, 3),
+)
+_UNAUTHORIZED_WITNESSES = (
+    _MetamorphicRow("hidden", 1, None, 19),
+    _MetamorphicRow("hidden", None, 1, -19),
+)
+_METAMORPHIC_VIEWER = AuthContext(viewer_id="metamorphic", tenant="visible")
+_METAMORPHIC_OPS: tuple[FilterOp, ...] = (
+    "eq",
+    "neq",
+    "gt",
+    "lt",
+    "gte",
+    "lte",
+    "in",
+    "not_in",
+    "is_null",
+    "not_null",
+)
+_METAMORPHIC_BOOLEAN_OPS: tuple[Literal["and", "or", "not"], ...] = ("and", "or", "not")
+
+
+@st.composite
+def _metamorphic_leaves(draw: st.DrawFn) -> Filter:
+    dimension = draw(st.sampled_from(("metamorphic.x", "metamorphic.y", "metamorphic.value")))
+    op = draw(st.sampled_from(_METAMORPHIC_OPS))
+    if op in ("is_null", "not_null"):
+        values: list[int] = []
+    elif op in ("in", "not_in"):
+        values = draw(st.lists(st.integers(-3, 3), min_size=1, max_size=3, unique=True))
+    else:
+        values = [draw(st.integers(-3, 3))]
+    return Filter(dimension=dimension, op=op, values=values)
+
+
+def _metamorphic_nodes(depth: int) -> st.SearchStrategy[BoolExpr | Filter]:
+    if depth == 0:
+        return _metamorphic_leaves()
+    return st.one_of(_metamorphic_leaves(), _metamorphic_predicates(depth))
+
+
+@st.composite
+def _metamorphic_predicates(draw: st.DrawFn, depth: int = 3) -> BoolExpr:
+    op = draw(st.sampled_from(_METAMORPHIC_BOOLEAN_OPS))
+    arity = 1 if op == "not" else 2
+    children = draw(st.lists(_metamorphic_nodes(depth - 1), min_size=arity, max_size=arity))
+    return BoolExpr(op=op, children=children)
+
+
+def _metamorphic_extra_rows() -> st.SearchStrategy[tuple[_MetamorphicRow, ...]]:
+    nullable = st.one_of(st.none(), st.integers(-3, 3))
+    return st.lists(
+        st.builds(
+            _MetamorphicRow,
+            tenant=st.sampled_from(("visible", "hidden")),
+            x=nullable,
+            y=nullable,
+            value=st.one_of(st.none(), st.integers(-9, 9)),
+        ),
+        max_size=16,
+    ).map(tuple)
+
+
+def _evaluate_membership(predicate: BoolExpr | Filter, row: _MetamorphicRow) -> bool | None:
+    """Independent SQL 3VL over fixture values; never consult CNF or emitted SQL."""
+    if isinstance(predicate, BoolExpr):
+        children = [_evaluate_membership(child, row) for child in predicate.children]
+        if predicate.op == "not":
+            return None if children[0] is None else not children[0]
+        if predicate.op == "and":
+            if False in children:
+                return False
+            return None if None in children else True
+        if True in children:
+            return True
+        return None if None in children else False
+
+    match predicate.dimension:
+        case "metamorphic.x":
+            value = row.x
+        case "metamorphic.y":
+            value = row.y
+        case "metamorphic.value":
+            value = row.value
+        case _:
+            raise AssertionError(f"Unexpected fixture dimension: {predicate.dimension}")
+    if predicate.op == "is_null":
+        return value is None
+    if predicate.op == "not_null":
+        return value is not None
+    if value is None:
+        return None
+    values = predicate.values
+    assert all(isinstance(item, int) and not isinstance(item, bool) for item in values)
+    if predicate.op == "in":
+        return value in values
+    if predicate.op == "not_in":
+        return value not in values
+    scalar = values[0]
+    assert isinstance(scalar, int)
+    match predicate.op:
+        case "eq":
+            return value == scalar
+        case "neq":
+            return value != scalar
+        case "gt":
+            return value > scalar
+        case "lt":
+            return value < scalar
+        case "gte":
+            return value >= scalar
+        case "lte":
+            return value <= scalar
+        case _:
+            raise AssertionError(f"Unexpected fixture operator: {predicate.op}")
+
+
+@pytest.fixture(scope="module")
+def metamorphic_catalog(backend: _Backend) -> dict[str, Cube]:
+    table = f"{backend.prefix}metamorphic_rows"
+    if backend.dialect == Dialect.CLICKHOUSE:
+        backend.setup(
+            f"CREATE TABLE {table} (tenant String, x Nullable(Int32), "
+            "y Nullable(Int32), v Nullable(Int32)) ENGINE=Memory"
+        )
+    else:
+        backend.setup(f"CREATE TABLE {table} (tenant VARCHAR, x INTEGER, y INTEGER, v INTEGER)")
+    cube = Cube(
+        name="metamorphic",
+        table=table,
+        alias="m",
+        dialect=backend.dialect,
+        tenancy="discriminator",
+        tenancy_columns=["tenant"],
+        dimensions=[
+            Dimension(name="x", sql="{m}.x", type="number"),
+            Dimension(name="y", sql="{m}.y", type="number"),
+            Dimension(name="value", sql="{m}.v", type="number"),
+        ],
+        measures=[
+            Measure(name="total", sql="{m}.v", agg="sum"),
+            Measure(name="nonnull", sql="{m}.v", agg="count"),
+            Measure(name="mean", sql="{m}.v", agg="avg"),
+        ],
+    )
+    return {cube.name: cube}
+
+
+def _load_metamorphic_rows(backend: _Backend, rows: tuple[_MetamorphicRow, ...]) -> None:
+    # Reset only this fixture's disposable table. Values are generated integers,
+    # NULLs and the two fixed tenant labels, not caller/catalog SQL.
+    table = f"{backend.prefix}metamorphic_rows"
+    backend.setup(f"TRUNCATE TABLE {table}")
+    literals = [
+        "('"
+        + row.tenant
+        + "',"
+        + ",".join("NULL" if value is None else str(value) for value in row.projection())
+        + ")"
+        for row in rows
+    ]
+    if literals:
+        backend.setup(f"INSERT INTO {table} VALUES " + ",".join(literals))
+
+
+def _compile_metamorphic_pair(
+    query: SemanticQuery, catalog: dict[str, Cube]
+) -> tuple[CompiledQuery, CompiledQuery]:
+    assert query.where is not None
+    normalized = to_logical_plan(query, catalog)
+    # Lowering already normalizes. Restore the supplied tree for an actual
+    # before/after execution comparison, rather than normalize both sides.
+    original = dataclasses.replace(normalized, filters=[Predicate(expr=query.where)])
+    return (
+        compile_plan(original, catalog, viewer=_METAMORPHIC_VIEWER),
+        compile_plan(normalized, catalog, viewer=_METAMORPHIC_VIEWER),
+    )
+
+
+def _metamorphic_partitions(compiled: CompiledQuery) -> tuple[Select, Select, Select]:
+    """Keep source authorization and bindings; vary only the outer predicate."""
+    original = parse_one(compiled.sql, read=dialect_for(compiled.dialect))
+    assert isinstance(original, Select)
+    where = original.args.get("where")
+    assert isinstance(where, Where)
+    predicate = where.this
+    assert isinstance(predicate, Expression)
+    false = original.copy()
+    false.set("where", Where(this=Not(this=Paren(this=predicate.copy()))))
+    unknown = original.copy()
+    # Parenthesize the WHOLE compound predicate. NOT(p OR NOT p) stays
+    # UNKNOWN, and therefore cannot select this partition.
+    unknown.set("where", Where(this=Is(this=Paren(this=predicate.copy()), expression=Null())))
+    return original, false, unknown
+
+
+def _metamorphic_bag(
+    backend: _Backend, sql: str, params: dict[str, Any]
+) -> Counter[tuple[object, ...]]:
+    return Counter(tuple(row) for row in backend.adapter.execute(sql, params).rows)
+
+
+_COMPOUND_NULL_PREDICATE = BoolExpr(
+    op="or",
+    children=[
+        Filter(dimension="metamorphic.x", op="eq", values=[1]),
+        Filter(dimension="metamorphic.y", op="neq", values=[1]),
+    ],
+)
+_DISTRIBUTED_PREDICATE = BoolExpr(
+    op="or",
+    children=[
+        BoolExpr(
+            op="and",
+            children=[
+                Filter(dimension="metamorphic.x", op="gte", values=[-1]),
+                Filter(dimension="metamorphic.y", op="not_null"),
+            ],
+        ),
+        BoolExpr(
+            op="and",
+            children=[
+                Filter(dimension="metamorphic.x", op="lte", values=[0]),
+                Filter(dimension="metamorphic.y", op="not_in", values=[0, 1]),
+            ],
+        ),
+    ],
+)
+_NEGATED_MEMBERSHIP_PREDICATE = BoolExpr(
+    op="not",
+    children=[
+        BoolExpr(
+            op="or",
+            children=[
+                Filter(dimension="metamorphic.x", op="in", values=[-1, 1]),
+                BoolExpr(
+                    op="not",
+                    children=[Filter(dimension="metamorphic.y", op="is_null")],
+                ),
+            ],
+        ),
+    ],
+)
+
+
+@settings(
+    max_examples=32,
+    derandomize=True,
+    database=None,
+    deadline=None,
+    phases=(Phase.explicit, Phase.generate),
+    report_multiple_bugs=False,
+)
+@given(predicate=_metamorphic_predicates(), extra_rows=_metamorphic_extra_rows())
+@example(predicate=_COMPOUND_NULL_PREDICATE, extra_rows=())
+@example(predicate=_DISTRIBUTED_PREDICATE, extra_rows=())
+@example(predicate=_NEGATED_MEMBERSHIP_PREDICATE, extra_rows=())
+def test_bounded_metamorphic_cnf_and_ternary_bag_reconstruction(
+    backend: _Backend,
+    metamorphic_catalog: dict[str, Cube],
+    predicate: BoolExpr,
+    extra_rows: tuple[_MetamorphicRow, ...],
+) -> None:
+    rows = _AUTHORIZED_WITNESSES + extra_rows + _UNAUTHORIZED_WITNESSES
+    _load_metamorphic_rows(backend, rows)
+    query = SemanticQuery(
+        dimensions=["metamorphic.x", "metamorphic.y", "metamorphic.value"],
+        where=predicate,
+        ungrouped=True,
+        limit=100,  # Nonbinding: at most 24 fixture rows. Not a LIMIT rewrite.
+    )
+    original, normalized = _compile_metamorphic_pair(query, metamorphic_catalog)
+    authorized = [row for row in rows if row.tenant == "visible"]
+    expected = {
+        truth: Counter(
+            row.projection() for row in authorized if _evaluate_membership(predicate, row) is truth
+        )
+        for truth in (True, False, None)
+    }
+    true_bag = _metamorphic_bag(backend, original.sql, original.params)
+    assert true_bag == expected[True]
+    assert _metamorphic_bag(backend, normalized.sql, normalized.params) == expected[True]
+
+    # Compile separately: reusing the predicate's bindings would send unused
+    # parameters to the baseline (which DuckDB correctly rejects).
+    baseline = compile_plan(
+        to_logical_plan(query.model_copy(update={"where": None}), metamorphic_catalog),
+        metamorphic_catalog,
+        viewer=_METAMORPHIC_VIEWER,
+    )
+    baseline_bag = _metamorphic_bag(backend, baseline.sql, baseline.params)
+    assert baseline_bag == Counter(row.projection() for row in authorized)
+    partitions = _metamorphic_partitions(original)
+    dialect = dialect_for(backend.dialect)
+    for truth, branch in zip((False, None), partitions[1:], strict=True):
+        assert (
+            _metamorphic_bag(backend, branch.sql(dialect=dialect), original.params)
+            == expected[truth]
+        )
+    # Execute UNION ALL itself, with subqueries retaining each nonbinding LIMIT;
+    # Python concatenation, sets or count equality would miss bag regressions.
+    wrapped = [
+        Select(expressions=[Star()]).from_(branch.subquery(alias=f"tlp_{index}"))
+        for index, branch in enumerate(partitions)
+    ]
+    reconstructed = Union(
+        this=Union(this=wrapped[0], expression=wrapped[1], distinct=False),
+        expression=wrapped[2],
+        distinct=False,
+    )
+    assert (
+        _metamorphic_bag(backend, reconstructed.sql(dialect=dialect), original.params)
+        == baseline_bag
+    )
+
+
+def _assert_metamorphic_mean_state(
+    result: list[dict[str, Any]], rows: collections.abc.Sequence[_MetamorphicRow]
+) -> tuple[Decimal, int]:
+    values = [row.value for row in rows if row.value is not None]
+    expected_total = sum(values)
+    assert len(result) == 1
+    state = result[0]
+    count = Decimal(str(state["nonnull"]))
+    assert count == len(values)
+    if not values:
+        # Backends differ on SUM(all-NULL/empty). Zero non-NULL count
+        # makes its additive state neutral without treating AVG as zero.
+        assert state["mean"] is None
+        return Decimal(0), 0
+    total = Decimal(str(state["total"]))
+    assert total == expected_total
+    assert float(state["mean"]) == pytest.approx(float(Fraction(expected_total, len(values))))
+    return total, len(values)
+
+
+_UNEVEN_MEAN_PREDICATE = BoolExpr(
+    op="or",
+    children=[
+        Filter(dimension="metamorphic.x", op="gt", values=[0]),
+        Filter(dimension="metamorphic.y", op="lt", values=[0]),
+    ],
+)
+_UNEVEN_MEAN_ROWS = (
+    _MetamorphicRow("visible", 1, 0, 2),
+    _MetamorphicRow("visible", 1, 0, 2),
+    _MetamorphicRow("visible", 1, 0, 8),
+    _MetamorphicRow("visible", -1, 0, 20),
+    _MetamorphicRow("visible", None, 0, 10),
+    _MetamorphicRow("visible", None, 0, None),
+)
+
+
+@settings(
+    max_examples=16,
+    derandomize=True,
+    database=None,
+    deadline=None,
+    phases=(Phase.explicit, Phase.generate),
+    report_multiple_bugs=False,
+)
+@given(
+    predicate=_metamorphic_predicates(),
+    rows=_metamorphic_extra_rows().map(lambda rows: _AUTHORIZED_WITNESSES + rows),
+)
+@example(predicate=_UNEVEN_MEAN_PREDICATE, rows=())
+@example(
+    predicate=_UNEVEN_MEAN_PREDICATE,
+    rows=(
+        _MetamorphicRow("visible", 1, 0, None),
+        _MetamorphicRow("visible", 1, 0, None),
+        _MetamorphicRow("visible", None, 0, None),
+    ),
+)
+@example(predicate=_UNEVEN_MEAN_PREDICATE, rows=_UNEVEN_MEAN_ROWS)
+def test_bounded_metamorphic_mean_recombines_sum_and_nonnull_count(
+    backend: _Backend,
+    metamorphic_catalog: dict[str, Cube],
+    predicate: BoolExpr,
+    rows: tuple[_MetamorphicRow, ...],
+) -> None:
+    _load_metamorphic_rows(backend, rows + _UNAUTHORIZED_WITNESSES)
+    authorized = [row for row in rows if row.tenant == "visible"]
+    query = SemanticQuery(
+        measures=["metamorphic.total", "metamorphic.nonnull", "metamorphic.mean"],
+        where=predicate,
+    )
+    original, normalized = _compile_metamorphic_pair(query, metamorphic_catalog)
+    true_rows = [row for row in authorized if _evaluate_membership(predicate, row) is True]
+    _assert_metamorphic_mean_state(backend.rows(normalized), true_rows)
+    baseline = compile_plan(
+        to_logical_plan(query.model_copy(update={"where": None}), metamorphic_catalog),
+        metamorphic_catalog,
+        viewer=_METAMORPHIC_VIEWER,
+    )
+    baseline_rows = backend.rows(baseline)
+    overall_total, overall_count = _assert_metamorphic_mean_state(baseline_rows, authorized)
+    total, count = _assert_metamorphic_mean_state(backend.rows(original), true_rows)
+    dialect = dialect_for(backend.dialect)
+    for truth, branch in zip((False, None), _metamorphic_partitions(original)[1:], strict=True):
+        compiled_branch = dataclasses.replace(
+            original, sql=branch.sql(dialect=dialect), binding_requirements=None
+        )
+        members = [row for row in authorized if _evaluate_membership(predicate, row) is truth]
+        partial_total, partial_count = _assert_metamorphic_mean_state(
+            backend.rows(compiled_branch), members
+        )
+        total += partial_total
+        count += partial_count
+    assert total == overall_total
+    assert count == overall_count
+    recombined = Fraction(total) / count if count else None
+    values = [row.value for row in authorized if row.value is not None]
+    independent_mean = Fraction(sum(values), len(values)) if values else None
+    assert recombined == independent_mean
+    if recombined is None:
+        assert baseline_rows[0]["mean"] is None
+    else:
+        assert float(baseline_rows[0]["mean"]) == pytest.approx(float(recombined))
+
+
+@pytest.mark.parametrize("backend", [Dialect.POSTGRES], indirect=True)
+@pytest.mark.parametrize("mode", ["distributive", "raw_rows"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_postgres_name_and_oid_survive_native_metadata_materialization(
+    backend: _Backend, mode: str, empty: bool
+) -> None:
+    from semql.federate import FederationMode
+
+    table = f"{backend.prefix}catalog_scalars_{mode}_{int(empty)}"
+    backend.setup(f"CREATE TABLE {table} (label name, object_id oid)")
+    if not empty:
+        backend.setup(f"INSERT INTO {table} VALUES ('native-name', '4000000000'::oid)")
+    lookup = Cube(
+        name="scalar_lookup",
+        table="scalar_lookup",
+        alias="sl",
+        dialect=Dialect.DUCKDB,
+        primary_key="id",
+        dimensions=[
+            Dimension(name="id", sql="{sl}.id", type="number"),
+            Dimension(name="category", sql="{sl}.category", type="string"),
+        ],
+    )
+    facts = Cube(
+        name="native_scalars",
+        table=table,
+        alias="ns",
+        dialect=Dialect.POSTGRES,
+        dimensions=[
+            Dimension(name="label", sql="{ns}.label", type="string"),
+            Dimension(name="object_id", sql="{ns}.object_id", type="number"),
+        ],
+        measures=[Measure(name="n", sql="*", agg="count")],
+        joins=[Join(to="scalar_lookup", on="{ns}.object_id = {sl}.id", relationship="many_to_one")],
+    )
+    with duckdb.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE scalar_lookup (id BIGINT, category VARCHAR)")
+        connection.execute("INSERT INTO scalar_lookup VALUES (4000000000, 'matched')")
+        engine = Engine(merge_engine=DuckDBMergeEngine())
+        engine.register(Dialect.POSTGRES, backend.adapter)
+        engine.register(Dialect.DUCKDB, DuckDBAdapter(connection))
+        plan = compile_federated_query(
+            SemanticQuery(
+                dimensions=[
+                    "native_scalars.label",
+                    "native_scalars.object_id",
+                    "scalar_lookup.category",
+                ],
+                measures=["native_scalars.n"],
+            ),
+            {facts.name: facts, lookup.name: lookup},
+            mode=cast(FederationMode, mode),
+        )
+        assert list(engine.run(plan).rows) == (
+            [] if empty else [("native-name", 4000000000, "matched", 1)]
+        )

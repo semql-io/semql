@@ -3,13 +3,13 @@
 Date: 2026-12-12
 Base: origin/main at 5b57ed4
 Branch: feat/rewrite-correctness
-Status: implementation authorized; evidence will be recorded as work completes.
+Status: three implementation slices verified; integration with newly advanced main precedes PR publication.
 
 ## Accepted scope
 
 Adopt explicit contracts for existing transformations, distinguish aggregate locality/population/weighting from output grain, add adversarial execution evidence, document the authorization guarantee precisely, and add a bounded NULL-aware metamorphic suite. The first complete slice is predicate normalization and movement. Use implementation subagents serially, review each slice, verify it and commit before the next slice. Deliver one PR. Do not merge, tag, bump versions, or release.
 
-Preserve the original dirty checkout and all existing worktrees. Start from the latest default branch in a new isolated worktree. The open metric-contract and reliable-integration PRs are not the base and must not be silently incorporated.
+Preserve the original dirty checkout and all existing worktrees. Start from the latest default branch in a new isolated worktree. At the starting baseline, the metric-contract and reliable-integration PRs were open and were excluded rather than silently incorporated. PR #23 merged while this work was in progress; its new default-branch state is integrated explicitly before publication.
 
 ## Meaning and constraints
 
@@ -67,11 +67,13 @@ The selected representation is `SemanticPopulation.joins`, containing existing `
 
 Parenthesize the complete predicate explicitly before the test-only `IS NULL` wrapper; do not rely on an expression renderer to protect a compound AND/OR operand. A small DuckDB SQLGlot probe verified repeated named bindings through wrapped UNION ALL and a compound UNKNOWN branch. PostgreSQL/ClickHouse placeholder shapes were render-checked only; the final suite must execute those backends.
 
-Use at most 32 deterministic generated predicate examples per backend and 16 aggregate-state examples, with predicate depth at most three and at most 24 generated rows. Include fixed NULL, duplicate and unauthorized-row witnesses independently of generated data. Keep the supported leaf vocabulary to typed, total comparisons, membership and NULL tests on small nullable integers; no division, casts, volatility, arbitrary raw SQL or order/limit transformations.
+Use at most 32 deterministic generated predicate examples per backend and 16 generated aggregate-state examples, plus three fixed cases per property. Predicate depth is at most three and total fixture data never exceeds 24 rows. Include fixed NULL, duplicate and unauthorized-row witnesses independently of generated data. Keep the supported leaf vocabulary to typed, total comparisons, membership and NULL tests on small nullable integers; no division, casts, volatility, arbitrary raw SQL or order/limit transformations.
 
 Execute original supplied trees and their CNF forms through `compile_plan`. Check their selected bags against a small independent three-valued evaluator over the fixture rows. For TLP, partition the same compiled authorized relation into TRUE, FALSE and UNKNOWN. The UNKNOWN branch is SQL `predicate IS NULL`, not `NOT (predicate OR NOT predicate)`; the latter remains UNKNOWN and does not select these rows. SQLGlot may wrap the emitted predicate in test-only partition ASTs without adding a production expression algebra. Retain bindings and backend-native placeholder rendering; do not substitute fake backends.
 
 Check each branch's expected membership as well as UNION ALL bag reconstruction. For averages, combine SUM and non-NULL COUNT states with explicit zero-count handling, never average partial averages. Exercise empty, all-NULL and uneven partitions. Reuse existing disposable backend fixtures and bound generation independently of the larger nightly profile so CI cost cannot grow accidentally.
+
+Keep native provider NULL semantics observable: do not alter server settings or weaken the independent three-valued membership oracle to hide a mismatch. Any confirmed backend lowering defect is repaired through the existing dialect strategy and covered by the same bounded execution witnesses.
 
 Row-mode compiler limits must remain nonbinding for the bounded fixture; do not claim a LIMIT rewrite. Compile the predicate-free authorized reference separately so its parameter map contains no unused predicate bindings (DuckDB rejects surplus bindings). Execute SQLGlot-built UNION ALL over the three partition queries with appropriate subquery wrapping; compare complete projected row tuples, including duplicate multiplicities, not just counts or sets.
 
@@ -96,3 +98,32 @@ Execution exposed and repaired invalid multi-source UNION SQL and PostgreSQL emp
 - Large follow-up source review passed after repairing detected symmetric-shape reconstruction, renderer coverage, physical raw dependencies, original rollup inputs/FILTER handling, and dialect-aware identifier projection.
 - Final required-backend `just check`: 4,006 passed, 130 explicitly skipped, one expected failure, 77 snapshots; Ruff, mypy (287 files), Pyright and all structural checks passed. Core branch-aware coverage rounded to 92%. This run includes the final identifier/dialect repairs.
 
+### Required-provider preflight
+
+With both provider variables unset, `SEMQL_CONFORMANCE_REQUIRED=1 SEMQL_CONFORMANCE_TESTCONTAINERS= uv run pytest --collect-only -q packages/semql-engine/tests/test_semantic_backend_conformance.py` exited with pytest usage status 4 and named both missing providers. The gate executes before collection; no database operation occurred. Optional local runs retain their existing skip behavior, while explicitly configured container startup failures already propagate as failures.
+
+### Public API execution
+
+A throwaway `uv run python` smoke executed original and CNF logical plans after JSON serialization through the public APIs against native in-memory DuckDB. Both retained the independently expected authorized duplicate bag while excluding other owners, tenants and inactive rows. Aggregate execution returned total 40, non-NULL count 3 and mean 40/3; serialized analysis retained aggregate ownership, row-occurrence weighting, population references and equivalent result comparison under the same explicitly attested context.
+
+### Native nullable membership probe
+
+The implementation agent's authorized isolated probe reused the pinned ClickHouse 26.8.2.7 fixture with unchanged settings. `SELECT x, x IN (1,2), x NOT IN (1,2)` returned `[(None, None, None), (1, 1, 0), (3, 0, 1)]`. Nullable membership already matched the independent three-valued model; no speculative production repair or fixture setting change was made.
+
+### Bounded metamorphic slice
+
+The focused required-provider command passed all six property tests (two properties across DuckDB, PostgreSQL and ClickHouse), with 625 unrelated cases deselected, in 10.86 seconds. Generated bounds are 32 predicate cases and 16 state cases per backend, each with three fixed cases; the whole fixture is capped at 24 rows. Actual execution checks original/CNF bags, each independent three-valued membership partition, native UNION ALL reconstruction and non-NULL-count mean recombination.
+
+### Final review repair
+
+The final Large source review found PostgreSQL `name` and `oid` registry types were not accepted by merge materialization. A new native regression first failed with `physical_schema_unsupported` for `name`. Mapping `name` to VARCHAR and unsigned 32-bit `oid` to BIGINT then passed all four populated/empty and distributive/raw-row cases, preserving OID 4,000,000,000 through an actual PostgreSQL-to-DuckDB join. The scoped source follow-up passed with no remaining actionable findings; the bounded oracles, required-provider guard and CI wiring also had no actionable review findings.
+
+### Final slice verification before base integration
+
+- Required native `just check`: 4,016 passed, 130 explicit skips, one expected failure, 77 snapshots; Ruff, mypy (287 files), Pyright and structural checks passed.
+- Exact engine coverage-job command with required native providers: 787 passed, 126 explicit skips; branch-aware coverage 85.10%, above the unchanged 83% floor.
+- API comparison against the starting default-branch revision (5b57ed4) passed for all three checked packages. All slice reviews and final source follow-ups passed after repairs.
+
+### Default-branch advancement
+
+The live pre-publication check found PR #23 merged and main at `9736f5ebd3a3ab6766b2545e78cf1f057b899f4f`; no PR exists for this feature branch. Preserve the three verified implementation commits, integrate the newly merged default branch without rewriting or discarding user work, and verify compatibility before the single push/PR. This updates the base, not the accepted feature scope.

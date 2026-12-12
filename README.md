@@ -210,6 +210,15 @@ These additive descriptors require the `aggregation_inputs` reader capability.
 See the [rewrite correctness contract](docs/migrations/rewrite-correctness.md)
 for compatibility, trusted premises, and authorization limits.
 
+The native DuckDB/PostgreSQL/ClickHouse conformance suite includes bounded,
+deterministic NULL-aware execution checks: original/CNF row bags, SQL
+TRUE/FALSE/UNKNOWN `UNION ALL` reconstruction, and SUM/non-NULL-COUNT average
+states, each with independent membership/arithmetic oracles. Per-backend caps
+are 32 generated predicate and 16 generated state examples (plus fixed witnesses),
+depth three and 24 rows, even under the nightly profile. This is regression
+evidence, not a SQL equivalence theorem; unsafe/volatile expressions and
+order/limit rewrites are excluded.
+
 ## The four-role prompt pipeline
 
 Bring your own LLM. Each role pairs a **prompt-fragment builder**

@@ -55,6 +55,9 @@ _POSTGRES_REGTYPE_ALIASES = {
     "character": "VARCHAR",
     "character varying": "VARCHAR",
     "double precision": "DOUBLE",
+    "name": "VARCHAR",
+    # PostgreSQL OIDs are unsigned 32-bit; BIGINT preserves their full range.
+    "oid": "BIGINT",
     "text": "VARCHAR",
     "time without time zone": "TIME",
     "timestamp without time zone": "TIMESTAMP",

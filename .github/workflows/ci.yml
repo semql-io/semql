@@ -1,9 +1,9 @@
 name: CI
 
 # Tiers by trigger (W5/§10.7):
-#   * pull_request to main -> fast lane, budget ~5 min: static checks, the
-#     unit/security test lane (no integration/e2e/bench), per-package
-#     coverage ratchet, the public-API-breakage diff, and the build smoke.
+#   * pull_request to main -> fast lane, budget ~5 min: static checks,
+#     unit/security tests, per-package coverage (engine includes bounded
+#     real-backend rewrite checks), public-API-breakage diff, and build smoke.
 #   * push to main         -> merge gate, budget ~15 min: everything in the
 #     fast lane plus the full test suite (integration + security).
 #   * workflow_dispatch    -> manual: the merge-gate shape plus the nightly
@@ -174,6 +174,11 @@ jobs:
       # -o addopts="" drops the repo-wide "--cov=semql" default so each
       # package measures only its own source against its own floor.
       - name: pytest + coverage floor
+        # Reuse the engine coverage runner on PRs; main's full-suite job
+        # already provisions these backends. No extra job or backend matrix.
+        env:
+          SEMQL_CONFORMANCE_TESTCONTAINERS: ${{ github.event_name == 'pull_request' && matrix.package == 'semql-engine' && '1' || '' }}
+          SEMQL_CONFORMANCE_REQUIRED: ${{ github.event_name == 'pull_request' && matrix.package == 'semql-engine' && '1' || '' }}
         run: >
           uv run pytest packages/${{ matrix.package }} -p no:tach
           -o addopts=""

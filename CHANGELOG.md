@@ -37,7 +37,8 @@ packages version in lockstep. Format loosely follows
 - Preserve mapped schemas when every physical partition is pruned and render
   multi-source unions as valid subqueries.
 - Resolve PostgreSQL DB-API physical types through the driver's registry,
-  preserving BIGINT width and empty/all-NULL fragment schemas at merge.
+  preserving BIGINT width, `name` text, the full unsigned OID range and
+  empty/all-NULL fragment schemas at merge.
 - Project raw dependencies rather than aggregate aliases or `* AS measure`
   through physical-source unions; preserve original COUNT input/NULL semantics
   when describing stored rollup counts.
@@ -61,6 +62,13 @@ packages version in lockstep. Format loosely follows
   equal-valued distinct entities, absent/NULL/empty populations and skewed
   sum/non-NULL-count average recomposition; public artifact compatibility and
   graph-integrity coverage. See `docs/migrations/rewrite-correctness.md`.
+- Bounded deterministic native DuckDB/PostgreSQL/ClickHouse metamorphic cases:
+  independent three-valued membership, complete original/CNF bags and actual
+  TRUE/FALSE/UNKNOWN UNION ALL reconstruction; SUM/non-NULL-COUNT mean states
+  include fixed empty, all-NULL, uneven, duplicate and unauthorized witnesses.
+  Explicit per-backend limits remain 32 generated predicates, 16 generated
+  state cases, depth three and 24 rows under every Hypothesis profile; this
+  does not establish arbitrary SQL equivalence or order/limit rewrites.
 
 ## [0.14.0] - 2026-10-23
 

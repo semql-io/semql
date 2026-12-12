@@ -139,3 +139,53 @@ meaningful differences. Comparison still requires compatible trusted catalog
 context and, for bound result semantics, private context evidence or explicit
 host attestation. It is descriptor comparison, not a proof that arbitrary SQL
 expressions are equivalent or that deployed data satisfies catalog declarations.
+
+## Bounded native execution evidence
+
+`packages/semql-engine/tests/test_semantic_backend_conformance.py` reuses one
+module-scoped native provider lifecycle per DuckDB, PostgreSQL and ClickHouse.
+The generated cases add no backend emulation, dependencies or provider settings.
+Each predicate case compiles the supplied tree and its CNF through `compile_plan`,
+executes both, and compares full projected row-tuple multisets to an independent
+three-valued evaluator. Fixed NULL, duplicate and unauthorized witnesses accompany
+the generated data. SQLGlot test-only wrappers partition the same authorized
+relation into `p`, `NOT (p)` and **`(p) IS NULL`**; an executed `UNION ALL` must
+reconstruct a separately compiled, predicate-free authorized baseline, with native
+bound parameters preserved.
+
+Average-state cases independently check overall AVG and each partition's SUM and
+COUNT(value), then combine sums and **non-NULL counts**, not partial averages or
+COUNT(*). Zero combined count means NULL AVG; a zero-count partition contributes
+neutral state despite backend-specific all-NULL SUM behavior. Concrete empty,
+all-NULL and uneven cases retain duplicate and unauthorized-row evidence.
+
+Explicit deterministic Hypothesis settings cap each backend at 32 generated
+predicate examples and 16 generated state examples, each with three additional
+fixed cases. Binary predicates have depth at most three (15 nodes/eight leaves);
+fixture data never exceeds 24 rows. The nightly profile cannot raise these caps.
+Leaves use small nullable integers, scalar comparisons, nonempty integer
+membership and NULL tests with AND/OR/NOT. Row-query limits are nonbinding.
+Division, casts, volatile/error-producing expressions, arbitrary catalog SQL and
+order/limit rewrites are excluded. These are bounded regression oracles, not an
+equivalence theorem, runtime proof of catalog declarations, or stronger
+evaluation-order authorization isolation.
+
+Run the focused cases with required external providers:
+
+```sh
+SEMQL_CONFORMANCE_REQUIRED=1 SEMQL_CONFORMANCE_TESTCONTAINERS=1 \
+  uv run pytest --no-cov packages/semql-engine/tests/test_semantic_backend_conformance.py \
+  -k bounded_metamorphic
+```
+
+Existing provider URLs may be used instead of Testcontainers. Required mode fails
+before collection if either external provider is missing and containers are not
+enabled; optional local runs retain explicit external-provider skips.
+
+## PostgreSQL scalar metadata
+
+DB-API physical types are resolved through the connection's own registry, not
+globally assumed numeric type IDs. PostgreSQL `name` materializes as VARCHAR;
+its unsigned 32-bit `oid` materializes as BIGINT, preserving values above the
+signed 32-bit range. Native populated and empty-fragment regressions cover both
+raw-row and distributive federation without falling back to coercion.
